@@ -609,8 +609,12 @@ async function applyPermissionMode(session) {
     return;
   }
   try {
-    await withSessionQuery(session, (query) => query.setPermissionMode(PREFERRED_PERMISSION_MODE));
-    session.permissionMode = PREFERRED_PERMISSION_MODE;
+    const result = await withSessionQuery(session, (query) => query.setPermissionMode(PREFERRED_PERMISSION_MODE));
+    // Since SDK 0.3.332 the CLI answers the mode now in effect, which can differ.
+    session.permissionMode = result?.mode || PREFERRED_PERMISSION_MODE;
+    if (session.permissionMode !== PREFERRED_PERMISSION_MODE) {
+      throw new Error(`CLI kept ${session.permissionMode} mode`);
+    }
     session.permissionModeVerified = true;
     return;
   } catch (error) {
@@ -3739,6 +3743,8 @@ function resumeAfterUsageLimit(session, wait, now = Date.now()) {
       message: { role: "user", content: [{ type: "text", text: USAGE_LIMIT_RESUME_TEXT }] },
       parent_tool_use_id: null,
       session_id: session.id,
+      // CLI 2.1.332 takes unmarked mid-turn text as the user's own words.
+      isSynthetic: true,
     });
   } catch (error) {
     finishTurn(session, error);
@@ -3794,6 +3800,7 @@ const STARTUP_FAILURE_GUIDES = {
   managed_settings_invalid: "조직 관리 설정을 읽지 못했습니다. 관리자에게 설정 확인을 요청하세요.",
   managed_settings_not_delivered: "Claude Code가 시작 요청에서 조직 관리 설정을 받지 못했습니다. 실행을 감싼 스크립트가 있으면 확인하세요. 원인은 아래 원문에 나옵니다.",
   initialize_fields_not_delivered: "Claude Code가 시작 요청에서 설정 값을 받지 못했습니다. 실행을 감싼 스크립트가 있으면 확인하세요. 원인은 아래 원문에 나옵니다.",
+  sideload_flags_disabled: "관리 설정이 실행 시 지정한 플러그인·에이전트·MCP 서버를 막아 시작하지 못했습니다. 관리자에게 문의하세요.",
   sandbox_required_unavailable: "필수 샌드박스를 사용할 수 없어 시작하지 못했습니다. 샌드박스 설치·설정을 확인하세요.",
   initialize_not_first: "Claude SDK 초기화 순서가 올바르지 않습니다. 세션을 다시 시작하세요.",
   config_file_invalid: "Claude 설정 파일이 올바른 JSON이 아닙니다. 아래 원문에 표시된 파일을 수정하거나 백업에서 복원하세요.",
@@ -5355,6 +5362,18 @@ async function runPermissionModeSelfTest() {
   if (!doubleRejection.includes("자동 승인 모드를 적용하지 못했습니다")
       || rejectedCalls.join(",") !== "auto" || rejected.permissionModeVerified) {
     throw new Error(`Claude permission double rejection self-test failed: ${doubleRejection}`);
+  }
+
+  const kept = fakeSession(async () => ({ mode: "default" }));
+  let keptError = "";
+  try {
+    await applyPermissionMode(kept);
+  } catch (error) {
+    keptError = permissionError(error);
+  }
+  if (!keptError.includes("자동 승인 모드를 적용하지 못했습니다")
+      || kept.permissionMode !== "default" || kept.permissionModeVerified) {
+    throw new Error(`Claude permission answered mode self-test failed: ${keptError}`);
   }
 
   const switchCalls = [];

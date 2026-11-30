@@ -138,6 +138,14 @@ TUI를 띄우지 않고 실제 에이전트 동작을 확인할 때는 브리지
 
 ## 확인 기록
 
+### 2026-11-30 SDK 0.3.332(Claude Code 2.1.332) 상향 — 미배포
+
+- `Query.setPermissionMode`가 `void` 대신 실제 적용된 모드(`{ mode }`, 없으면 `undefined`)를 돌려준다. 번들 CLI는 다른 권한 모드 요청에 밀린 경우 등 요청과 다른 모드를 답할 수 있다. 브리지 `applyPermissionMode`가 응답 모드를 기록하고 `auto`가 아니면 거절과 같이 실패시키도록 고치고 자체 검사를 추가했다.
+- 2.1.332부터 기능 플래그를 못 받는 환경에서 Opus 4.8 이상은 SDK의 턴 중 메시지를 사용자 말로 본다(변경 이력). 브리지가 직접 넣는 한도 초기화 재개 문구에 `isSynthetic: true`를 붙였다. 추가 입력(`origin: human`)과 유휴 `/clear`는 사용자 입력이라 그대로다.
+- 시작 실패 사유 `sideload_flags_disabled` 안내를 추가했다. `PreSkillShellCommand` 훅, `mcp_call`의 `soft_error_result`, 설정 `downloadsMirrorUrl`·`registryPolicyFingerprint`, Artifact 목록 `listedKind`는 브리지가 쓰지 않는다.
+- 2.1.331·2.1.332 변경 이력에 Anthropic API 신모델·단가 변경은 없다(클라우드 제공자 별칭만 Sonnet 5.5로 이동).
+- 검증: 브리지 자체 검사, Rust 전체 1,713개 통과·27개 기본 제외, 실제 `live_claude_auto_permission_mode` 통과(2.1.332가 `auto`를 응답). CLI는 `isSynthetic` 입력을 숨김 메타 메시지(`isMeta`)로 받지만, SDK 단독 실측에서 첫 턴 뒤 보낸 합성 메시지에도 모델이 답해 재개가 막히지 않음을 확인했다. 실제 한도 초기화 재개와 실시간 모델 목록은 확인하지 않았다.
+
 ### 2026-11-23 SDK 0.3.330(Claude Code 2.1.330) 상향 — 미배포
 
 - 0.3.329→0.3.330 `sdk.d.ts` 차이는 메시지 출처 `subkind`의 `external-event` 추가와 주석 변경, `sdk-tools.d.ts`는 도구 입력 `maxAgeMs` 추가뿐이다. 브리지는 출처 `subkind`를 해석하지 않아 코드 변경이 없다.

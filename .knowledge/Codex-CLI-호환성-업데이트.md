@@ -84,6 +84,12 @@ Codex 0.x.y 기준으로 호환성 업데이트해
 
 ## 확인 기록
 
+### 2026-11-30 Codex 0.172.0 기준 갱신 — 코드 변경 없음
+
+- 0.171.0→0.172.0 스키마는 오류 값 `apiKeySpendLimitExceeded`·`projectSpendLimitExceeded`·`organizationSpendLimitExceeded`, 모델 정보 `daybreakAvailability`, 스레드 `daybreakProgramPropagationEnrolled`, Bedrock `providerId`, 앱 도구 `approvals_reviewer`, `thread/sample`의 선택 `model` 추가다. 지출 한도 오류는 안전 차단이 아니어서 기존처럼 메시지 원문으로 표시하고, 제안은 스레드 모델 상속을 유지한다.
+- 기본값 변경: 캐시된 도구 목록이 있는 stdio MCP 서버는 첫 도구 호출 때 시작한다(#62366). MCP 목록에 시작 전 상태가 더 자주 보일 수 있으나 기존 상태 표시로 처리된다. 실제 화면은 확인하지 않았다.
+- 실제 0.172.0 app-server 모델 목록 10개(기본 `gpt-6.2-sol`)는 0.171.0과 같고 모두 단가 표에 있다.
+
 ### 2026-11-23 Codex 0.171.0 기준 갱신 — 코드 변경 없음
 
 - 0.170.0→0.171.0 스키마는 `modelProvider/default/set`·`thread/realtime/list`·`thread/search/cancel`·`thread/search/stream`(취소 포함) 요청, `thread/search/partial` 알림, 오류 값 `bioPolicy`, 선택 필드(`environmentId`, `AccountUpdatedNotification.reason` 등) 추가와 서버 요청 `currentTime/read` 제거다. DevezVibe는 제거·추가 항목을 쓰지 않고 `thread/sample`도 그대로다.
