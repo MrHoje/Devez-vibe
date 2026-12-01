@@ -19,6 +19,7 @@ use crate::{
 };
 
 const PHYSICAL_ESCAPE: &str = "Computer Use was stopped by the user with the physical Escape key.";
+pub(crate) const RELEASE_CHECKED: &str = "devez/computerUse/releaseChecked";
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Turn {
@@ -50,6 +51,7 @@ impl Turn {
 #[derive(Default)]
 struct ActiveTurn {
     computer: bool,
+    desktop: bool,
     computer_calls: BTreeSet<String>,
     armed_generation: u64,
     computer_stopped: bool,
@@ -66,6 +68,7 @@ struct ActiveTurn {
 impl ActiveTurn {
     fn stop_computer(&mut self, generation: u64) -> bool {
         self.computer = true;
+        self.desktop = true;
         if self.computer_stopped {
             return false;
         }
@@ -85,6 +88,7 @@ struct Ended {
     turn: Turn,
     cwd: Option<String>,
     computer: bool,
+    desktop: bool,
     abnormal: bool,
 }
 
@@ -95,6 +99,7 @@ struct State {
     threads: BTreeMap<String, ThreadInfo>,
     stopped: bool,
     pending_cwd: BTreeMap<String, String>,
+    release_checks: BTreeMap<String, String>,
 }
 
 impl State {
@@ -218,6 +223,11 @@ impl State {
                 let stopped = is_computer_stop(item);
                 if let Some(active) = self.turns.get_mut(&turn) {
                     active.computer |= computer || stopped;
+                    if computer && !active.desktop {
+                        active.desktop = is_desktop_computer_item(item)
+                            || (method == "item/completed"
+                                && crate::cursor_recovery::helper_overlay_visible());
+                    }
                     let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
                     if method == "item/completed" {
                         active.computer_calls.remove(id);
@@ -249,6 +259,7 @@ impl State {
             turn,
             cwd: active.cwd,
             computer: active.computer,
+            desktop: active.desktop,
             abnormal,
         })
     }
@@ -365,6 +376,16 @@ fn is_computer_item(item: &Value) -> bool {
     }
 }
 
+fn is_desktop_computer_item(item: &Value) -> bool {
+    item.pointer("/arguments/code")
+        .and_then(Value::as_str)
+        .is_some_and(|code| {
+            ["cua.getApp", "@oai/sky", "sky."]
+                .iter()
+                .any(|entry| code.contains(entry))
+        })
+}
+
 fn is_computer_stop(item: &Value) -> bool {
     if item.get("type").and_then(Value::as_str) != Some("mcpToolCall")
         || !matches!(
@@ -462,6 +483,11 @@ impl Observer {
                 )));
             }
             self.cancel_recovery();
+        }
+        if cfg!(windows) && matches!(method, "turn/completed" | "turn/failed" | "turn/aborted") {
+            for end in ended.iter().filter(|end| end.desktop) {
+                state.release_checks.insert(end.turn.thread.clone(), end.turn.id.clone());
+            }
         }
         drop(state);
         let needs_recovery = ended.iter().any(|end| end.computer)
@@ -584,14 +610,28 @@ impl Observer {
         if recovery.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
-        let events = self.events.clone();
-        let gate = self.probe_gate.clone();
+        let observer = self.clone();
         *recovery = Some(tokio::spawn(async move {
-            if let Err(error) = crate::cursor_recovery::restore_after_turn_guarded(gate).await {
-                let _ = events.send(ServerEvent::ProtocolWarning(tr(
+            let result = crate::cursor_recovery::restore_after_turn_guarded(observer.probe_gate.clone()).await;
+            let mut state = observer.state.lock().expect("computer-use state");
+            let recovery = observer.recovery.lock().expect("cursor recovery task");
+            // A replacement task owns the checks even if abort raced with the last probe.
+            if !recovery.as_ref().is_some_and(|task| task.id() == tokio::task::id()) {
+                return;
+            }
+            if state.release_checks.is_empty() && let Err(error) = &result {
+                let _ = observer.events.send(ServerEvent::ProtocolWarning(tr(
                     format!("Windows 마우스 커서 자동 복원 실패: {error}"),
                     format!("Couldn't restore the Windows mouse cursor: {error}"),
                 )));
+            }
+            let released = matches!(result, Ok(true));
+            let error = result.err().map(|error| error.to_string());
+            for (thread, turn) in std::mem::take(&mut state.release_checks) {
+                let _ = observer.events.send(ServerEvent::Notification {
+                    method: RELEASE_CHECKED.to_owned(),
+                    params: json!({"threadId": thread, "turnId": turn, "released": released, "error": error}),
+                });
             }
         }));
     }

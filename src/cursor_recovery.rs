@@ -52,7 +52,7 @@ const MIN_SETTLE_MILLIS: u64 = 1_000;
 
 pub async fn restore_after_turn() -> io::Result<()> {
     #[cfg(all(windows, not(test)))]
-    return restore_after_turn_with(windows::restore_if_idle).await;
+    return restore_after_turn_with(windows::restore_if_idle).await.map(|_| ());
     #[cfg(any(not(windows), test))]
     Ok(())
 }
@@ -60,13 +60,13 @@ pub async fn restore_after_turn() -> io::Result<()> {
 /// Serialize each complete native probe and cursor reload with the host's next
 /// Computer Use start. Aborting an async task alone cannot stop a synchronous
 /// probe already running between EnumWindows and SystemParametersInfoW.
-pub async fn restore_after_turn_guarded(gate: Arc<Mutex<bool>>) -> io::Result<()> {
+pub async fn restore_after_turn_guarded(gate: Arc<Mutex<bool>>) -> io::Result<bool> {
     #[cfg(all(windows, not(test)))]
     return restore_after_turn_guarded_with(&gate, windows::restore_if_idle).await;
     #[cfg(any(not(windows), test))]
     {
         let _ = gate;
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -74,7 +74,7 @@ pub async fn restore_after_turn_guarded(gate: Arc<Mutex<bool>>) -> io::Result<()
 async fn restore_after_turn_guarded_with(
     gate: &Mutex<bool>,
     mut probe: impl FnMut() -> io::Result<Observation>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     restore_after_turn_with(|| {
         // A poisoned gate cannot prove the desktop is still ours to repair.
         let Ok(enabled) = gate.lock() else {
@@ -95,35 +95,47 @@ async fn restore_after_turn_guarded_with(
 #[cfg(any(windows, test))]
 async fn restore_after_turn_with(
     mut probe: impl FnMut() -> io::Result<Observation>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let started = tokio::time::Instant::now();
     let mut last_error = None;
-    let mut settle_after = started + Duration::from_millis(MIN_SETTLE_MILLIS);
+    let mut settle_after = None;
     let mut awaiting_settle = false;
     for millis in TURN_PROBE_MILLIS {
         tokio::time::sleep_until(started + Duration::from_millis(millis)).await;
         match probe() {
-            Ok(Observation::Cancelled) => return Ok(()),
-            Ok(Observation::Idle) if tokio::time::Instant::now() >= settle_after => return Ok(()),
+            Ok(Observation::Cancelled) => return Ok(false),
+            Ok(Observation::Idle) => {
+                let now = tokio::time::Instant::now();
+                let deadline =
+                    settle_after.get_or_insert(now + Duration::from_millis(MIN_SETTLE_MILLIS));
+                if now >= *deadline {
+                    return Ok(true);
+                }
+                last_error = None;
+            }
             Ok(Observation::Restored) => {
                 // A helper's cursor-manager child can restore a stale snapshot
                 // after the first successful reload. Observe a quiet interval,
                 // rather than equating the Win32 return value with completion.
-                settle_after = tokio::time::Instant::now()
-                    + Duration::from_millis(MIN_SETTLE_MILLIS);
+                settle_after = Some(
+                    tokio::time::Instant::now() + Duration::from_millis(MIN_SETTLE_MILLIS),
+                );
                 awaiting_settle = true;
                 last_error = None;
             }
             Ok(Observation::Deferred) => {
                 // Another active helper owns this desktop now. Do not mistake
                 // intentional deferral for our unsuccessful restoration.
+                settle_after = None;
                 awaiting_settle = false;
                 last_error = None;
             }
-            Ok(_) => last_error = None,
             // A transient desktop/enumeration failure must not discard the
             // remaining cleanup attempts. Only report a still-unresolved error.
-            Err(error) => last_error = Some(error),
+            Err(error) => {
+                settle_after = None;
+                last_error = Some(error);
+            }
         }
     }
     // An active helper may belong to the next turn or another client. Deferring
@@ -135,19 +147,19 @@ async fn restore_after_turn_with(
             "Windows cursor reload could not be confirmed stable before the recovery deadline",
         ))
     } else {
-        Ok(())
+        Ok(false)
     }
 }
 
 #[cfg(any(windows, test))]
 fn reload_and_verify_with(
     reload: impl FnOnce() -> io::Result<()>,
-    still_blank: impl FnOnce() -> bool,
+    still_blank: impl FnOnce() -> io::Result<bool>,
 ) -> io::Result<Observation> {
     reload()?;
     // SPI_SETCURSORS can return success without replacing the blank resource.
     // Keep the bounded retry path alive and surface a persistent failure.
-    if still_blank() {
+    if still_blank()? {
         Err(io::Error::other(
             "Windows accepted the cursor reload, but a system cursor is still transparent",
         ))
@@ -173,8 +185,7 @@ fn restore_on_drop_with(
     }
 }
 
-/// Returns true only when a blank system cursor is still protected by a
-/// visible helper. Never changes ShowCursor counters or closes helper windows.
+/// Returns true when a visible helper prevents restoring the system cursor.
 pub fn restore_if_idle() -> io::Result<bool> {
     // Unit tests may inspect private, off-screen cursor bitmaps, but must never
     // reload the desktop cursor scheme as a side effect of app-server tests.
@@ -182,6 +193,13 @@ pub fn restore_if_idle() -> io::Result<bool> {
     return windows::restore_if_idle().map(|state| state == Observation::Deferred);
     #[cfg(any(not(windows), test))]
     Ok(false)
+}
+
+pub fn helper_overlay_visible() -> bool {
+    #[cfg(all(windows, not(test)))]
+    return windows::helper_overlay_visible().unwrap_or(false);
+    #[cfg(any(not(windows), test))]
+    false
 }
 
 #[cfg(windows)]
@@ -209,20 +227,11 @@ mod windows {
 
     pub(super) fn restore_if_idle() -> io::Result<Observation> {
         unsafe {
-            if !has_blank_system_cursor() {
-                return Ok(Observation::Idle);
-            }
-            let mut active = false;
-            if EnumWindows(
-                Some(find_helper_overlay),
-                ptr::from_mut(&mut active) as LPARAM,
-            ) == 0
-                && !active
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if active {
+            if helper_overlay_visible()? {
                 return Ok(Observation::Deferred);
+            }
+            if !has_blank_system_cursor()? {
+                return Ok(Observation::Idle);
             }
             // Reload the user's current scheme; do not replace it with a default
             // arrow or change ShowCursor's per-thread display counter.
@@ -239,7 +248,21 @@ mod windows {
         }
     }
 
-    fn has_blank_system_cursor() -> bool {
+    pub(super) fn helper_overlay_visible() -> io::Result<bool> {
+        let mut active = false;
+        let enumerated = unsafe {
+            EnumWindows(
+                Some(find_helper_overlay),
+                ptr::from_mut(&mut active) as LPARAM,
+            )
+        };
+        if enumerated == 0 && !active {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(active)
+    }
+
+    fn has_blank_system_cursor() -> io::Result<bool> {
         unsafe {
             // Helpers can replace busy/resize cursors as well as the arrow.
             // LoadCursor retrieves the shared system resources. Inspect the
@@ -267,17 +290,22 @@ mod windows {
                 cbSize: size_of::<CURSORINFO>() as u32,
                 ..Default::default()
             };
-            let current = if GetCursorInfo(&mut current) != 0 {
-                current.hCursor
-            } else {
-                ptr::null_mut()
-            };
-            if !current.is_null() && cursors.contains(&current) && is_blank(current) {
-                return true;
+            if GetCursorInfo(&mut current) == 0 {
+                return Err(io::Error::last_os_error());
             }
-            cursors
-                .into_iter()
-                .any(|cursor| !cursor.is_null() && cursor != current && is_blank(cursor))
+            let current = current.hCursor;
+            if !current.is_null() && cursors.contains(&current) && is_blank(current)? {
+                return Ok(true);
+            }
+            for cursor in cursors {
+                if cursor.is_null() {
+                    return Err(io::Error::other("Could not load a shared Windows cursor"));
+                }
+                if cursor != current && is_blank(cursor)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
     }
 
@@ -323,11 +351,11 @@ mod windows {
 
     /// Draw onto black and white off-screen surfaces. CURSOR_SHOWING and a
     /// non-null handle can both describe an entirely transparent cursor.
-    fn is_blank(cursor: HCURSOR) -> bool {
+    fn is_blank(cursor: HCURSOR) -> io::Result<bool> {
         unsafe {
             let mut icon = ICONINFO::default();
             if GetIconInfo(cursor, &mut icon) == 0 {
-                return false;
+                return Err(io::Error::last_os_error());
             }
             let mut bitmap = BITMAP::default();
             let monochrome = icon.hbmColor.is_null();
@@ -354,11 +382,11 @@ mod windows {
                 bitmap.bmHeight
             };
             if read == 0 || width <= 0 || height <= 0 || width > 1024 || height > 1024 {
-                return false;
+                return Err(io::Error::other("Could not read the Windows cursor bitmap"));
             }
             let dc = CreateCompatibleDC(ptr::null_mut());
             if dc.is_null() {
-                return false;
+                return Err(io::Error::last_os_error());
             }
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -375,32 +403,41 @@ mod windows {
             let mut bits = ptr::null_mut();
             let surface =
                 CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
-            let mut blank = false;
-            if !surface.is_null() && !bits.is_null() {
-                let previous = SelectObject(dc, surface);
-                if !previous.is_null() && previous as isize != -1 {
-                    let count = (width * height) as usize;
-                    blank = [0, 0x00ff_ffff].into_iter().all(|background| {
-                        std::slice::from_raw_parts_mut(bits.cast::<u32>(), count).fill(background);
-                        DrawIconEx(
-                            dc,
-                            0,
-                            0,
-                            cursor,
-                            width,
-                            height,
-                            0,
-                            ptr::null_mut(),
-                            DI_NORMAL,
-                        ) != 0
-                            && GdiFlush() != 0
-                            && std::slice::from_raw_parts(bits.cast::<u32>(), count)
-                                .iter()
-                                .all(|pixel| pixel & 0x00ff_ffff == background)
-                    });
-                    SelectObject(dc, previous);
+            let blank = (|| {
+                if surface.is_null() || bits.is_null() {
+                    return Err(io::Error::last_os_error());
                 }
-            }
+                let previous = SelectObject(dc, surface);
+                if previous.is_null() || previous as isize == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                let count = (width * height) as usize;
+                let result = [0, 0x00ff_ffff].into_iter().try_fold(true, |blank, background| {
+                    if !blank {
+                        return Ok(false);
+                    }
+                    std::slice::from_raw_parts_mut(bits.cast::<u32>(), count).fill(background);
+                    if DrawIconEx(
+                        dc,
+                        0,
+                        0,
+                        cursor,
+                        width,
+                        height,
+                        0,
+                        ptr::null_mut(),
+                        DI_NORMAL,
+                    ) == 0 || GdiFlush() == 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(std::slice::from_raw_parts(bits.cast::<u32>(), count)
+                        .iter()
+                        .all(|pixel| pixel & 0x00ff_ffff == background))
+                });
+                SelectObject(dc, previous);
+                result
+            })();
             if !surface.is_null() {
                 DeleteObject(surface);
             }
@@ -435,7 +472,7 @@ mod windows {
                     assert!(!cursor.is_null());
                     let actual = is_blank(cursor);
                     DestroyCursor(cursor);
-                    assert_eq!(actual, blank);
+                    assert_eq!(actual.unwrap(), blank);
                 }
             }
         }
@@ -457,14 +494,14 @@ mod windows {
                     assert!(!cursor.is_null());
                     let actual = is_blank(cursor);
                     DestroyCursor(cursor);
-                    assert_eq!(actual, blank, "color: {color:08x}");
+                    assert_eq!(actual.unwrap(), blank, "color: {color:08x}");
                 }
             }
         }
 
         #[test]
-        fn invalid_cursor_is_never_treated_as_transparent() {
-            assert!(!is_blank(ptr::null_mut()));
+        fn invalid_cursor_cannot_confirm_release() {
+            assert!(is_blank(ptr::null_mut()).is_err());
         }
     }
 }
@@ -517,12 +554,13 @@ mod tests {
     async fn active_helper_is_deferred_without_a_false_timeout_warning() {
         let started = Instant::now();
         let mut probes = 0;
-        restore_after_turn_with(|| {
+        let released = restore_after_turn_with(|| {
             probes += 1;
             Ok(Observation::Deferred)
         })
         .await
         .unwrap();
+        assert!(!released);
         assert_eq!(probes, TURN_PROBE_MILLIS.len());
         assert_eq!(started.elapsed(), Duration::from_secs(5));
     }
@@ -531,14 +569,33 @@ mod tests {
     async fn normal_desktop_finishes_after_the_minimum_settle_window() {
         let started = Instant::now();
         let mut probes = 0;
-        restore_after_turn_with(|| {
+        let released = restore_after_turn_with(|| {
             probes += 1;
             Ok(Observation::Idle)
         })
         .await
         .unwrap();
+        assert!(released);
         assert_eq!(probes, 5);
         assert_eq!(started.elapsed(), Duration::from_millis(MIN_SETTLE_MILLIS));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_requires_a_quiet_interval_after_the_last_active_probe() {
+        for (clears_at, checked_at, expected) in [(1_000, 2_000, true), (5_000, 5_000, false)] {
+            let started = Instant::now();
+            let released = restore_after_turn_with(|| {
+                Ok(if started.elapsed() < Duration::from_millis(clears_at) {
+                    Observation::Deferred
+                } else {
+                    Observation::Idle
+                })
+            })
+            .await
+            .unwrap();
+            assert_eq!(released, expected);
+            assert_eq!(started.elapsed(), Duration::from_millis(checked_at));
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -645,7 +702,7 @@ mod tests {
                     reloads += 1;
                     Ok(())
                 },
-                || true,
+                || Ok(true),
             )
         })
         .await
@@ -689,10 +746,10 @@ mod tests {
     #[test]
     fn successful_reload_must_verify_the_cursor_resource_is_no_longer_blank() {
         assert_eq!(
-            reload_and_verify_with(|| Ok(()), || false).unwrap(),
+            reload_and_verify_with(|| Ok(()), || Ok(false)).unwrap(),
             Observation::Restored
         );
-        assert!(reload_and_verify_with(|| Ok(()), || true).is_err());
+        assert!(reload_and_verify_with(|| Ok(()), || Ok(true)).is_err());
     }
 
     #[test]
@@ -732,9 +789,10 @@ mod tests {
     async fn closed_gate_skips_the_first_probe_and_stops_immediately() {
         let gate = Mutex::new(false);
         let started = Instant::now();
-        restore_after_turn_guarded_with(&gate, || panic!("closed gate must not probe"))
+        let released = restore_after_turn_guarded_with(&gate, || panic!("closed gate must not probe"))
             .await
             .unwrap();
+        assert!(!released);
         assert_eq!(started.elapsed(), Duration::ZERO);
     }
 

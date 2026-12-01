@@ -5719,6 +5719,7 @@ const DEVEZ_INSTRUCTIONS: &str = concat!(
     "- Pin down the core question and answer from evidence you actually checked. Trace the related input, state, and display flow and cross-check against tests or change history. Do not conclude a cause or a missing feature from a first search, a single keyword, or a failed search.\n",
     "- Separate the current implementation, past causes, and guesses; call anything without evidence unverified. Explain a change through the confirmed cause, user impact, and actual fix, keeping the checked scope and limits a decision needs. Do not substitute vague improved or fixed wording.\n",
     "- Do not assert that external work completed, was cancelled or rejected, or what caused it, before an actual response or error. If a question fails to reach the user or gets no answer, restate the needed question in plain text, and do not run changes that need the answer before it arrives.\n",
+    "- For Windows Computer Use on Codex, leave control-release reporting to Devez Vibe's post-turn Windows check.\n",
     "Browser use:\n",
     "- Use Google Chrome unless the user explicitly requests another browser. A Chrome connection failure does not authorize switching to DevezCode's embedded browser or bypassing browser access checks.\n",
     "- When available, use the devez-chrome MCP tools for Chrome tasks. They launch a dedicated Google Chrome profile without connection approval; the user's own tabs and logins are not available there, so ask the user to sign in on that window when a page needs it.\n",

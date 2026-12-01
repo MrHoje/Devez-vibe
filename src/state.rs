@@ -10595,6 +10595,7 @@ impl AppState {
         (matches!(
             method,
             "item/completed" | "turn/completed" | "turn/failed" | "turn/aborted"
+                | crate::computer_use::RELEASE_CHECKED
         ) || starts_user_message(method, params))
             && self.stream_text_pending()
     }
@@ -10666,6 +10667,26 @@ impl AppState {
             self.flush_stream_text();
         }
         match method {
+            crate::computer_use::RELEASE_CHECKED => {
+                if let Some(released) = params.get("released").and_then(Value::as_bool) {
+                    let (kind, message) = if released {
+                        (
+                            BlockKind::System,
+                            tr("컴퓨터 조작 해제를 확인했습니다.", "Confirmed that Computer Use released control."),
+                        )
+                    } else {
+                        (
+                            BlockKind::Warning,
+                            tr("컴퓨터 조작 해제를 확인하지 못했습니다.", "Could not confirm that Computer Use released control."),
+                        )
+                    };
+                    let body = params
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| message.to_owned(), |error| format!("{message}\n{error}"));
+                    self.push_notice(kind, "Computer Use", body);
+                }
+            }
             "serverRequest/resolved" => {
                 if let Some(request_id) = params.get("requestId") {
                     self.clear_resolved_server_request(request_id);
@@ -21287,6 +21308,25 @@ mod tests {
             "gpt-5.6-sol",
             Some("high"),
         )
+    }
+
+    #[test]
+    fn computer_use_release_notice_uses_the_check_result_for_this_thread() {
+        let mut state = test_state();
+        let method = crate::computer_use::RELEASE_CHECKED;
+        let before = state.committed.len();
+        state.handle_notification(method, &json!({"threadId": "other", "released": true}));
+        state.handle_notification(method, &json!({"threadId": "thread"}));
+        assert_eq!(state.committed.len(), before);
+        for (released, text) in [
+            (false, "컴퓨터 조작 해제를 확인하지 못했습니다."),
+            (true, "컴퓨터 조작 해제를 확인했습니다."),
+        ] {
+            state.handle_notification(method, &json!({"threadId": "thread", "released": released}));
+            let notice = state.committed.last().unwrap();
+            assert!(matches!((notice.kind, released), (BlockKind::System, true) | (BlockKind::Warning, false)));
+            assert_eq!(notice.body, text);
+        }
     }
 
     fn claude_bridge_state() -> AppState {

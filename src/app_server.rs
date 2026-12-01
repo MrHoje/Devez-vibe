@@ -1558,6 +1558,53 @@ mod tests {
         route_message(response, &client.pending, events).await;
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn computer_use_release_check_waits_for_overlapping_desktop_turns() {
+        let (client, _requests) = computer_test_client();
+        let (events, mut event_rx) = mpsc::unbounded_channel();
+        let (_input, input_rx) = mpsc::unbounded_channel();
+        let monitor = crate::computer_use::Monitor::start_with_test_input(client, events, None, input_rx);
+        let observer = monitor.observer();
+        let complete = |thread, turn| {
+            observer.observe(&json!({
+                "method": "turn/completed",
+                "params": {"threadId": thread, "turn": {"id": turn, "status": "completed"}}
+            }));
+        };
+
+        observer.observe(&json!({"method": "turn/started", "params": {
+            "threadId": "browser", "turn": {"id": "web"}
+        }}));
+        observer.observe(&json!({"method": "item/started", "params": {
+            "threadId": "browser", "turnId": "web", "item": {
+                "id": "tool", "type": "mcpToolCall", "server": "cua_repl", "tool": "js",
+                "arguments": {"code": "await cua.getTab({url})"}
+            }
+        }}));
+        complete("browser", "web");
+        observe_computer_turn(&observer, "a", "1", "node_repl");
+        observe_computer_turn(&observer, "b", "2", "cua_repl");
+        complete("a", "1");
+        tokio::task::yield_now().await;
+        assert!(event_rx.try_recv().is_err());
+        complete("b", "2");
+        complete("b", "2");
+
+        for (thread, turn) in [("a", "1"), ("b", "2")] {
+            let event = timeout(Duration::from_secs(1), event_rx.recv()).await.unwrap();
+            let Some(ServerEvent::Notification { method, params }) = event else {
+                panic!("expected a release check notification");
+            };
+            assert_eq!(method, crate::computer_use::RELEASE_CHECKED);
+            assert_eq!(params, json!({
+                "threadId": thread, "turnId": turn, "released": false, "error": null
+            }));
+        }
+        tokio::task::yield_now().await;
+        assert!(event_rx.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn physical_escape_after_computer_completion_does_not_send_interrupt() {
         let (client, mut messages) = computer_test_client();

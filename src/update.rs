@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Claude Agent SDK를 0.3.332(Claude Code 2.1.332)로 올리고, 자동 승인 모드 적용과 한도 초기화 후 자동 재개 요청을 새 CLI 기준에 맞췄습니다.",
+    "윈도우에서 Codex Computer Use의 조작 해제를 확인한 뒤 종료를 안내합니다. 확인되지 않으면 미확인으로 표시합니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Updated the Claude Agent SDK to 0.3.332 (Claude Code 2.1.332) and aligned auto permission mode and the automatic resume after a usage limit reset with the new CLI.",
+    "On Windows, Devez Vibe checks that Codex Computer Use has released control before reporting completion. If release cannot be confirmed, it reports that status.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
