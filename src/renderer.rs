@@ -12415,7 +12415,8 @@ fn markdown_table_cells(line: &str) -> Option<Vec<String>> {
         .split('|')
         .map(|cell| cell.trim().to_owned())
         .collect::<Vec<_>>();
-    (cells.len() >= 2 && cells.iter().all(|cell| !cell.is_empty())).then_some(cells)
+    // 비교표 머리칸처럼 일부 칸이 빈 행도 표로 본다.
+    (cells.len() >= 2 && cells.iter().any(|cell| !cell.is_empty())).then_some(cells)
 }
 
 #[derive(Clone, Copy)]
@@ -19185,6 +19186,21 @@ mod tests {
         assert!(lines.iter().any(|line| line.tone == Tone::MarkdownHeading));
         assert!(!lines.iter().any(|line| line.text.contains("| 항목 |")));
         assert!(lines.iter().any(|line| line.text.contains("릴리즈 빌드")));
+    }
+
+    #[test]
+    fn markdown_table_with_an_empty_header_cell_is_rendered_as_a_table() {
+        let block = Block::new(
+            BlockKind::Warning,
+            "비교",
+            "| | 사용자 | 챗봇 |\n|---|---|---|\n| 저장소 | DB | 폴더 |\n| 범위 | | 대화창 |",
+        );
+
+        let lines = block_lines(&block, 80);
+
+        assert!(lines.iter().any(|line| line.tone == Tone::MarkdownHeading));
+        assert!(!lines.iter().any(|line| painted(line).contains('|')));
+        assert!(lines.iter().any(|line| painted(line).contains("대화창")));
     }
 
     #[test]

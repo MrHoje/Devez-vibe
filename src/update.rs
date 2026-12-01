@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "윈도우에서 Codex Computer Use의 조작 해제를 확인한 뒤 종료를 안내합니다. 확인되지 않으면 미확인으로 표시합니다.",
+    "claude 응답 중 표 처리가 오동작하는 문제를 수정했습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "On Windows, Devez Vibe checks that Codex Computer Use has released control before reporting completion. If release cannot be confirmed, it reports that status.",
+    "Fixed tables in Claude responses not rendering correctly.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
