@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "claude 응답 중 표 처리가 오동작하는 문제를 수정했습니다.",
+    "한국어 응답에서 Claude Code·Pull Request처럼 고유명사로 굳은 영어를 어색하게 번역하지 않고 원문대로 씁니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Fixed tables in Claude responses not rendering correctly.",
+    "Korean responses now keep established English proper nouns such as Claude Code and Pull Request instead of translating them awkwardly.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
