@@ -3945,6 +3945,7 @@ impl Renderer {
                     view.plan_active,
                     view.plan_shimmer_phase,
                     view.plan_agent,
+                    usize::from(self.last_height) / 2,
                 )
             })
             .unwrap_or_default();
@@ -4126,6 +4127,7 @@ impl Renderer {
                     plan_active,
                     plan_shimmer_phase,
                     plan_agent,
+                    rows / 2,
                 )
             })
             .unwrap_or_default();
@@ -4152,6 +4154,7 @@ impl Renderer {
                         plan_active,
                         plan_shimmer_phase,
                         plan_agent,
+                        rows / 2,
                     )
                 })
                 .unwrap_or_default()
@@ -6056,6 +6059,7 @@ fn split_pane_frame_scrolled(
             view.plan_active,
             view.plan_shimmer_phase,
             view.plan_agent,
+            rows / 2,
         ));
     }
     let fixed_capacity = rows.saturating_sub(outer_top_rows + outer_bottom_rows + 3);
@@ -10932,6 +10936,7 @@ fn fixed_plan_summary_lines(
     plan_active: bool,
     plan_shimmer_phase: Option<f32>,
     plan_agent: AgentMode,
+    max_rows: usize,
 ) -> Vec<PaintLine> {
     let line_width = panel_span(width);
     let completed = summary
@@ -10993,7 +10998,26 @@ fn fixed_plan_summary_lines(
     let mut lines = Vec::new();
     let steps = summary.steps.iter().collect::<Vec<_>>();
     let last_step_index = steps.len().saturating_sub(1);
-    for (index, step) in steps.into_iter().enumerate() {
+    // 카드가 max_rows를 넘으면 현재 단계가 맨 아래에 오도록 창을 잡고, 가려진
+    // 쪽은 위·아래 빈 줄 자리에 …로 표시한다. 머리·빈 줄·빈 줄·테두리 4줄을 뺀 만큼만 단계가 들어간다.
+    let visible = max_rows.saturating_sub(4).max(1);
+    let (start, end) = if steps.len() > visible {
+        // Claude 작업 목록은 앞 단계가 대기 중이어도 뒤 단계가 진행 중일 수 있다.
+        let current = steps
+            .iter()
+            .position(|step| step.status == PlanStepStatus::InProgress)
+            .or_else(|| {
+                steps
+                    .iter()
+                    .position(|step| step.status != PlanStepStatus::Completed)
+            })
+            .unwrap_or(last_step_index);
+        let start = (current + 1).saturating_sub(visible);
+        (start, start + visible)
+    } else {
+        (0, steps.len())
+    };
+    for (index, step) in steps.into_iter().enumerate().take(end).skip(start) {
         let response_cleanup_step = plan_active && all_completed && index == last_step_index;
         let (prefix, bold) = match step.status {
             PlanStepStatus::Completed if response_cleanup_step => (
@@ -11105,9 +11129,21 @@ fn fixed_plan_summary_lines(
         tail: header_tail,
     };
     let header = header.with_picks(&[(4, Pick::PlanSummary), (5, Pick::PlanSummary)]);
+    let hidden_marker = |hidden: bool| {
+        if hidden {
+            PaintLine {
+                tone: Tone::Muted,
+                ..PaintLine::plain("     …")
+            }
+        } else {
+            PaintLine::blank()
+        }
+    };
     lines.insert(0, header);
-    lines.insert(1, PaintLine::blank());
-    if completion_displayed {
+    lines.insert(1, hidden_marker(start > 0));
+    if end < summary.steps.len() {
+        lines.push(hidden_marker(true));
+    } else if completion_displayed {
         let elapsed = summary.steps.iter().filter_map(|step| step.elapsed).sum();
         let total = format_plan_elapsed(elapsed);
         lines.push(PaintLine::plain(format!(
@@ -29689,7 +29725,7 @@ mod tests {
             elapsed: None,
         };
 
-        let lines = fixed_plan_summary_lines(&summary, 80, 0.0, true, None, AgentMode::Standard);
+        let lines = fixed_plan_summary_lines(&summary, 80, 0.0, true, None, AgentMode::Standard, usize::MAX);
 
         assert_eq!(lines.len(), 11);
         assert!(painted(&lines[0]).starts_with("┌── Updated Plan · 0 / 7"));
@@ -29702,6 +29738,50 @@ mod tests {
         assert!(lines[9].text.is_empty());
         assert!(painted(&lines[10]).starts_with('└'));
         assert!(painted(&lines[10]).ends_with('┘'));
+    }
+
+    #[test]
+    fn tall_plan_summary_folds_hidden_steps_and_keeps_the_current_step() {
+        let summary = PlanSummary {
+            explanation: None,
+            steps: (1..=20)
+                .map(|index| PlanStep {
+                    id: None,
+                    text: format!("Task {index}"),
+                    status: match index {
+                        5 => PlanStepStatus::Pending,
+                        ..=12 => PlanStepStatus::Completed,
+                        13 => PlanStepStatus::InProgress,
+                        _ => PlanStepStatus::Pending,
+                    },
+                    started_at: None,
+                    elapsed: None,
+                })
+                .collect(),
+            expanded: true,
+            started_at: Instant::now(),
+            elapsed: None,
+        };
+
+        let lines =
+            fixed_plan_summary_lines(&summary, 80, 0.0, false, None, AgentMode::Standard, 10);
+
+        assert_eq!(lines.len(), 10);
+        assert_eq!(painted(&lines[1]).trim(), "…");
+        assert!(painted(&lines[2]).contains("Task 8"));
+        assert!(painted(&lines[7]).contains("Task 13"));
+        assert_eq!(painted(&lines[8]).trim(), "…");
+        assert!(painted(&lines[9]).starts_with('└'));
+
+        let mut done = summary.clone();
+        for step in &mut done.steps {
+            step.status = PlanStepStatus::Completed;
+        }
+        let lines = fixed_plan_summary_lines(&done, 80, 0.0, false, None, AgentMode::Standard, 10);
+        assert_eq!(lines.len(), 10);
+        assert_eq!(painted(&lines[1]).trim(), "…");
+        assert!(painted(&lines[7]).contains("Task 20"));
+        assert_ne!(painted(&lines[8]).trim(), "…");
     }
 
     #[test]
@@ -29772,7 +29852,7 @@ mod tests {
         };
         for (rows, width) in [(18, 60), (24, 80), (32, 120)] {
             let answer_row = |summary: &PlanSummary| {
-                let plan = fixed_plan_summary_lines(summary, width, 0.0, true, None, AgentMode::Standard);
+                let plan = fixed_plan_summary_lines(summary, width, 0.0, true, None, AgentMode::Standard, usize::MAX);
                 let plan_rows = plan.len();
                 let mut transcript = text_rows(40, "history");
                 transcript.last_mut().expect("answer row").text = "streamed answer".to_owned();
@@ -29906,7 +29986,7 @@ mod tests {
         assert_eq!(waiting[4].tone, Tone::Accent);
         assert!(waiting.iter().all(|line| !painted(line).contains('⏱')));
 
-        let waiting_card = fixed_plan_summary_lines(&finished, 80, 0.0, true, None, AgentMode::Standard);
+        let waiting_card = fixed_plan_summary_lines(&finished, 80, 0.0, true, None, AgentMode::Standard, usize::MAX);
         assert!(painted(&waiting_card[0]).contains("Updated Plan · 2 / 3 Working"));
         assert_ne!(waiting_card[4].prefix, "  ✔  ");
         assert_eq!(waiting_card[4].prefix_tone, Tone::Accent);
@@ -30249,7 +30329,7 @@ mod tests {
             elapsed: None,
         };
 
-        let lines = fixed_plan_summary_lines(&summary, 80, 0.0, false, None, AgentMode::Standard);
+        let lines = fixed_plan_summary_lines(&summary, 80, 0.0, false, None, AgentMode::Standard, usize::MAX);
 
         assert!(painted(&lines[0]).ends_with(" Alt + W ▲ ─┐"));
         assert_eq!(UnicodeWidthStr::width(painted(&lines[0]).as_str()), 79);
@@ -30273,7 +30353,7 @@ mod tests {
             elapsed: None,
         };
 
-        let lines = fixed_plan_summary_lines(&summary, 80, 0.0, false, None, AgentMode::Standard);
+        let lines = fixed_plan_summary_lines(&summary, 80, 0.0, false, None, AgentMode::Standard, usize::MAX);
 
         assert_eq!(lines.len(), 2);
         assert!(painted(&lines[0]).starts_with("─── Updated Plan"));
@@ -31120,7 +31200,7 @@ mod tests {
             elapsed: None,
         };
 
-        let lines = fixed_plan_summary_lines(&summary, 80, 0.0, false, None, AgentMode::Standard);
+        let lines = fixed_plan_summary_lines(&summary, 80, 0.0, false, None, AgentMode::Standard, usize::MAX);
 
         assert!(painted(&lines[2]).contains("  ✔  Task 1"));
         assert!(painted(&lines[3]).contains("     Task 2"));
@@ -31145,7 +31225,7 @@ mod tests {
             elapsed: Some(Duration::from_secs(94)),
         };
 
-        let lines = fixed_plan_summary_lines(&summary, 80, 0.0, false, None, AgentMode::Standard);
+        let lines = fixed_plan_summary_lines(&summary, 80, 0.0, false, None, AgentMode::Standard, usize::MAX);
         let elapsed_line = painted(&lines[3]);
         let bottom_border = painted(&lines[4]);
 
@@ -31412,8 +31492,8 @@ mod tests {
             started_at: Instant::now(),
             elapsed: Some(Duration::from_secs(63)),
         };
-        let active = fixed_plan_summary_lines(&summary, 80, 0.0, true, None, AgentMode::Standard);
-        let completed = fixed_plan_summary_lines(&summary, 80, 0.0, false, None, AgentMode::Standard);
+        let active = fixed_plan_summary_lines(&summary, 80, 0.0, true, None, AgentMode::Standard, usize::MAX);
+        let completed = fixed_plan_summary_lines(&summary, 80, 0.0, false, None, AgentMode::Standard, usize::MAX);
         let border_row = completed.len() - 1;
 
         let repainted =
@@ -31439,7 +31519,7 @@ mod tests {
             started_at: Instant::now(),
             elapsed: None,
         };
-        let lines = fixed_plan_summary_lines(&summary, 80, 0.5, true, None, AgentMode::Standard);
+        let lines = fixed_plan_summary_lines(&summary, 80, 0.5, true, None, AgentMode::Standard, usize::MAX);
         assert!(lines[2].prefix.contains('⠴'));
         assert_eq!(lines[2].text, "Working task");
         assert_eq!(lines[2].tone, Tone::Accent);
@@ -31465,7 +31545,7 @@ mod tests {
             elapsed: None,
         };
 
-        let lines = fixed_plan_summary_lines(&summary, 80, 0.5, true, Some(0.5), AgentMode::GoalRunner);
+        let lines = fixed_plan_summary_lines(&summary, 80, 0.5, true, Some(0.5), AgentMode::GoalRunner, usize::MAX);
         let shimmer_colours = lines[0]
             .tail
             .iter()
@@ -31517,7 +31597,7 @@ mod tests {
             elapsed: None,
         };
 
-        let lines = fixed_plan_summary_lines(&summary, 80, 0.5, false, None, AgentMode::Standard);
+        let lines = fixed_plan_summary_lines(&summary, 80, 0.5, false, None, AgentMode::Standard, usize::MAX);
 
         assert_eq!(lines[2].prefix, "  ▸  ");
         assert_eq!(lines[2].prefix_tone, Tone::Accent);

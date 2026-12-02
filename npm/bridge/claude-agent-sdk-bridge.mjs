@@ -2325,12 +2325,28 @@ function isEnglishProgressLine(turn, text) {
     && !/[\uac00-\ud7a3]/.test(trimmed);
 }
 
+// Monitor \uc774\ubca4\ud2b8\ub9c8\ub2e4 \uc5f4\ub9ac\ub294 \uc790\ub3d9 \ud134\uc740 \uc0c8 \uc0ac\uc2e4 \uc5c6\uc774 "\uacc4\uc18d \uae30\ub2e4\ub9bd\ub2c8\ub2e4" \ud55c \uc904\ub85c \ub05d\ub098\uae30 \uc27d\ub2e4.
+// \uc22b\uc790\uac00 \uc788\ub294 \uc904\uc740 \uacb0\uacfc \ubcf4\uace0\ub85c \ubcf4\uace0 \ub0a8\uae34\ub2e4.
+function mayBeWaitLine(turn, text) {
+  const trimmed = String(text || "").trim();
+  return Boolean(turn?.automatic) && trimmed.length <= 160 && !/[\r\n\d]/.test(trimmed);
+}
+
+function isWaitLine(turn, text) {
+  return mayBeWaitLine(turn, text) && /\uae30\ub2e4|\uc9c4\ud589 ?\uc911|\uc54c\ub824 ?\ub4dc\ub9ac|\ub300\uae30|\bwait/i.test(text);
+}
+
 // A finished English line waits for the next block: a tool call drops it,
 // anything else shows it as written.
 function releaseHeldProgress(session, dropped) {
   const held = session.heldProgress;
   session.heldProgress = null;
   if (!held || dropped) return;
+  if (held.waitLine) {
+    // 같은 대기 문구는 한 번만 보여 주고, 문구가 바뀔 때만 다시 보여 준다.
+    if (held.text.trim() === session.lastWaitLine) return;
+    session.lastWaitLine = held.text.trim();
+  }
   emitHeldStart(session, held);
   held.emit(held.text);
   emitItem(session, "completed", { id: held.id, type: "agentMessage", text: held.text, provider: "Claude" });
@@ -2424,7 +2440,8 @@ async function processStreamEvent(session, message) {
   }
   if (event.type === "content_block_start") {
     const block = event.content_block || {};
-    releaseHeldProgress(session, block.type === "tool_use" || block.type === "server_tool_use");
+    releaseHeldProgress(session, (block.type === "tool_use" || block.type === "server_tool_use")
+      && !session.heldProgress?.waitLine);
     if (block.type !== "text" && block.type !== "thinking") return;
     const id = nextItemId(session, block.type);
     const item = block.type === "text"
@@ -2437,7 +2454,7 @@ async function processStreamEvent(session, message) {
     // A held English line can end up dropped entirely, and an item announced
     // before that decision would stay on screen as an empty bubble. Hold the
     // start too, and emit it with the first text that survives.
-    const held = block.type === "text" && session.turn.koreanRequest;
+    const held = block.type === "text" && (session.turn.koreanRequest || session.turn.automatic);
     session.streamBlocks.set(event.index, {
       id,
       type: block.type,
@@ -2461,7 +2478,8 @@ async function processStreamEvent(session, message) {
     if (current.type === "text" && current.languagePending == null) session.turn.sawVisibleText = true;
     if (current.languagePending != null) {
       current.languagePending += delta;
-      if (isEnglishProgressLine(session.turn, current.languagePending)) return;
+      if (isEnglishProgressLine(session.turn, current.languagePending)
+        || mayBeWaitLine(session.turn, current.languagePending)) return;
       emitHeldStart(session, current);
       session.turn.sawVisibleText = true;
       current.emit(current.languagePending);
@@ -2482,7 +2500,9 @@ async function processStreamEvent(session, message) {
         session.streamBlocks.delete(event.index);
         return;
       }
-      if (current.pendingStart && isEnglishProgressLine(session.turn, visible)) {
+      // 영어 줄은 기존대로 도구 앞에서 버리고, 대기 줄은 도구가 이어져도 처음 한 번은 보인다.
+      current.waitLine = !isEnglishProgressLine(session.turn, visible) && isWaitLine(session.turn, visible);
+      if (current.pendingStart && (isEnglishProgressLine(session.turn, visible) || current.waitLine)) {
         releaseHeldProgress(session);
         session.heldProgress = current;
         session.streamBlocks.delete(event.index);
@@ -2555,6 +2575,10 @@ function processAssistant(session, message) {
         ? normalizeProgressText(session.turn, block.text, content[index + 1]?.type === "tool_use")
         : "";
       if (block.type === "text" && !visible.trim() && String(block.text || "").trim()) continue;
+      if (block.type === "text" && isWaitLine(session.turn, visible)) {
+        if (visible.trim() === session.lastWaitLine) continue;
+        session.lastWaitLine = visible.trim();
+      }
       const id = nextItemId(session, block.type);
       const item = block.type === "text"
         ? { id, type: "agentMessage", text: visible, provider: "Claude" }
@@ -3637,6 +3661,7 @@ function processUser(session, message) {
     if (!session.turn) {
       if (session.automaticTurnsPending > 0) session.automaticTurnsPending -= 1;
       beginTurn(session);
+      session.turn.automatic = true;
     }
     finishNotifiedSubagents(session, notifications);
     return;
@@ -4014,10 +4039,12 @@ function finishTurn(session, error, durationMs) {
 function beginUntrackedTurn(session, message) {
   if (session.turn || message.parent_tool_use_id) return false;
   if (message.type !== "stream_event" && message.type !== "assistant") return false;
-  if (session.automaticTurnsPending > 0) session.automaticTurnsPending -= 1;
+  const automatic = session.automaticTurnsPending > 0;
+  if (automatic) session.automaticTurnsPending -= 1;
   else if (session.steerPending > 0) session.steerPending -= 1;
   else return false;
   beginTurn(session);
+  session.turn.automatic = automatic;
   return true;
 }
 
@@ -4356,6 +4383,7 @@ function beginTurn(session, input, peerResponse = false) {
     ? Boolean(session.lastKoreanRequest)
     : isKoreanPrompt(input);
   session.lastKoreanRequest = koreanRequest;
+  if (input !== undefined) session.lastWaitLine = null;
   session.turn = {
     id: turnId,
     sawStreamText: false,
@@ -8382,6 +8410,41 @@ async function runSelfTest() {
   if (continuationSession.turn?.koreanRequest
     || normalizeProgressText(continuationSession.turn, "Now continue the implementation.") === "") {
     throw new Error("Claude automatic turn changed English progress filtering");
+  }
+  // 자동 턴의 같은 대기 문구는 한 번만 보이고, 문구가 바뀌거나 숫자가 있으면 보인다.
+  for (const [line, shown, beforeTool] of [
+    ["관리 검사가 계속 진행 중입니다.", true],
+    ["관리 검사가 계속 진행 중입니다.", false],
+    ["화면 검사를 기다리는 중입니다.", true],
+    ["검사 675개가 통과했고 나머지를 기다립니다.", true],
+    ["검사 675개가 통과했고 나머지를 기다립니다.", true],
+    ["결과가 나오면 알려 드리겠습니다.", true, true],
+    ["결과가 나오면 알려 드리겠습니다.", false, true],
+  ]) {
+    const waitCaptured = [];
+    process.stdout.write = (chunk) => {
+      waitCaptured.push(String(chunk));
+      return true;
+    };
+    try {
+      continuationSession.turn = null;
+      continuationSession.automaticTurnsPending = 1;
+      beginUntrackedTurn(continuationSession, { type: "assistant", parent_tool_use_id: null });
+      for (const event of [
+        { type: "message_start", message: {} },
+        { type: "content_block_start", index: 0, content_block: { type: "text" } },
+        { type: "content_block_delta", index: 0, delta: { text: line } },
+        { type: "content_block_stop", index: 0 },
+        ...(beforeTool ? [{ type: "content_block_start", index: 1, content_block: { type: "tool_use" } }] : []),
+        { type: "message_stop" },
+      ]) await processStreamEvent(continuationSession, { event });
+      finishTurn(continuationSession);
+    } finally {
+      process.stdout.write = stdoutWrite;
+    }
+    if (waitCaptured.join("").includes(line) !== shown) {
+      throw new Error(`Claude automatic wait line self-test failed: ${line} ${waitCaptured.join("")}`);
+    }
   }
   const contextCaptured = [];
   process.stdout.write = (chunk) => {
