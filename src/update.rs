@@ -23,14 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Updated Plan이 화면 절반을 넘으면 더 길어지지 않고, 지난 단계와 남은 단계를 …로 접어 현재 단계가 보이게 합니다.",
-    "Claude가 Monitor 알림을 받을 때마다 \"계속 기다립니다\" 같은 대기 문장이 줄줄이 쌓이지 않고, 같은 문구는 한 번만 보이며 바뀔 때만 다시 보입니다.",
+    "DevezCode에서 링크를 누르면 브라우저가 두 번 열리던 문제를 고쳤습니다. 이제 'URL 바로 열기' 설정(인앱 탭·기본 브라우저)대로 한 번만 열립니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "An Updated Plan taller than half the screen stops growing and folds earlier and later steps into … so the current step stays visible.",
-    "Claude no longer stacks waiting lines like \"Still waiting\" on every Monitor event; the same line shows once and again only when its wording changes.",
+    "Fixed links opening twice when clicked in DevezCode. They now open once, where DevezCode's URL open setting points.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

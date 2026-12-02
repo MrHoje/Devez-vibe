@@ -5539,7 +5539,9 @@ fn execute_local_action(
             }
         }
         Action::OpenUrl(url) => {
-            if let Err(error) = open_url(&url) {
+            if !devezcode::delegate_open_url(&url)
+                && let Err(error) = open_url(&url)
+            {
                 state.push_notice(BlockKind::Warning, "Browser open failed", error.to_string());
             }
         }

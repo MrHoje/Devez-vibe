@@ -130,6 +130,22 @@ pub fn room_id() -> Option<String> {
         .filter(|room| !room.is_empty())
 }
 
+/// DevezCode가 `DEVEZCODE_OPEN_URL`로 위임을 알린 방에서는 웹 링크를 호스트에 넘긴다.
+/// 호스트도 같은 클릭으로 열면 두 번 열리므로, 호스트가 'URL 바로 열기' 설정대로 한 번만 연다.
+pub fn delegate_open_url(url: &str) -> bool {
+    let Some(request) = env::var_os("DEVEZCODE_OPEN_URL").and_then(|_| open_url_osc(url)) else {
+        return false;
+    };
+    let mut out = std::io::stdout();
+    out.write_all(request.as_bytes()).and_then(|()| out.flush()).is_ok()
+}
+
+/// 제어 문자는 OSC를 끊고 뒤를 터미널 명령으로 만들 수 있어 넘기지 않는다.
+fn open_url_osc(url: &str) -> Option<String> {
+    ((url.starts_with("http://") || url.starts_with("https://")) && !url.contains(char::is_control))
+        .then(|| format!("\x1b]777;devez-open-url-v1;{url}\x07"))
+}
+
 /// Publishes the session state DevezCode paints around the terminal. Called
 /// from every frame; cheap when nothing changed.
 pub fn sync(thread_id: &str, busy: bool, compacting: bool, loading: bool, waiting: bool) {
@@ -400,6 +416,17 @@ mod tests {
         assert_eq!(sanitize("room-1_a"), "room-1_a");
         assert_eq!(sanitize("../etc/room 2"), "etcroom2");
         assert_eq!(sanitize("///"), "");
+    }
+
+    #[test]
+    fn only_plain_web_links_go_to_the_host() {
+        assert_eq!(
+            open_url_osc("https://claude.ai/artifact/a?b=1;c").as_deref(),
+            Some("\x1b]777;devez-open-url-v1;https://claude.ai/artifact/a?b=1;c\x07")
+        );
+        assert_eq!(open_url_osc("file:///C:/Temp/preview.html"), None);
+        assert_eq!(open_url_osc("https://a.dev/\x07\x1b]0;title"), None);
+        assert_eq!(open_url_osc("https://a.dev/\u{9c}"), None);
     }
 
     #[test]
