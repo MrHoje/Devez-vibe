@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "답변에서 백틱(`)으로 감싼 Windows 파일 경로가 링크로 표시되고, 누르면 기본 앱으로 열립니다. 두 줄로 접힌 경로도 열립니다.",
+    "DevezCode에서 첫 줄이 빈 글을 붙여넣은 뒤 Enter를 눌러도 프롬프트가 전송되지 않던 문제를 수정했습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Windows file paths in backticks now show as links and open in their default app when clicked, even when they wrap onto two lines.",
+    "Fixed an issue where pressing Enter did not submit a prompt after pasting text that starts with a blank line in DevezCode.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

@@ -3957,6 +3957,8 @@ pub struct AppState {
     /// The syllable the host's IME is still composing, drawn at the cursor
     /// without being part of the draft. See `preedit`.
     composer_preedit: String,
+    /// The announced Enter may have to wait for the session to be ready.
+    pub host_enter_pending: bool,
     composer_images: Vec<String>,
     /// The draft `Ctrl+S` set aside, waiting for the chord that brings it back.
     stashed_prompt: Option<StashedPrompt>,
@@ -4397,6 +4399,7 @@ impl AppState {
             shell_mode: false,
             draft_shell_mode: false,
             composer_preedit: String::new(),
+            host_enter_pending: false,
             composer_images: Vec::new(),
             stashed_prompt: None,
             composer_undo: VecDeque::new(),
@@ -8657,6 +8660,14 @@ impl AppState {
         }
         self.composer_preedit = text.to_owned();
         true
+    }
+
+    pub fn take_host_enter(&mut self, key: &KeyEvent) -> bool {
+        key.kind != KeyEventKind::Release
+            && std::mem::take(&mut self.host_enter_pending)
+            && key.kind == KeyEventKind::Press
+            && key.code == KeyCode::Enter
+            && key.modifiers.is_empty()
     }
 
     /// Keeps the preedit in step with what reaches the prompt. The committed

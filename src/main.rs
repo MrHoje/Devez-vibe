@@ -720,7 +720,7 @@ async fn await_thread(
     hold_session_keys: bool,
 ) -> Result<Startup> {
     let mut composer_paste = ComposerPasteBuffer::new();
-    let mut preedit_capture = PreeditCapture::default();
+    let mut preedit_capture = PreeditCapture::new();
     let mut alt_code = AltCodeKeys::default();
     let mut spinner_tick = tokio::time::interval(Duration::from_millis(120));
     spinner_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -785,13 +785,18 @@ async fn await_thread(
                         if held.is_some() && matches!(key.code, KeyCode::Enter | KeyCode::Tab) =>
                     {
                         renderer.clear_selection();
-                        let expected = state.editor.collapsed_paste_text();
-                        let (text, passes) = split_session_key(
-                            &mut composer_paste,
-                            key,
-                            expected.as_deref(),
-                            Instant::now(),
-                        );
+                        let host_enter = state.take_host_enter(&key);
+                        let (text, passes) = if host_enter {
+                            (Vec::new(), true)
+                        } else {
+                            let expected = state.editor.collapsed_paste_text();
+                            split_session_key(
+                                &mut composer_paste,
+                                key,
+                                expected.as_deref(),
+                                Instant::now(),
+                            )
+                        };
                         let action = apply_composer_inputs_with_scroll(state, renderer, text);
                         // Tab picks the role the turn opens with, and a slash or shell
                         // command needs the session, so those wait for it. Any other
@@ -804,6 +809,9 @@ async fn await_thread(
                             action
                         } else if key.code == KeyCode::Tab || sends && !state.enter_steers() {
                             if let Some(held) = held.as_mut() {
+                                if host_enter {
+                                    state.host_enter_pending = true;
+                                }
                                 hold_for_session(held, state, &mut alt_code, Ok(Event::Key(key)));
                             }
                             action
@@ -816,19 +824,18 @@ async fn await_thread(
                         }
                     }
                     Some(Ok(Event::Key(key))) if preedit_capture.claims(&key) => {
-                        match preedit_capture.observe(alt_code.normalize(key)) {
-                            PreeditInput::Update(text) => apply_composer_preedit_update(
-                                state,
-                                &mut composer_paste,
-                                &text,
-                            ),
-                            _ => Action::None,
-                        }
+                        apply_composer_preedit_input(
+                            state,
+                            &mut composer_paste,
+                            preedit_capture.observe(alt_code.normalize(key)),
+                        )
                     }
                     Some(Ok(Event::Key(key))) => {
                         let key = alt_code.normalize(key);
                         renderer.clear_selection();
-                        if suppress_side_exit_key(
+                        if let Some(action) = handle_host_enter(state, renderer, key) {
+                            action
+                        } else if suppress_side_exit_key(
                             &mut side_exit_key_guard,
                             &key,
                             Instant::now(),
@@ -873,6 +880,7 @@ async fn await_thread(
                         })
                     }
                     Some(Ok(Event::Paste(text))) => {
+                        state.host_enter_pending = false;
                         renderer.clear_selection();
                         if composer_paste.take_discarded_paste(&text) {
                             // The shortcut already expanded the block this
@@ -1217,7 +1225,7 @@ async fn choose_startup_session(
     let editor = Editor::default();
     let mut events = EventStream::new();
     let mut paste_burst = PasteBurst::new();
-    let mut preedit_capture = PreeditCapture::default();
+    let mut preedit_capture = PreeditCapture::new();
     let mut alt_code = AltCodeKeys::default();
     let mut composer_notice = None;
 
@@ -1802,7 +1810,7 @@ async fn event_loop(
 ) -> Result<()> {
     let mut update_rx = Some(update_rx);
     let mut composer_paste = ComposerPasteBuffer::new();
-    let mut preedit_capture = PreeditCapture::default();
+    let mut preedit_capture = PreeditCapture::new();
     let mut alt_code = AltCodeKeys::default();
     let mut activity_tick = tokio::time::interval(Duration::from_millis(80));
     activity_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -1956,19 +1964,12 @@ async fn event_loop(
             terminal_event = input_hub::next_event() => {
                 match terminal_event {
                     Some(Ok(Event::Key(key))) if preedit_capture.claims(&key) => {
-                        match preedit_capture.observe(alt_code.normalize(key)) {
-                            PreeditInput::Update(text) => {
-                                let input_state =
-                                    focused_state_mut(state, &mut btw_state, split_focus);
-                                input_log::record(|| format!("preedit {text:?}"));
-                                apply_composer_preedit_update(
-                                    input_state,
-                                    &mut composer_paste,
-                                    &text,
-                                )
-                            }
-                            _ => Action::None,
-                        }
+                        let input_state = focused_state_mut(state, &mut btw_state, split_focus);
+                        apply_composer_preedit_input(
+                            input_state,
+                            &mut composer_paste,
+                            preedit_capture.observe(alt_code.normalize(key)),
+                        )
                     }
                     Some(Ok(Event::Key(key))) => {
                         let key = alt_code.normalize(key);
@@ -1986,17 +1987,18 @@ async fn event_loop(
                                 )
                             });
                         }
-                        if let Some(next_focus) =
-                            btw_focus_after_key(btw_state.is_some(), split_focus, &key)
+                        let has_btw = btw_state.is_some();
+                        let input_state = focused_state_mut(state, &mut btw_state, split_focus);
+                        if let Some(action) = handle_host_enter(input_state, renderer, key) {
+                            action
+                        } else if let Some(next_focus) =
+                            btw_focus_after_key(has_btw, split_focus, &key)
                         {
-                            let input_state = focused_state_mut(state, &mut btw_state, split_focus);
                             flush_composer_paste(input_state, &mut composer_paste, Instant::now());
                             split_focus = next_focus;
                             renderer.clear_selection();
                             Action::Tick(true)
                         } else {
-                            let input_state =
-                                focused_state_mut(state, &mut btw_state, split_focus);
                             let paste_selection = composer_replace_range(renderer, input_state);
                             if suppress_side_exit_key(
                                 &mut side_exit_key_guard,
@@ -2143,6 +2145,7 @@ async fn event_loop(
                     }
                     Some(Ok(Event::Paste(text))) => {
                         let input_state = focused_state_mut(state, &mut btw_state, split_focus);
+                        input_state.host_enter_pending = false;
                         if input_log::enabled() {
                             let select_all = renderer.composer_select_all_active();
                             let selection = renderer.composer_selection_range();
@@ -7423,17 +7426,31 @@ fn flush_composer_paste_now(state: &mut AppState, buffer: &mut ComposerPasteBuff
     }
 }
 
-fn apply_composer_preedit_update(
+fn apply_composer_preedit_input(
     state: &mut AppState,
     buffer: &mut ComposerPasteBuffer,
-    text: &str,
+    input: PreeditInput,
 ) -> Action {
+    let (text, host_enter) = match input {
+        PreeditInput::Update(text) => (text, false),
+        PreeditInput::EnterBoundary => (String::new(), true),
+        _ => return Action::None,
+    };
+    input_log::record(|| format!("preedit {text:?} host_enter={host_enter}"));
     // A syllable and the key that ended its composition can still be waiting in
     // the paste classifier. Flushing them changes the editor even when that same
     // text already settled the preedit, so either change must request a repaint.
     let flushed = flush_composer_paste_now(state, buffer);
-    let preedit_changed = state.set_composer_preedit(text);
+    state.host_enter_pending = host_enter;
+    let preedit_changed = state.set_composer_preedit(&text);
     Action::Tick(flushed || preedit_changed)
+}
+
+fn handle_host_enter(state: &mut AppState, renderer: &mut Renderer, key: KeyEvent) -> Option<Action> {
+    state.take_host_enter(&key).then(|| {
+        renderer.clear_selection();
+        state.handle_key(key)
+    })
 }
 
 fn flush_composer_paste(
@@ -8417,13 +8434,71 @@ mod tests {
                     .is_empty()
             );
 
-            let action = apply_composer_preedit_update(&mut state, &mut buffer, "");
+            let action = apply_composer_preedit_input(
+                &mut state,
+                &mut buffer,
+                PreeditInput::Update(String::new()),
+            );
 
             assert!(matches!(action, Action::Tick(true)));
             assert_eq!(state.editor.text(), format!("가{trailing}"));
             assert_eq!(state.view().composer_preedit, "");
             assert!(!buffer.is_buffering());
         }
+    }
+
+    #[test]
+    fn host_enter_submits_a_collapsed_paste_that_starts_with_a_newline() {
+        let text = "\none\ntwo\nthree\nfour\nfive";
+        let mut state = starting_state();
+        let mut buffer = ComposerPasteBuffer::default();
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        let now = Instant::now();
+        assert!(apply_clipboard_text_paste(&mut state, &mut buffer, text, now));
+        assert_eq!(state.editor.paste_summary_lines(), Some(6));
+
+        apply_composer_preedit_input(&mut state, &mut buffer, PreeditInput::EnterBoundary);
+        let enter = press(KeyCode::Enter, KeyModifiers::NONE);
+        let release = KeyEvent {
+            kind: KeyEventKind::Release,
+            ..enter
+        };
+        assert!(handle_host_enter(&mut state, &mut renderer, release).is_none());
+
+        assert!(matches!(
+            handle_host_enter(&mut state, &mut renderer, enter),
+            Some(Action::Submit(prompt)) if prompt == text
+        ));
+        assert!(state.editor.is_empty());
+        assert!(handle_host_enter(&mut state, &mut renderer, enter).is_none());
+    }
+
+    #[test]
+    fn an_ime_end_and_a_modified_enter_keep_their_existing_input_paths() {
+        let mut state = starting_state();
+        let mut buffer = ComposerPasteBuffer::default();
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        let enter = press(KeyCode::Enter, KeyModifiers::NONE);
+        apply_composer_preedit_input(
+            &mut state,
+            &mut buffer,
+            PreeditInput::Update(String::new()),
+        );
+        assert!(handle_host_enter(&mut state, &mut renderer, enter).is_none());
+
+        state.handle_paste("first line");
+        apply_composer_preedit_input(&mut state, &mut buffer, PreeditInput::EnterBoundary);
+        let shift_enter = press(KeyCode::Enter, KeyModifiers::SHIFT);
+        assert!(handle_host_enter(&mut state, &mut renderer, shift_enter).is_none());
+        observe_composer_key_with_scroll(
+            &mut state,
+            &mut renderer,
+            &mut buffer,
+            shift_enter,
+            Instant::now(),
+        );
+        assert_eq!(state.editor.text(), "first line\n");
+        assert!(handle_host_enter(&mut state, &mut renderer, enter).is_none());
     }
 
     fn starting_state() -> AppState {
@@ -9863,7 +9938,7 @@ mod tests {
 
     #[test]
     fn raw_second_paste_expands_without_submitting_when_ctrl_v_is_not_forwarded() {
-        let pasted = "a\nb\nc\nd\ne\nf";
+        let pasted = "\na\nb\nc\nd\ne";
         let mut state = starting_state();
         state.handle_paste(pasted);
         let mut buffer = ComposerPasteBuffer::new();

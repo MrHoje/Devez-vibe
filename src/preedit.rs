@@ -16,11 +16,17 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 pub const PREEDIT_START: char = '\u{E000}';
 /// Closes a preedit frame. An empty frame means the composition ended.
 pub const PREEDIT_END: char = '\u{E001}';
+/// Closes an empty frame immediately before a plain Enter from the host.
+pub const PREEDIT_ENTER_END: char = '\u{E002}';
 
 /// Tells DevezCode that preedit frames are understood, so it may send them and
 /// stop painting its own preview.
 pub fn support_signal() -> String {
-    "\x1b]777;devez-preedit-v2;1\x07".to_owned()
+    let mut signal = "\x1b]777;devez-preedit-v2;1\x07".to_owned();
+    if crate::devezcode::room_id().is_some() {
+        signal.push_str("\x1b]777;devez-preedit-v3;1\x07");
+    }
+    signal
 }
 
 /// What a key turned out to be once the preedit frames are taken out.
@@ -32,6 +38,7 @@ pub enum PreeditInput {
     Swallowed,
     /// A frame closed: the preedit is now this text, empty when it ended.
     Update(String),
+    EnterBoundary,
 }
 
 /// Collects the characters between the two frame markers.
@@ -40,13 +47,24 @@ pub struct PreeditCapture {
     buffer: Option<String>,
     /// The frame character whose press was counted, so its release is not.
     pressed: Option<char>,
+    hosted: bool,
 }
 
 impl PreeditCapture {
+    pub fn new() -> Self {
+        Self {
+            hosted: crate::devezcode::room_id().is_some(),
+            ..Self::default()
+        }
+    }
+
     /// True when this key belongs to a frame rather than to the prompt.
     pub fn claims(&self, key: &KeyEvent) -> bool {
         match key.code {
             KeyCode::Char(PREEDIT_START | PREEDIT_END) => true,
+            KeyCode::Char(PREEDIT_ENTER_END) if key.kind == KeyEventKind::Release => {
+                self.buffer.is_some() || self.pressed == Some(PREEDIT_ENTER_END)
+            }
             KeyCode::Char(_) => self.buffer.is_some(),
             _ => false,
         }
@@ -80,6 +98,10 @@ impl PreeditCapture {
                 Some(text) => PreeditInput::Update(text),
                 None => PreeditInput::Swallowed,
             },
+            PREEDIT_ENTER_END if self.hosted && self.buffer.as_deref() == Some("") => {
+                self.buffer = None;
+                PreeditInput::EnterBoundary
+            }
             _ => {
                 if let Some(buffer) = &mut self.buffer {
                     buffer.push(ch);
@@ -117,7 +139,12 @@ mod tests {
 
     #[test]
     fn support_signal_requests_host_owned_preedit_decoration() {
-        assert_eq!(support_signal(), "\x1b]777;devez-preedit-v2;1\x07");
+        let signal = support_signal();
+        assert!(signal.starts_with("\x1b]777;devez-preedit-v2;1\x07"));
+        assert_eq!(
+            signal.ends_with("\x1b]777;devez-preedit-v3;1\x07"),
+            crate::devezcode::room_id().is_some()
+        );
     }
 
     #[test]
@@ -184,6 +211,27 @@ mod tests {
             capture.observe(key(PREEDIT_END, KeyEventKind::Press)),
             PreeditInput::Update(String::new())
         );
+    }
+
+    #[test]
+    fn only_a_hosted_empty_enter_frame_marks_the_following_key() {
+        for hosted in [true, false] {
+            let mut capture = PreeditCapture {
+                hosted,
+                ..PreeditCapture::default()
+            };
+            let end = key(PREEDIT_ENTER_END, KeyEventKind::Release);
+            assert_eq!(capture.observe(end), PreeditInput::Key(end));
+            capture.observe(key(PREEDIT_START, KeyEventKind::Release));
+            assert_eq!(
+                capture.observe(end),
+                if hosted {
+                    PreeditInput::EnterBoundary
+                } else {
+                    PreeditInput::Swallowed
+                }
+            );
+        }
     }
 
     #[test]
