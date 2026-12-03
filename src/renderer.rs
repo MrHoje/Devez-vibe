@@ -13091,7 +13091,13 @@ fn markdown_line(
         }
         if rest.starts_with('`') {
             if let Some((code, consumed)) = inline_code(rest) {
-                push_highlight_span(&mut spans, code, Tone::InlineCode, false);
+                // 백틱으로 감싼 Windows 절대 경로는 파일 링크처럼 눌러 연다.
+                if is_windows_drive_path(code) && !code.contains(char::is_control) {
+                    push_highlight_span(&mut spans, code, Tone::MarkdownLink, false);
+                    links.push((code.to_owned(), markdown_link_open_target(code)));
+                } else {
+                    push_highlight_span(&mut spans, code, Tone::InlineCode, false);
+                }
                 index += consumed;
                 continue;
             }
@@ -20172,6 +20178,53 @@ mod tests {
             Some(Pick::OpenLink(
                 "D:/eGhisSource/eGhisCCC/docs/work-item-analysis-process-spec.md".to_owned()
             ))
+        );
+    }
+
+    #[test]
+    fn backticked_windows_paths_open_on_every_wrapped_row() {
+        let path = r"C:\Users\me\AppData\Local\Temp\scratchpad\start-layouts-3.html";
+        let lines = markdown_line(
+            "",
+            Tone::Plain,
+            &format!("`{path}`"),
+            Tone::Plain,
+            false,
+            40,
+            false,
+            false,
+        );
+        let picks_to = |lines: &[PaintLine], target: &str| {
+            lines
+                .iter()
+                .flat_map(|line| line.pick.iter().flat_map(|picks| picks.0.iter()))
+                .filter(|(_, _, pick)| matches!(pick, Pick::OpenLink(open) if open == target))
+                .count()
+        };
+
+        assert!(lines.len() > 1, "the path wraps");
+        assert!(lines.iter().all(|line| line.pick.is_some()));
+        assert_eq!(picks_to(&lines, path), path.chars().count());
+
+        let lines = markdown_line(
+            "",
+            Tone::Plain,
+            r"`D:\src\main.rs:83` 와 `/model`",
+            Tone::Plain,
+            false,
+            100,
+            false,
+            false,
+        );
+        assert_eq!(
+            picks_to(&lines, r"D:\src\main.rs"),
+            r"D:\src\main.rs:83".chars().count()
+        );
+        assert!(
+            lines[0]
+                .tail
+                .iter()
+                .any(|span| span.text == "/model" && span.tone == Tone::InlineCode)
         );
     }
 

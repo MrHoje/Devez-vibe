@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "DevezCode에서 링크를 누르면 브라우저가 두 번 열리던 문제를 고쳤습니다. 이제 'URL 바로 열기' 설정(인앱 탭·기본 브라우저)대로 한 번만 열립니다.",
+    "답변에서 백틱(`)으로 감싼 Windows 파일 경로가 링크로 표시되고, 누르면 기본 앱으로 열립니다. 두 줄로 접힌 경로도 열립니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Fixed links opening twice when clicked in DevezCode. They now open once, where DevezCode's URL open setting points.",
+    "Windows file paths in backticks now show as links and open in their default app when clicked, even when they wrap onto two lines.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
