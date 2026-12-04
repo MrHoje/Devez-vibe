@@ -1,3 +1,5 @@
+use crate::terminal_width::{cell_units, use_devezcode_graphemes};
+
 pub const ATTACHMENT_PLACEHOLDER: char = '\u{fffc}';
 
 /// How many lines a paste needs before the composer shows it as one summary.
@@ -233,16 +235,7 @@ impl Editor {
             return;
         }
         if self.cursor > 0 {
-            self.leave_history();
-            self.cursor -= 1;
-            self.buffer.remove(self.cursor);
-            if self
-                .collapsed_paste_start
-                .is_some_and(|start| self.cursor < start)
-            {
-                self.collapsed_paste_start = self.collapsed_paste_start.map(|start| start - 1);
-                self.collapsed_paste_end = self.collapsed_paste_end.map(|end| end - 1);
-            }
+            self.delete_display_range(self.cell_span(self.cursor - 1));
         }
     }
 
@@ -252,15 +245,7 @@ impl Editor {
         }
         self.move_to_collapsed_paste_end();
         if self.cursor < self.buffer.len() {
-            self.leave_history();
-            self.buffer.remove(self.cursor);
-            if self
-                .collapsed_paste_start
-                .is_some_and(|start| self.cursor < start)
-            {
-                self.collapsed_paste_start = self.collapsed_paste_start.map(|start| start - 1);
-                self.collapsed_paste_end = self.collapsed_paste_end.map(|end| end - 1);
-            }
+            self.delete_display_range(self.cell_span(self.cursor));
         }
     }
 
@@ -270,8 +255,8 @@ impl Editor {
             .is_some_and(|end| self.cursor == end)
         {
             self.cursor = self.collapsed_paste_start.unwrap_or(self.cursor);
-        } else {
-            self.cursor = self.cursor.saturating_sub(1);
+        } else if self.cursor > 0 {
+            self.cursor = self.cell_span(self.cursor - 1).start;
         }
     }
 
@@ -281,9 +266,29 @@ impl Editor {
             .is_some_and(|start| self.cursor == start)
         {
             self.cursor = self.collapsed_paste_end.unwrap_or(self.cursor);
-        } else {
-            self.cursor = (self.cursor + 1).min(self.buffer.len());
+        } else if self.cursor < self.buffer.len() {
+            self.cursor = self.cell_span(self.cursor).end;
         }
+    }
+
+    fn cell_span(&self, index: usize) -> std::ops::Range<usize> {
+        let boundary = |ch: &char| matches!(*ch, '\n' | ATTACHMENT_PLACEHOLDER);
+        if !use_devezcode_graphemes() || boundary(&self.buffer[index]) {
+            return index..index + 1;
+        }
+        let start = self.buffer[..index].iter().rposition(boundary).map_or(0, |i| i + 1);
+        let end = self.buffer[index..].iter().position(boundary)
+            .map_or(self.buffer.len(), |i| index + i);
+        let line: String = self.buffer[start..end].iter().collect();
+        let mut start = start;
+        for (unit, _) in cell_units(&line) {
+            let end = start + unit.chars().count();
+            if index < end {
+                return start..end;
+            }
+            start = end;
+        }
+        index..index + 1
     }
 
     pub fn move_home(&mut self) {
@@ -857,6 +862,27 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::Editor;
+
+    #[test]
+    fn moving_and_deleting_in_the_embedded_composer_keeps_emoji_together() {
+        crate::terminal_width::with_devezcode_graphemes(|| {
+            let mut editor = Editor::default();
+            editor.set_text("A👩‍💻B");
+            editor.move_left();
+            assert_eq!(editor.cursor(), 4);
+            editor.move_left();
+            assert_eq!(editor.cursor(), 1);
+            editor.move_right();
+            assert_eq!(editor.cursor(), 4);
+            editor.backspace();
+            assert_eq!(editor.text(), "AB");
+            editor.set_text("A1️⃣B");
+            editor.move_left();
+            editor.move_left();
+            editor.delete();
+            assert_eq!(editor.text(), "AB");
+        });
+    }
 
     #[test]
     fn delete_word_left_can_be_yanked_back() {

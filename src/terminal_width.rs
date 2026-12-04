@@ -13,9 +13,11 @@ use unicode_width::{
     UnicodeWidthChar as ModernUnicodeWidthChar, UnicodeWidthStr as ModernUnicodeWidthStr,
 };
 
-/// Width API shared by every terminal-facing module. Standalone dvz keeps
-/// modern Unicode widths; DevezCode's explicit profile follows the bundled
-/// xterm 6 Unicode 6 provider instead.
+mod graphemes;
+
+pub(crate) const GRAPHEME_WIDTH_SIGNAL: &str = "\x1b]777;devez-width-v1;graphemes\x07";
+
+/// Standalone terminals and older DevezCode hosts retain their width rules.
 pub(crate) struct UnicodeWidthChar;
 pub(crate) struct UnicodeWidthStr;
 
@@ -30,6 +32,9 @@ impl UnicodeWidthChar {
 
 impl UnicodeWidthStr {
     pub(crate) fn width(text: &str) -> usize {
+        if use_devezcode_graphemes() {
+            return cell_units(text).map(|(_, width)| width).sum();
+        }
         if !use_devezcode_xterm_widths() {
             return ModernUnicodeWidthStr::width(text);
         }
@@ -39,13 +44,43 @@ impl UnicodeWidthStr {
     }
 }
 
-/// Characters this build and the host may size differently. The xterm 6 profile
-/// keeps a modern emoji at one cell, while the console layer that replays our
-/// output sizes it as two. A mid-row patch on such a row therefore comes back
-/// with its columns shifted, exactly as a wide glyph does, so callers treat
-/// those rows as wide and reprint them whole from column zero.
-pub(crate) fn width_may_differ_on_host(ch: char) -> bool {
-    UnicodeWidthChar::width(ch).unwrap_or(0) != ModernUnicodeWidthChar::width(ch).unwrap_or(0)
+pub(crate) fn cell_units(mut text: &str) -> impl Iterator<Item = (&str, usize)> {
+    let graphemes = use_devezcode_graphemes();
+    std::iter::from_fn(move || {
+        let (unit, width) = if graphemes {
+            graphemes::first_cell(text)?
+        } else {
+            let ch = text.chars().next()?;
+            (&text[..ch.len_utf8()], UnicodeWidthChar::width(ch).unwrap_or(0))
+        };
+        text = &text[unit.len()..];
+        Some((unit, width))
+    })
+}
+
+/// Rows where ConPTY advances differently need a sequential repaint from the left.
+pub(crate) fn width_may_differ_on_host(text: &str) -> bool {
+    if use_devezcode_graphemes() {
+        return console_width(text) != UnicodeWidthStr::width(text);
+    }
+    text.chars().any(|ch| {
+        UnicodeWidthChar::width(ch).unwrap_or(0) != ModernUnicodeWidthChar::width(ch).unwrap_or(0)
+    })
+}
+
+/// ConPTY advances on these format marks. Strip them only when painting.
+pub(crate) fn is_console_only_invisible(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061c}'
+            | '\u{200b}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
 }
 
 /// Exact combining ranges from the bundled xterm 6 `UnicodeV6.ts` provider.
@@ -385,6 +420,14 @@ fn xterm_unicode6_width(codepoint: u32) -> usize {
 /// stay under so a row never wraps itself onto the next line.
 pub(crate) fn console_width_char(ch: char) -> usize {
     let displayed = UnicodeWidthChar::width(ch).unwrap_or(0);
+    if use_devezcode_graphemes() {
+        // The system ConPTY may advance once per UTF-16 unit even when xterm joins them.
+        return if ch.is_control() || is_console_only_invisible(ch) {
+            0
+        } else {
+            displayed.max(ch.len_utf16())
+        };
+    }
     if !use_devezcode_xterm_widths() {
         return displayed;
     }
@@ -402,6 +445,18 @@ pub(crate) fn console_width(text: &str) -> usize {
     text.chars().map(console_width_char).sum()
 }
 
+pub(crate) fn wrap_width(unit: &str, width: usize) -> usize {
+    if use_devezcode_graphemes() { width.max(console_width(unit)) } else { width }
+}
+
+#[cfg(not(test))]
+pub(crate) fn use_devezcode_graphemes() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        env::var("DEVEZCODE_TERM_WIDTH_PROFILE").as_deref() == Ok("xterm6-graphemes-v1")
+    })
+}
+
 #[cfg(not(test))]
 fn use_devezcode_xterm_widths() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -414,6 +469,20 @@ fn use_devezcode_xterm_widths() -> bool {
 thread_local! {
     static TEST_DEVEZCODE_XTERM_WIDTHS: TestCell<bool> = const { TestCell::new(false) };
     static TEST_DEVEZCODE_PAW_WIDTH: TestCell<bool> = const { TestCell::new(false) };
+    static TEST_DEVEZCODE_GRAPHEMES: TestCell<bool> = const { TestCell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn use_devezcode_graphemes() -> bool {
+    TEST_DEVEZCODE_GRAPHEMES.get()
+}
+
+#[cfg(test)]
+pub(crate) fn with_devezcode_graphemes<T>(test: impl FnOnce() -> T) -> T {
+    let previous = TEST_DEVEZCODE_GRAPHEMES.replace(true);
+    let result = test();
+    TEST_DEVEZCODE_GRAPHEMES.set(previous);
+    result
 }
 
 #[cfg(test)]
@@ -476,11 +545,15 @@ pub(crate) fn circled_decimal(ch: char, expand: bool) -> Option<&'static str> {
     (expand && ('⑩'..='⑳').contains(&ch)).then(|| DECIMALS[ch as usize - '⑩' as usize])
 }
 
-pub(crate) fn display_char_width(ch: char, expand_circled: bool) -> usize {
-    match circled_decimal(ch, expand_circled) {
-        Some(digits) => digits.len(),
-        None => UnicodeWidthChar::width(ch).unwrap_or(0),
+pub(crate) fn display_unit(unit: &str, expand_circled: bool) -> &str {
+    let mut chars = unit.chars();
+    if let Some(ch) = chars.next()
+        && chars.next().is_none()
+        && let Some(digits) = circled_decimal(ch, expand_circled)
+    {
+        return digits;
     }
+    unit
 }
 
 /// `textwrap` hardcodes the modern `unicode-width` crate. Build the same
@@ -496,12 +569,14 @@ pub(crate) fn wrap_ascii_space(
     let mut fragments = Vec::new();
     let mut start = 0;
     let mut in_whitespace = false;
-    for (index, ch) in text.char_indices() {
-        if in_whitespace && ch != ' ' {
+    let mut index = 0;
+    for (unit, _) in cell_units(text) {
+        if in_whitespace && unit != " " {
             push_fragment_parts(&mut fragments, &text[start..index], line_width, expand_circled);
             start = index;
         }
-        in_whitespace = ch == ' ';
+        in_whitespace = unit == " ";
+        index += unit.len();
     }
     if start < text.len() {
         push_fragment_parts(&mut fragments, &text[start..], line_width, expand_circled);
@@ -519,12 +594,8 @@ pub(crate) fn wrap_ascii_space(
             let mut output = String::new();
             for (index, fragment) in line.iter().enumerate() {
                 if expand_circled {
-                    for ch in fragment.word.chars() {
-                        if let Some(digits) = circled_decimal(ch, true) {
-                            output.push_str(digits);
-                        } else {
-                            output.push(ch);
-                        }
+                    for (unit, _) in cell_units(fragment.word) {
+                        output.push_str(display_unit(unit, true));
                     }
                 } else {
                     output.push_str(fragment.word);
@@ -557,9 +628,12 @@ fn push_fragment_parts<'a>(
 
     let mut start = 0;
     let mut width = 0;
-    for (index, ch) in word.char_indices() {
-        let char_width = display_char_width(ch, expand_circled);
-        if width > 0 && width + char_width > line_width {
+    let mut index = 0;
+    for (unit, cell_width) in cell_units(word) {
+        let displayed = display_unit(unit, expand_circled);
+        let cell_width = if displayed == unit { cell_width } else { displayed.len() };
+        let physical_width = wrap_width(displayed, cell_width);
+        if width > 0 && width + physical_width > line_width {
             output.push(TerminalFragment {
                 word: &word[start..index],
                 whitespace: "",
@@ -568,7 +642,8 @@ fn push_fragment_parts<'a>(
             start = index;
             width = 0;
         }
-        width += char_width;
+        width += physical_width;
+        index += unit.len();
     }
     output.push(TerminalFragment {
         word: &word[start..],
@@ -580,6 +655,22 @@ fn push_fragment_parts<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_graphemes_use_xterm_cells_and_keep_physical_width_separate() {
+        with_devezcode_graphemes(|| {
+            let text = "★한🫠👩‍💻🇰🇷1️⃣👍🏽a\u{0301}";
+            assert_eq!(
+                cell_units(text).collect::<Vec<_>>(),
+                [("★", 1), ("한", 2), ("🫠", 2), ("👩‍💻", 2), ("🇰🇷", 2),
+                    ("1️⃣", 2), ("👍🏽", 2), ("a\u{0301}", 1)]
+            );
+            assert_eq!(UnicodeWidthStr::width(text), 14);
+            assert_eq!(console_width("👩‍💻"), 5);
+            assert!(width_may_differ_on_host("👩‍💻"));
+            assert_eq!(wrap_ascii_space("A👩‍💻B", 6, false), ["A👩‍💻", "B"]);
+        });
+    }
 
     /// Measured on Windows by writing each character to a console and reading
     /// the cursor column back. The middle dot and arrows ride in the status
