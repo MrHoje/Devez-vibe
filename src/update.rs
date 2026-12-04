@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "동영상 파일을 끌어 놓거나 붙여 넣으면 경로 대신 [Video #1]처럼 첨부로 표시됩니다.",
+    "Rex에서 Devez Vibe를 실행하면 터미널 제목에 앱 이름이 표시되고 Activity에서 작업 상태를 확인할 수 있습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Dropping or pasting a video file now shows it as an attachment like [Video #1] instead of its path.",
+    "When you run Devez Vibe in Rex, its name appears in the terminal title and you can check its status in Activity.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

@@ -38,6 +38,7 @@ use crate::{
         WelcomeView, WorkflowRun,
         format_clock_time, format_elapsed, visible_window,
     },
+    rex_activity::Activity as RexActivity,
     rollout::{PlanSnapshot, Rollout, RolloutEvent, RolloutKind},
     theme::{self, Skin, ThemeKind},
 };
@@ -4196,6 +4197,7 @@ pub struct AppState {
     /// 완료 표시에 붙는 벽시계 시각. 경과 시간과 달리 되짚어 계산할 수 없어
     /// 턴이 끝나는 순간에만 기록한다.
     last_completed_at: Option<chrono::DateTime<chrono::Local>>,
+    rex_turn_result: RexActivity,
     branch: Option<(String, bool)>,
     /// Folder the agent moved into mid-session (Claude's EnterWorktree); the
     /// branch badge follows it while `cwd` keeps the session's own folder.
@@ -4535,6 +4537,7 @@ impl AppState {
             held_final_frame_ticks: 0,
             last_completed_duration: None,
             last_completed_at: None,
+            rex_turn_result: RexActivity::Idle,
             branch,
             branch_cwd: None,
             five_hour_percent,
@@ -5577,6 +5580,7 @@ impl AppState {
         }
         self.thread_id = thread_id;
         self.resume_id = String::new();
+        self.rex_turn_result = RexActivity::Idle;
         let cwd = plain_folder(cwd);
         if self.cwd != cwd {
             if project_settings_key(&self.cwd) != project_settings_key(&cwd) {
@@ -7017,6 +7021,7 @@ impl AppState {
 
     pub fn set_turn_started(&mut self, turn_id: String) {
         self.claude_usage_limit_reset = None;
+        self.rex_turn_result = RexActivity::Idle;
         self.pending_async_answer = None;
         let acknowledging_local_prompt = self.busy && self.turn_id.is_none();
         if self.turn_id.as_deref() != Some(turn_id.as_str()) && !acknowledging_local_prompt {
@@ -7181,6 +7186,7 @@ impl AppState {
     }
 
     fn begin_turn_prompt(&mut self, mut prompt: Block, started_at: Instant) {
+        self.rex_turn_result = RexActivity::Idle;
         // 웹 검색 줄은 검색이 끝나도 다음 출력까지 진행 영역에 남는다. 이 프롬프트보다
         // 먼저 일어난 일이므로, 카드가 그 위에 놓이지 않게 먼저 확정한다.
         self.settle_web_search_run();
@@ -7429,6 +7435,9 @@ impl AppState {
     }
 
     pub fn set_request_failed(&mut self, message: impl Into<String>) {
+        if self.busy {
+            self.rex_turn_result = RexActivity::Error;
+        }
         let never_started = self.busy && self.turn_id.is_none() && !self.turn_response_started;
         let queued = self.queued_input_pending;
         self.queued_input_pending = false;
@@ -10011,6 +10020,25 @@ impl AppState {
         )
     }
 
+    pub(crate) fn rex_activity(&self) -> RexActivity {
+        match self.pending {
+            Some(PendingInteraction::Approval { .. } | PendingInteraction::McpApproval(_)) => {
+                RexActivity::Approval
+            }
+            Some(PendingInteraction::Login { .. }) => RexActivity::Authentication,
+            Some(PendingInteraction::McpForm(_) | PendingInteraction::McpUrl { .. }) => {
+                RexActivity::Question
+            }
+            Some(PendingInteraction::UserInput { .. }) if !self.async_answer_waiting_for_stop() => {
+                RexActivity::Question
+            }
+            _ if self.host_busy() || self.compacting() || self.host_loading() => {
+                RexActivity::Working
+            }
+            _ => self.rex_turn_result,
+        }
+    }
+
     fn async_answer_waiting_for_stop(&self) -> bool {
         self.pending_async_answer.is_some()
             && matches!(&self.pending, Some(PendingInteraction::UserInput { id, .. }) if is_async_question(id))
@@ -10890,6 +10918,17 @@ impl AppState {
                 let successful = !self.turn_interrupted
                     && turn_error.is_none()
                     && !matches!(turn_status, Some("failed" | "aborted" | "interrupted"));
+                if self.busy {
+                    self.rex_turn_result = if successful {
+                        RexActivity::Done
+                    } else if self.turn_interrupted
+                        || matches!(turn_status, Some("aborted" | "interrupted"))
+                    {
+                        RexActivity::Idle
+                    } else {
+                        RexActivity::Error
+                    };
+                }
                 self.busy = false;
                 // A runtime that compacts inside a turn ends the spinner here even
                 // if it never announced the boundary.
@@ -21353,6 +21392,29 @@ mod tests {
             "gpt-5.6-sol",
             Some("high"),
         )
+    }
+
+    #[test]
+    fn rex_activity_reports_approval_and_the_current_turn_outcome() {
+        let mut state = test_state();
+        assert_eq!(state.rex_activity(), RexActivity::Idle);
+
+        state.set_turn_started("turn".to_owned());
+        assert_eq!(state.rex_activity(), RexActivity::Working);
+        assert_eq!(command_approval_state().rex_activity(), RexActivity::Approval);
+
+        for (status, expected) in [
+            ("completed", RexActivity::Done),
+            ("failed", RexActivity::Error),
+            ("interrupted", RexActivity::Idle),
+        ] {
+            state.set_turn_started("turn".to_owned());
+            state.handle_notification(
+                "turn/completed",
+                &json!({ "threadId": "thread", "turn": { "id": "turn", "status": status } }),
+            );
+            assert_eq!(state.rex_activity(), expected);
+        }
     }
 
     #[test]

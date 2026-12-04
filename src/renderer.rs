@@ -911,6 +911,7 @@ impl TerminalProbe {
 
 pub struct Renderer {
     out: BufWriter<ScreenLog>,
+    rex_activity: crate::rex_activity::Reporter,
     mode: RenderMode,
     terminal_size: (u16, u16),
     resize_revision: u64,
@@ -1831,6 +1832,7 @@ impl Renderer {
         theme::set_current(selected_theme);
         Self {
             out: BufWriter::with_capacity(FRAME_BUFFER_BYTES, ScreenLog::new()),
+            rex_activity: crate::rex_activity::Reporter::new(),
             mode,
             terminal_size: terminal_size().unwrap_or((100, 30)),
             resize_revision: 0,
@@ -2694,6 +2696,10 @@ impl Renderer {
     /// the keystroke that starts one never reaches this process — a selection
     /// would sit untouched under the composition preview until some later event
     /// committed it. Knowing the flag, the host can send the delete itself.
+    pub(crate) fn report_rex_activity(&mut self, activity: crate::rex_activity::Activity) {
+        self.rex_activity.sync(activity, &mut self.out);
+    }
+
     pub fn report_composer_selection(&mut self) -> Result<()> {
         let active = self.composer_select_all_active();
         if self.reported_select_all == active {

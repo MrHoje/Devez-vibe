@@ -25,6 +25,7 @@ mod prompt_history;
 mod pricing;
 mod provider;
 mod renderer;
+mod rex_activity;
 mod role_guides;
 mod rollout;
 mod selection;
@@ -1628,7 +1629,7 @@ fn draw_conversations(
     let Some(btw) = btw.as_mut() else {
         return draw(main, renderer);
     };
-    sync_host_state(main);
+    sync_host_state(main, renderer);
     let main_discarded = main.take_discarded_prompt_ids();
     let btw_discarded = btw.take_discarded_prompt_ids();
     renderer.remove_history_blocks(&main_discarded)?;
@@ -2405,7 +2406,7 @@ async fn event_loop(
             _ = activity_tick.tick() => {
                 // Keep the host in step even when only the spinner is painted.
                 // Always publish the main pane, regardless of BTW focus.
-                sync_host_state(state);
+                sync_host_state(state, renderer);
                 let main_tick = state.render_tick();
                 let btw_tick = btw_state.as_mut().map(AppState::render_tick);
                 let mut redraw = notification_redraw
@@ -7522,11 +7523,12 @@ fn write_clipboard_bmp(image: &ImageData<'_>) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-fn sync_host_state(state: &AppState) {
+fn sync_host_state(state: &AppState, renderer: &mut Renderer) {
     // Helpers may draw a BTW pane independently; it never owns the host tab.
     if state.side_parent_thread_id().is_some() {
         return;
     }
+    renderer.report_rex_activity(state.rex_activity());
     // Full frames and activity ticks share the same root state. Ticks also
     // retry a failed host write while rendering uses its animation-only path.
     // The turn flag and compaction are handed over separately: the host spins its
@@ -7544,7 +7546,7 @@ fn sync_host_state(state: &AppState) {
 
 fn draw(state: &mut AppState, renderer: &mut Renderer) -> Result<()> {
     let draw_started = Instant::now();
-    sync_host_state(state);
+    sync_host_state(state, renderer);
     let discarded_prompt_ids = state.take_discarded_prompt_ids();
     renderer.remove_history_blocks(&discarded_prompt_ids)?;
     let committed = state.drain_committed();
