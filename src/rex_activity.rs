@@ -6,6 +6,12 @@ use crate::language::tr;
 
 const TITLE: &str = "⚡ Devez Vibe";
 
+pub(crate) fn is_rex_terminal() -> bool {
+    std::env::var("TERM_PROGRAM").as_deref() == Ok("rex")
+        && std::env::var_os("REX_BLOCK").is_some_and(|block| !block.is_empty())
+        && stdout().is_terminal()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Activity {
     #[default]
@@ -64,9 +70,7 @@ pub(crate) struct Reporter {
 impl Reporter {
     pub(crate) fn new() -> Self {
         Self {
-            enabled: !cfg!(test)
-                && std::env::var_os("REX_BLOCK").is_some_and(|block| !block.is_empty())
-                && stdout().is_terminal(),
+            enabled: !cfg!(test) && is_rex_terminal(),
             last: None,
         }
     }

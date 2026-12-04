@@ -801,7 +801,11 @@ impl Drop for TerminalSession {
             stdout(),
             ResetColor,
             SetAttribute(Attribute::Reset),
-            Print("\x1b]110\x07\x1b]111\x07\x1b]112\x07"),
+            Print(if crate::rex_activity::is_rex_terminal() {
+                ""
+            } else {
+                "\x1b]110\x07\x1b]111\x07\x1b]112\x07"
+            }),
             Show,
             DisableBracketedPaste
         );
@@ -3361,6 +3365,10 @@ impl Renderer {
     }
 
     fn apply_terminal_theme(&mut self) -> Result<()> {
+        // Rex keeps its theme's default colors even when Vibe's palette changes.
+        if crate::rex_activity::is_rex_terminal() {
+            return Ok(());
+        }
         let palette = theme::palette();
         queue!(
             self.out,
