@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "코드 블록 안에 한 줄로 적힌 Windows 파일 경로도 눌러서 열 수 있습니다.",
+    "동영상 파일을 끌어 놓거나 붙여 넣으면 경로 대신 [Video #1]처럼 첨부로 표시됩니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Windows file paths written on their own line inside a code block can now be clicked to open.",
+    "Dropping or pasting a video file now shows it as an attachment like [Video #1] instead of its path.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

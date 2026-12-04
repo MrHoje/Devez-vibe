@@ -7215,7 +7215,7 @@ fn is_selection_replace_key(key: &KeyEvent) -> bool {
 }
 
 fn attach_pasted_local_image(state: &mut AppState, text: &str) -> bool {
-    let Some(path) = local_image_path_from_paste(text) else {
+    let Some(path) = local_attachment_path_from_paste(text) else {
         return false;
     };
     state.attach_local_image(path.to_string_lossy().into_owned());
@@ -7266,7 +7266,10 @@ fn attach_split_image_path(state: &mut AppState, piece_start: usize) {
         .iter()
         .collect::<String>()
         .to_ascii_lowercase();
-    if ![".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"]
+    if ![
+        ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".mp4", ".mov", ".webm", ".mkv", ".avi",
+        ".m4v",
+    ]
         .iter()
         .any(|extension| line.ends_with(extension))
     {
@@ -7274,12 +7277,13 @@ fn attach_split_image_path(state: &mut AppState, piece_start: usize) {
     }
     let found = (line_start..piece_start).find_map(|start| {
         let head = &chars[start..end];
+        let head = head.strip_prefix(&['@']).unwrap_or(head);
         let bounded = start == line_start || !chars[start - 1].is_alphanumeric();
         let rooted = matches!(head, [drive, ':', '\\' | '/', next, ..]
             if drive.is_ascii_alphabetic() && !matches!(next, '\\' | '/'))
             || head.starts_with(&['\\', '\\']);
         (bounded && rooted)
-            .then(|| local_image_path_from_paste(&head.iter().collect::<String>()))
+            .then(|| local_attachment_path_from_paste(&head.iter().collect::<String>()))
             .flatten()
             .map(|path| (start, path))
     });
@@ -7466,10 +7470,15 @@ fn flush_composer_paste(
     }
 }
 
-fn local_image_path_from_paste(text: &str) -> Option<PathBuf> {
-    let path = PathBuf::from(text.trim());
+fn local_attachment_path_from_paste(text: &str) -> Option<PathBuf> {
+    // DevezCode는 끌어 놓거나 붙여 넣은 파일을 `@경로`로 보낸다.
+    let text = text.trim();
+    let path = PathBuf::from(text.strip_prefix('@').unwrap_or(text));
     if !path.is_file() {
         return None;
+    }
+    if crate::state::is_video_path(&path.to_string_lossy()) {
+        return Some(path);
     }
     let mut header = [0; 12];
     let bytes = fs::File::open(&path).ok()?.read(&mut header).ok()?;
@@ -9770,7 +9779,19 @@ mod tests {
             std::env::temp_dir().join(format!("devez-paste-image-{}.png", std::process::id()));
         std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
 
-        let parsed = local_image_path_from_paste(&format!("{}\r\n", path.display()));
+        let parsed = local_attachment_path_from_paste(&format!("{}\r\n", path.display()));
+
+        assert_eq!(parsed.as_deref(), Some(path.as_path()));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn pasted_devezcode_video_mention_is_an_attachment() {
+        let path =
+            std::env::temp_dir().join(format!("devez paste video {}.mp4", std::process::id()));
+        std::fs::write(&path, b"video").unwrap();
+
+        let parsed = local_attachment_path_from_paste(&format!("@{} ", path.display()));
 
         assert_eq!(parsed.as_deref(), Some(path.as_path()));
         std::fs::remove_file(path).unwrap();

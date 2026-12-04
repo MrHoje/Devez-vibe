@@ -35,7 +35,7 @@ use crate::{
         selected_char_count, selection_chunks,
     },
     state::{
-        CHECKED_BOX, COMPLETION_TAB_MARKER, DiffDisplayMode, QUESTION_TAB_CURSOR,
+        CHECKED_BOX, attachment_labels, COMPLETION_TAB_MARKER, DiffDisplayMode, QUESTION_TAB_CURSOR,
         QUESTION_TAB_SEPARATOR, ShellDisplayMode,
     },
     syntax::{self, SyntaxKind},
@@ -13969,9 +13969,7 @@ fn composer_display_with_spans(
     composer_images: &[String],
     preedit: &str,
 ) -> (String, usize, Vec<Range<usize>>, Range<usize>) {
-    let labels = (1..=composer_images.len())
-        .map(|index| format!("[Image #{index}]"))
-        .collect::<Vec<_>>();
+    let labels = attachment_labels(composer_images);
     let (source, source_cursor, source_spans) = composer_source_spans(editor);
     let chars = source.chars().collect::<Vec<_>>();
     let mut display = String::new();

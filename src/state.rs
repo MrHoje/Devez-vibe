@@ -3782,7 +3782,37 @@ fn is_codex_safety_block(error: &Value) -> bool {
         .is_some_and(|message| message.contains("blocked by our safety systems"))
 }
 
-fn submission_display(source: &str, image_count: usize) -> String {
+/// 동영상은 이미지처럼 첨부하지만 모델에는 읽을 수 없어 경로 글자로 보낸다.
+pub fn is_video_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["mp4", "mov", "webm", "mkv", "avi", "m4v"]
+                .iter()
+                .any(|video| extension.eq_ignore_ascii_case(video))
+        })
+}
+
+/// 첨부마다 보일 이름. 이미지와 동영상은 각자 1번부터 센다.
+pub fn attachment_labels(paths: &[String]) -> Vec<String> {
+    let (mut images, mut videos) = (0, 0);
+    paths
+        .iter()
+        .map(|path| {
+            if is_video_path(path) {
+                videos += 1;
+                format!("[Video #{videos}]")
+            } else {
+                images += 1;
+                format!("[Image #{images}]")
+            }
+        })
+        .collect()
+}
+
+fn submission_display(source: &str, attachments: &[String]) -> String {
+    let labels = attachment_labels(attachments);
     let mut display = String::new();
     let mut image_index = 0;
     let chars = source.chars().collect::<Vec<_>>();
@@ -3792,13 +3822,13 @@ fn submission_display(source: &str, image_count: usize) -> String {
             continue;
         }
         image_index += 1;
-        if image_index > image_count {
+        let Some(label) = labels.get(image_index - 1) else {
             continue;
-        }
+        };
         if display.chars().last().is_some_and(|ch| !ch.is_whitespace()) {
             display.push(' ');
         }
-        display.push_str(&format!("[Image #{image_index}]"));
+        display.push_str(label);
         if chars
             .get(index + 1)
             .is_some_and(|&next| next != ATTACHMENT_PLACEHOLDER && !next.is_whitespace())
@@ -5927,7 +5957,11 @@ impl AppState {
         }
         self.unsent_prompt.push((sent_text, images.clone()));
         for path in images {
-            input.push(json!({ "type": "localImage", "path": path }));
+            if is_video_path(&path) {
+                input.push(json!({ "type": "text", "text": path, "text_elements": [] }));
+            } else {
+                input.push(json!({ "type": "localImage", "path": path }));
+            }
         }
         let mut added_paths = Vec::new();
         let mut resolved_tokens = Vec::new();
@@ -11456,7 +11490,7 @@ impl AppState {
         if command {
             self.composer_images.clear();
         }
-        let display = submission_display(&self.editor.display_text(), self.composer_images.len());
+        let display = submission_display(&self.editor.display_text(), &self.composer_images);
         let text = self.editor.take_for_submit().unwrap_or_default();
         self.submit_text(text, display)
     }
@@ -11556,7 +11590,7 @@ impl AppState {
             return Action::None;
         }
         let images = std::mem::take(&mut self.composer_images);
-        let display = submission_display(&self.editor.display_text(), images.len());
+        let display = submission_display(&self.editor.display_text(), &images);
         let text = self.editor.take_for_submit().unwrap_or_default();
         let bindings = std::mem::take(&mut self.selected_completion_bindings);
         self.queued_prompts.push_back(QueuedPrompt {
@@ -28886,6 +28920,22 @@ mod tests {
             state.committed.last().map(|block| block.body.as_str()),
             Some("before [Image #1] after")
         );
+    }
+
+    #[test]
+    fn a_video_attachment_shows_its_own_label_and_goes_out_as_its_path() {
+        let mut state = test_state();
+        state.attach_local_image(r"C:\Temp\shot.png".to_owned());
+        state.attach_local_image(r"C:\Temp\clip.MP4".to_owned());
+        assert_eq!(
+            submission_display(&state.editor.display_text(), &state.composer_images),
+            "[Image #1] [Video #1]"
+        );
+
+        let input = state.turn_input("look".to_owned());
+
+        assert!(input.iter().any(|item| item["type"] == "localImage"));
+        assert!(input.iter().any(|item| item["type"] == "text" && item["text"] == r"C:\Temp\clip.MP4"));
     }
 
     #[test]
