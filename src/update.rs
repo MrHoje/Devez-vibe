@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "DevezCode에서 첫 줄이 빈 글을 붙여넣은 뒤 Enter를 눌러도 프롬프트가 전송되지 않던 문제를 수정했습니다.",
+    "코드 블록 안에 한 줄로 적힌 Windows 파일 경로도 눌러서 열 수 있습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Fixed an issue where pressing Enter did not submit a prompt after pasting text that starts with a blank line in DevezCode.",
+    "Windows file paths written on their own line inside a code block can now be clicked to open.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

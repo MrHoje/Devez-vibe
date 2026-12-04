@@ -12305,6 +12305,33 @@ fn block_lines_with_mode_at(
         if code {
             let (prefix, prefix_tone) =
                 body_prefix(&mut first_content, marker, tone, "  ", Tone::Muted);
+            let path = raw_line.trim();
+            // 경로만 담은 코드 블록 줄도 백틱 경로처럼 누르면 연다. 셸 블록의 명령 줄과 프롬프트(`C:\>`)는 링크하지 않는다.
+            if matches!(code_language.as_str(), "" | "text")
+                && is_windows_drive_path(path)
+                && !path.contains(|ch: char| ch.is_control() || "<>|\"*?".contains(ch))
+            {
+                let mut path_lines = styled_lines(
+                    &prefix,
+                    prefix_tone,
+                    vec![PaintSpan {
+                        text: path.to_owned(),
+                        tone: Tone::MarkdownLink,
+                        bold: false,
+                    }],
+                    Tone::Code,
+                    false,
+                    conversational_width,
+                    false,
+                );
+                attach_markdown_link_picks(
+                    &mut path_lines,
+                    &[(path.to_owned(), markdown_link_open_target(path))],
+                );
+                lines.extend(path_lines);
+                line_index += 1;
+                continue;
+            }
             lines.extend(styled_lines(
                 &prefix,
                 prefix_tone,
@@ -21245,6 +21272,39 @@ mod tests {
                 .any(|line| line == "      ActivateWindow(pro.MainWindowHandle);")
         );
         assert!(rendered.iter().any(|line| line == "      return;"));
+    }
+
+    #[test]
+    fn code_block_windows_path_line_opens_as_link() {
+        let path = r"D:\docs\서버전환-안내.html";
+        let lines = block_lines(
+            &Block::new(
+                BlockKind::Assistant,
+                "Claude",
+                &format!("```\n{path}\nC:\\> dir\n```"),
+            ),
+            80,
+        );
+        let opens = |target: &str| {
+            lines
+                .iter()
+                .flat_map(|line| line.pick.iter().flat_map(|picks| picks.0.iter()))
+                .filter(|(_, _, pick)| matches!(pick, Pick::OpenLink(open) if open == target))
+                .count()
+        };
+        assert_eq!(opens(path), path.chars().count());
+        assert_eq!(opens(r"C:\> dir"), 0);
+
+        let command = r"C:\tools\run.exe";
+        let lines = block_lines(
+            &Block::new(
+                BlockKind::Assistant,
+                "Claude",
+                &format!("```powershell\n{command}\n```"),
+            ),
+            80,
+        );
+        assert!(lines.iter().all(|line| line.pick.is_none()));
     }
 
     #[test]
