@@ -1,4 +1,5 @@
 use std::io::{IsTerminal, Write, stdout};
+use std::process::{Command, Stdio};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
@@ -10,6 +11,50 @@ pub(crate) fn is_rex_terminal() -> bool {
     std::env::var("TERM_PROGRAM").as_deref() == Ok("rex")
         && std::env::var_os("REX_BLOCK").is_some_and(|block| !block.is_empty())
         && stdout().is_terminal()
+}
+
+pub(crate) fn ios_displays_terminal() -> bool {
+    let Some(block) = std::env::var_os("REX_BLOCK") else {
+        return false;
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let Some(bin) = std::env::var_os("REX_BIN_DIR").map(std::path::PathBuf::from) else {
+            return false;
+        };
+        if !bin.is_absolute() {
+            return false;
+        }
+        Command::new(bin.join("rex.exe"))
+    };
+    #[cfg(not(windows))]
+    let mut command = Command::new("rex");
+    crate::child_process::isolate_launcher(&mut command);
+    command
+        .args(["--autostart=false", "--timeout=300ms", "do", "--json", "-s"])
+        .arg(&block)
+        .arg("-b")
+        .arg(&block)
+        .args(["-e", r#"
+            local size = rex.block.call('com.superlogical.terminal', 'size', {})
+            if not size then return false end
+            local latest = size.desired and size.desired[1]
+            local viewer = size.owner or (latest and latest.client_id)
+            if not viewer then return false end
+            local session = rex.session.list_clients({})
+            for _, client in ipairs(session and session.clients or {}) do
+                if client.client_id == viewer and client.connection_state ~= 'lost'
+                    and client.info and client.info.kind == 'app' and client.info.platform == 'ios' then
+                    return 'ios'
+                end
+            end
+            return false
+        "#])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        // Rex serializes a bare true result as null.
+        .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"\"ios\"")
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

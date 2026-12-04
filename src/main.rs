@@ -910,7 +910,7 @@ async fn await_thread(
                     None => return Ok(Startup::Quit),
                 }
             }
-            _ = wait_for_paste_flush(paste_deadline), if paste_deadline.is_some() => {
+            _ = wait_for_deadline(paste_deadline), if paste_deadline.is_some() => {
                 Action::Tick(flush_composer_paste(state, &mut composer_paste, Instant::now()))
             }
             _ = spinner_tick.tick() => Action::Tick(state.tick()),
@@ -1811,6 +1811,7 @@ async fn event_loop(
 ) -> Result<()> {
     let mut update_rx = Some(update_rx);
     let mut composer_paste = ComposerPasteBuffer::new();
+    let mut rex_composer_paint_at = None;
     let mut preedit_capture = PreeditCapture::new();
     let mut alt_code = AltCodeKeys::default();
     let mut activity_tick = tokio::time::interval(Duration::from_millis(80));
@@ -1990,6 +1991,17 @@ async fn event_loop(
                         }
                         let has_btw = btw_state.is_some();
                         let input_state = focused_state_mut(state, &mut btw_state, split_focus);
+                        if renderer.is_rex_ios()
+                            && key.kind != KeyEventKind::Release
+                            && key.modifiers.is_empty()
+                            && matches!(key.code, KeyCode::Backspace | KeyCode::Char('\u{8}'))
+                            && !input_state.has_pending_interaction()
+                            && !input_state.editor.is_empty()
+                            && renderer.composer_selection_range().is_none()
+                        {
+                            // Rex replaces marked text with backspaces followed by new characters.
+                            rex_composer_paint_at.get_or_insert(Instant::now() + Duration::from_millis(55));
+                        }
                         if let Some(action) = handle_host_enter(input_state, renderer, key) {
                             action
                         } else if let Some(next_focus) =
@@ -2360,9 +2372,13 @@ async fn event_loop(
                 apply_management_update(state, update);
                 Action::None
             }
-            _ = wait_for_paste_flush(paste_deadline), if paste_deadline.is_some() => {
+            _ = wait_for_deadline(paste_deadline), if paste_deadline.is_some() => {
                 let input_state = focused_state_mut(state, &mut btw_state, split_focus);
                 Action::Tick(flush_composer_paste(input_state, &mut composer_paste, Instant::now()))
+            }
+            _ = wait_for_deadline(rex_composer_paint_at), if rex_composer_paint_at.is_some() => {
+                rex_composer_paint_at = None;
+                Action::Tick(true)
             }
             _ = stream_tick.tick() => {
                 // Measured, not assumed: a repaint can overrun the interval and the
@@ -2510,7 +2526,7 @@ async fn event_loop(
         if returning_from_side {
             side_exit_key_guard = Some(Instant::now() + SIDE_EXIT_KEY_SETTLE);
         }
-        if redraw || (spinner_tick && !composer_paste.is_buffering()) {
+        if rex_composer_paint_at.is_none() && (redraw || (spinner_tick && !composer_paste.is_buffering())) {
             let animation_started = Instant::now();
             let animated = btw_state.is_none()
                 && (animation_tick || (spinner_tick && !redraw))
@@ -2527,7 +2543,7 @@ async fn event_loop(
         // sidecar can miss the final answer that was still in the reveal queue.
         if handoff_to_save.as_deref() != Some(state.thread_id.as_str()) {
             handoff_to_save = None;
-        } else if !notification_redraw && !state.stream_events_pending() {
+        } else if rex_composer_paint_at.is_none() && !notification_redraw && !state.stream_events_pending() {
             server.persist_provider_handoff(
                 &state.thread_id,
                 provider_handoff_snapshot(state, renderer),
@@ -7572,7 +7588,7 @@ fn draw(state: &mut AppState, renderer: &mut Renderer) -> Result<()> {
     result
 }
 
-async fn wait_for_paste_flush(deadline: Option<Instant>) {
+async fn wait_for_deadline(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
         None => std::future::pending().await,

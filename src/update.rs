@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Rex에서 Devez Vibe를 열면 터미널 배경이 Rex에서 선택한 테마 색을 따릅니다.",
+    "Rex 연동 사용성을 개선했습니다",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "When you open Devez Vibe in Rex, the terminal background follows your selected Rex theme.",
+    "Improved the experience of using Devez Vibe in Rex.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

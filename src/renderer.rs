@@ -876,6 +876,7 @@ struct TerminalReading {
     request: TerminalProbeRequest,
     size: Option<(u16, u16)>,
     cursor: Option<(u16, u16)>,
+    rex_ios: Option<bool>,
 }
 
 struct TerminalProbe {
@@ -888,12 +889,18 @@ impl TerminalProbe {
     fn new() -> Self {
         let (requests, work) = mpsc::sync_channel::<TerminalProbeRequest>(1);
         let (results, readings) = mpsc::channel();
+        let rex = !cfg!(test) && crate::rex_activity::is_rex_terminal();
         // 터미널 호스트가 조회를 붙잡아도 알림 처리와 화면 갱신은 계속 돌아야 한다.
         let _ = std::thread::Builder::new().name("dvz-terminal-probe".to_owned()).spawn(move || {
+            let mut next_rex_check = Instant::now();
             while let Ok(request) = work.recv() {
                 let size = terminal_size().ok();
                 let cursor = request.screen_revision.and_then(|_| cursor_position().ok());
-                if results.send(TerminalReading { request, size, cursor }).is_err() {
+                let rex_ios = (rex && Instant::now() >= next_rex_check).then(|| {
+                    next_rex_check = Instant::now() + Duration::from_secs(1);
+                    crate::rex_activity::ios_displays_terminal()
+                });
+                if results.send(TerminalReading { request, size, cursor, rex_ios }).is_err() {
                     break;
                 }
             }
@@ -916,6 +923,7 @@ impl TerminalProbe {
 pub struct Renderer {
     out: BufWriter<ScreenLog>,
     rex_activity: crate::rex_activity::Reporter,
+    rex_ios: bool,
     mode: RenderMode,
     terminal_size: (u16, u16),
     resize_revision: u64,
@@ -1837,6 +1845,7 @@ impl Renderer {
         Self {
             out: BufWriter::with_capacity(FRAME_BUFFER_BYTES, ScreenLog::new()),
             rex_activity: crate::rex_activity::Reporter::new(),
+            rex_ios: false,
             mode,
             terminal_size: terminal_size().unwrap_or((100, 30)),
             resize_revision: 0,
@@ -1919,6 +1928,10 @@ impl Renderer {
         self.mode
     }
 
+    pub(crate) const fn is_rex_ios(&self) -> bool {
+        self.rex_ios
+    }
+
     pub fn terminal_size(&self) -> (u16, u16) {
         self.terminal_size
     }
@@ -1943,15 +1956,19 @@ impl Renderer {
     }
 
     fn apply_terminal_reading(&mut self, reading: TerminalReading) -> bool {
+        let rex_client_changed = reading.rex_ios.is_some_and(|ios| self.rex_ios != ios);
+        if let Some(ios) = reading.rex_ios {
+            self.rex_ios = ios;
+        }
         if reading.request.resize_revision != self.resize_revision {
-            return false;
+            return rex_client_changed;
         }
         if let Some(size) = reading.size {
             self.terminal_size = size;
         }
         // 조회 중 그린 프레임을 이전 커서 위치로 지우지 않는다.
         if reading.request.screen_revision != Some(self.out.get_ref().write_revision) {
-            return false;
+            return rex_client_changed;
         }
 
         let expected = (
@@ -1966,7 +1983,7 @@ impl Renderer {
             expected,
             reading.cursor,
         ) {
-            return false;
+            return rex_client_changed;
         }
 
         self.painted_frame = None;
@@ -4059,7 +4076,7 @@ impl Renderer {
             let repaint_result = if *repaint_sequential {
                 emit_row_sequential(&mut self.out, current, 0, *screen_row)
             } else {
-                emit_frame_diff_at(&mut self.out, Some(previous), current, *screen_row)
+                emit_frame_diff_at(&mut self.out, Some(previous), current, *screen_row, None)
             };
             if let Err(error) = repaint_result {
                 result = Err(error);
@@ -4679,6 +4696,11 @@ impl Renderer {
                 hovered,
                 self.side_panel.map(|layout| layout.main_width),
             );
+            if self.rex_ios && has_prompt_model_border(line) {
+                let edge = frame.cell_mut(0, row);
+                edge.glyph = "▐".to_owned();
+                edge.style.background = None;
+            }
         }
         if let Some((row, control)) = scroll_to_bottom_overlay {
             let hovered = self.hovered_pick.as_ref() == Some(&Pick::ScrollToBottom);
@@ -4709,6 +4731,7 @@ impl Renderer {
         // cannot flash on the still-empty row below.
         let previous_composer_rows = self.painted_input_rows.clone();
         self.painted_input_rows = composer_rows.clone();
+        let compact_cursor_tail = self.rex_ios && composer_rows.contains(&cursor_line);
         let protected_composer_rows = composer_rows_protected_from_sequential_repaint(
             previous_composer_rows,
             composer_rows,
@@ -4736,6 +4759,7 @@ impl Renderer {
                 show_cursor,
             )),
             self.cursor_shown,
+            compact_cursor_tail,
         )?;
         self.painted_frame = Some(frame);
         self.painted_selection = selection;
@@ -4793,7 +4817,7 @@ impl Renderer {
                     ))
                 )?;
             }
-            print_line(&mut self.out, line)?;
+            print_line_with_selection_bounded(&mut self.out, line, None, None, None, self.rex_ios)?;
             queue!(self.out, Print("\r\n"))?;
         }
         self.out.flush()?;
@@ -5385,12 +5409,13 @@ fn set_cell_style(out: &mut impl Write, style: CellStyle) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn emit_frame_diff(
     out: &mut impl Write,
     previous: Option<&CellFrame>,
     current: &CellFrame,
 ) -> Result<()> {
-    emit_frame_diff_at(out, previous, current, 0)
+    emit_frame_diff_at(out, previous, current, 0, None)
 }
 
 fn emit_frame_diff_at(
@@ -5398,6 +5423,7 @@ fn emit_frame_diff_at(
     previous: Option<&CellFrame>,
     current: &CellFrame,
     row_offset: usize,
+    compact_wide_row: Option<usize>,
 ) -> Result<()> {
     let previous =
         previous.filter(|frame| frame.width == current.width && frame.height == current.height);
@@ -5471,7 +5497,16 @@ fn emit_frame_diff_at(
             queue!(out, Print(text))?;
         }
         if let Some(start) = tail_start {
-            emit_row_tail_from(out, current, row, screen_row, start)?;
+            let mut end = current.width;
+            if compact_wide_row == Some(row) && let Some(previous) = previous {
+                end = (start..current.width)
+                    .rfind(|&col| current.cell(col, row) != previous.cell(col, row))
+                    .map_or(current.width, |col| col + 1);
+                while end < current.width && current.cell(end, row).continuation {
+                    end += 1;
+                }
+            }
+            emit_row_tail_from(out, current, row, screen_row, start, end)?;
         }
     }
     queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;
@@ -5489,6 +5524,7 @@ fn emit_row_tail_from(
     row: usize,
     screen_row: usize,
     start_column: usize,
+    end_column: usize,
 ) -> Result<()> {
     if start_column + 1 >= frame.width {
         return Ok(());
@@ -5501,10 +5537,11 @@ fn emit_row_tail_from(
         )
     )?;
     let mut column = start_column;
-    while column + 1 < frame.width {
+    let print_end = end_column.min(frame.width - 1);
+    while column < print_end {
         let style = frame.cell(column, row).style;
         let mut text = String::new();
-        while column + 1 < frame.width {
+        while column < print_end {
             let cell = frame.cell(column, row);
             if !cell.continuation && cell.style != style {
                 break;
@@ -5519,8 +5556,10 @@ fn emit_row_tail_from(
     }
     // The terminal erase fills the final visual cell with this background
     // without printing into the autowrap column.
-    set_cell_style(out, frame.cell(frame.width - 1, row).style)?;
-    queue!(out, Clear(ClearType::UntilNewLine))?;
+    if end_column == frame.width {
+        set_cell_style(out, frame.cell(frame.width - 1, row).style)?;
+        queue!(out, Clear(ClearType::UntilNewLine))?;
+    }
     Ok(())
 }
 
@@ -5676,7 +5715,7 @@ fn emit_full_frame_with_sequential_rows(
             height: 1,
             cells: current.cells[row * current.width..(row + 1) * current.width].to_vec(),
         };
-        emit_frame_diff_at(out, None, &row_frame, row)?;
+        emit_frame_diff_at(out, None, &row_frame, row, None)?;
     }
     Ok(())
 }
@@ -5692,6 +5731,7 @@ fn emit_synchronized_frame_diff_with_full_rows(
     repaint_full_frame: bool,
     cursor: Option<(u16, u16, bool)>,
     cursor_shown: bool,
+    compact_cursor_tail: bool,
 ) -> Result<()> {
     queue!(out, Print("\x1b[?2026h"))?;
     // A sequential row moves the terminal cursor away from the composer. Hide
@@ -5728,7 +5768,13 @@ fn emit_synchronized_frame_diff_with_full_rows(
             }
         }
         if result.is_ok() {
-            result = emit_frame_diff(out, diff_previous.as_ref().or(previous), current);
+            // Keep Rex's iOS IME anchor near the edit instead of painting spaces to the edge.
+            let compact_row = cursor
+                .filter(|&(_, _, show)| compact_cursor_tail && show)
+                .map(|(_, row, _)| usize::from(row));
+            result = emit_frame_diff_at(
+                out, diff_previous.as_ref().or(previous), current, 0, compact_row,
+            );
         }
     }
     if result.is_ok() {
@@ -12744,6 +12790,12 @@ fn user_prompt_lines(block: &Block, width: u16) -> Vec<PaintLine> {
     user_prompt_lines_with_history(block, width, None, chat_layout())
 }
 
+fn has_prompt_model_border(line: &PaintLine) -> bool {
+    matches!(line.tone, Tone::UserPrompt | Tone::UserPromptPadding)
+        && line.prefix.starts_with('▌')
+        && !is_question_card_line(line)
+}
+
 fn user_prompt_lines_with_history(
     block: &Block,
     width: u16,
@@ -15095,7 +15147,7 @@ fn print_line_with_selection(
     selected_columns: Option<Range<usize>>,
     hovered_columns: Option<Range<usize>>,
 ) -> Result<()> {
-    print_line_with_selection_bounded(out, line, selected_columns, hovered_columns, None)
+    print_line_with_selection_bounded(out, line, selected_columns, hovered_columns, None, false)
 }
 
 /// Paints a whole row, but stops a row background at `background_width` when
@@ -15107,6 +15159,7 @@ fn print_line_with_selection_bounded(
     selected_columns: Option<Range<usize>>,
     hovered_columns: Option<Range<usize>>,
     background_width: Option<usize>,
+    rex_ios: bool,
 ) -> Result<()> {
     let question_card = is_question_card_line(line);
     let background = if question_card { Some(theme::palette().user_prompt_bg) } else { row_background(line.tone) };
@@ -15121,8 +15174,13 @@ fn print_line_with_selection_bounded(
     } else if half_question {
         line.prefix.rfind(['▖', '▘']).unwrap_or(line.prefix.len())
     } else { line.prefix.len() };
+    let mut prefix_start = 0;
+    if rex_ios && has_prompt_model_border(line) {
+        print_hovered_chunks(out, "▐", &mut column, None, None, line.prefix_tone, false, None)?;
+        prefix_start = '▌'.len_utf8();
+    }
     for (prefix, prefix_background) in [
-        (&line.prefix[..prefix_split], word_background(line.prefix_tone).or(bubble_background).or(background.filter(|_| !question_card))),
+        (&line.prefix[prefix_start..prefix_split], word_background(line.prefix_tone).or(bubble_background).or(background.filter(|_| !question_card))),
         (&line.prefix[prefix_split..], if half_question { Some(theme::palette().user_prompt_bg) } else { background }),
     ] {
     print_hovered_chunks(
@@ -16123,7 +16181,7 @@ mod tests {
         assert!(probe.poll(request).is_none());
         assert!(matches!(work.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
-        results.send(TerminalReading { request: measured, size: Some((80, 24)), cursor: None }).unwrap();
+        results.send(TerminalReading { request: measured, size: Some((80, 24)), cursor: None, rex_ios: None }).unwrap();
         assert_eq!(probe.poll(request).unwrap().size, Some((80, 24)));
         assert!(work.try_recv().is_ok());
     }
@@ -16137,18 +16195,18 @@ mod tests {
             screen_revision: Some(renderer.out.get_ref().write_revision),
         };
         renderer.set_terminal_size((80, 24));
-        let stale_size = TerminalReading { request: earlier, size: Some((112, 30)), cursor: Some((4, 4)) };
+        let stale_size = TerminalReading { request: earlier, size: Some((112, 30)), cursor: Some((4, 4)), rex_ios: None };
         assert!(!renderer.apply_terminal_reading(stale_size));
         assert_eq!(renderer.terminal_size(), (80, 24));
 
         let mut request = TerminalProbeRequest { resize_revision: renderer.resize_revision, ..earlier };
         renderer.out.get_mut().write_revision = 1;
-        let stale_cursor = TerminalReading { request, size: None, cursor: Some((5, 5)) };
+        let stale_cursor = TerminalReading { request, size: None, cursor: Some((5, 5)), rex_ios: None };
         assert!(!renderer.apply_terminal_reading(stale_cursor));
         assert!(renderer.painted_frame.is_some());
 
         request.screen_revision = Some(1);
-        let displaced = TerminalReading { request, size: None, cursor: Some((5, 5)) };
+        let displaced = TerminalReading { request, size: None, cursor: Some((5, 5)), rex_ios: None };
         assert!(renderer.apply_terminal_reading(displaced));
         assert!(renderer.painted_frame.is_none());
     }
@@ -16443,6 +16501,30 @@ mod tests {
     }
 
     #[test]
+    fn rex_ios_keeps_the_prompt_border_cell_at_the_terminal_background() {
+        set_chat_layout(false);
+        let prompt = Block::new(BlockKind::User, "You", "안녕");
+        let lines = user_prompt_lines(&prompt, 20);
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.rex_ios = true;
+        renderer.paint_screen(&lines, 0, 0..0, 0, false, 20, None, &[], false, None).unwrap();
+        let frame = renderer.painted_frame.as_ref().unwrap();
+        for row in 0..3 {
+            let edge = frame.cell(0, row);
+            assert_eq!(edge.glyph, "▐");
+            assert_eq!(edge.style.foreground, tone_rgb(lines[row].prefix_tone));
+            assert_eq!(edge.style.background, None);
+            assert_eq!(frame.cell(1, row).style.background, row_background(Tone::UserPrompt));
+        }
+
+        let mut output = Vec::new();
+        print_line_with_selection_bounded(&mut output, &lines[1], None, None, None, true).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let before_border = output.split_once('▐').unwrap().0;
+        assert!(before_border.rfind("\x1b[49m") > before_border.rfind("\x1b[48;2;"));
+    }
+
+    #[test]
     fn boxed_btw_prompt_background_stays_between_the_outer_borders() {
         set_chat_layout(false);
         let line = box_split_pane_line(
@@ -16622,6 +16704,7 @@ mod tests {
             false,
             None,
             true,
+            false,
         )
         .expect("synchronized frame diff emits");
 
@@ -16638,7 +16721,7 @@ mod tests {
         current.write(0, 0, "x", CellStyle::plain());
         let mut output = Vec::new();
 
-        emit_frame_diff_at(&mut output, Some(&previous), &current, 7).expect("row diff emits");
+        emit_frame_diff_at(&mut output, Some(&previous), &current, 7, None).expect("row diff emits");
 
         let output = String::from_utf8(output).expect("terminal bytes are UTF-8");
         assert!(output.contains("\x1b[8;1H"));
@@ -16704,6 +16787,28 @@ mod tests {
         // The caret never travels back to column zero, so typing stays still.
         assert!(!output.contains("\x1b[1;1H"));
         assert!(!output.contains("\x1b[2K"));
+    }
+
+    #[test]
+    fn rex_ios_repaints_only_the_changed_korean_cells_on_the_cursor_row() {
+        let mut before = CellFrame::new(63, 1);
+        before.write(0, 0, "❯ 안녕", CellStyle::plain());
+        let mut after = CellFrame::new(63, 1);
+        after.write(0, 0, "❯ 안녕하", CellStyle::plain());
+
+        for (old, new, changed, cursor) in [(&before, &after, "하", 8), (&after, &before, "  ", 6)] {
+            let mut out = Vec::new();
+            emit_synchronized_frame_diff_with_full_rows(
+                &mut out, Some(old), new, &[], false, Some((cursor, 0, true)), true, true,
+            ).unwrap();
+            let output = String::from_utf8(out).unwrap();
+            assert!(output.contains(changed));
+            assert!(!output.contains("   "));
+            assert!(!output.contains("\x1b[K"));
+            assert!(!output.contains("\x1b[?25l"));
+            assert!(!output.contains("\x1b[?25h"));
+            assert!(output.ends_with(&format!("\x1b[1;{}H\x1b[?2026l", cursor + 1)));
+        }
     }
 
     #[test]
@@ -16824,6 +16929,7 @@ mod tests {
                 &[],
                 false,
                 None,
+                false,
                 false,
             )
             .is_err()
@@ -18241,6 +18347,7 @@ mod tests {
             true,
             Some((0, 1, true)),
             false,
+            false,
         )
         .expect("plan update emits");
 
@@ -18272,6 +18379,7 @@ mod tests {
             false,
             Some((0, 2, true)),
             true,
+            false,
         )
         .expect("plan state update emits");
 
@@ -18315,6 +18423,7 @@ mod tests {
                 repaint_full_frame,
                 Some((0, 1, true)),
                 false,
+                false,
             )
             .expect("Korean plan row emits");
 
@@ -18348,6 +18457,7 @@ mod tests {
             false,
             Some((0, 1, true)),
             true,
+            false,
         )
         .expect("frame emits");
 
@@ -18374,6 +18484,7 @@ mod tests {
             false,
             Some((0, 1, true)),
             true,
+            false,
         )
         .expect("remote frame emits");
 
@@ -27388,7 +27499,7 @@ mod tests {
         }
         let mut out = std::io::stdout();
         execute!(out, Clear(ClearType::All)).unwrap();
-        emit_synchronized_frame_diff_with_full_rows(&mut out, None, &frame, &[], true, None, false).unwrap();
+        emit_synchronized_frame_diff_with_full_rows(&mut out, None, &frame, &[], true, None, false, false).unwrap();
         out.flush().unwrap();
         if let Ok(path) = std::env::var("DEVEZ_GRAPHICS_TEST_RESULT") {
             std::fs::write(path, "rendered").unwrap();
@@ -31485,6 +31596,7 @@ mod tests {
             false,
             Some((8, 1, true)),
             true,
+            false,
         )
         .expect("stream frame emits");
         let output = String::from_utf8(output).expect("terminal bytes are UTF-8");
@@ -31584,6 +31696,7 @@ mod tests {
             false,
             Some((4, 2, true)),
             true,
+            false,
         )
         .expect("composer wrap frame emits");
         let output = String::from_utf8(output).expect("terminal bytes are UTF-8");
