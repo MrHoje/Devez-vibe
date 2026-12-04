@@ -12,7 +12,7 @@ use crossterm::{
     terminal,
 };
 use serde_json::{Map, Value, json};
-use crate::terminal_width::{UnicodeWidthChar, UnicodeWidthStr};
+use crate::terminal_width::{UnicodeWidthStr, cell_units};
 
 use crate::{
     agent::{self, AgentMode},
@@ -3054,12 +3054,11 @@ fn compact_skill_column(text: &str, max_width: usize) -> String {
     }
     let mut output = String::new();
     let mut width = 0;
-    for ch in text.chars() {
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+    for (unit, ch_width) in cell_units(text) {
         if width + ch_width >= max_width {
             break;
         }
-        output.push(ch);
+        output.push_str(unit);
         width += ch_width;
     }
     output.push('…');

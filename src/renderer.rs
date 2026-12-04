@@ -40,8 +40,9 @@ use crate::{
     },
     syntax::{self, SyntaxKind},
     terminal_width::{
-        UnicodeWidthChar, UnicodeWidthStr, circled_decimal, console_width, display_char_width,
-        use_devezcode_paw_width, width_may_differ_on_host, wrap_ascii_space,
+        GRAPHEME_WIDTH_SIGNAL, UnicodeWidthChar, UnicodeWidthStr, cell_units, circled_decimal,
+        console_width, display_unit, is_console_only_invisible, use_devezcode_graphemes,
+        use_devezcode_paw_width, width_may_differ_on_host, wrap_ascii_space, wrap_width,
     },
     theme::{self, Rgb, ThemeKind},
 };
@@ -771,6 +772,9 @@ fn leave_fullscreen(out: &mut impl Write) -> std::io::Result<()> {
 impl TerminalSession {
     pub fn enter(mode: RenderMode) -> Result<Self> {
         enable_raw_mode()?;
+        if use_devezcode_graphemes() {
+            execute!(stdout(), Print(GRAPHEME_WIDTH_SIGNAL))?;
+        }
         execute!(stdout(), EnableBracketedPaste, Show)?;
         if mode == RenderMode::Fullscreen {
             enter_fullscreen(&mut stdout())?;
@@ -1194,26 +1198,27 @@ struct LiveFrameCache {
 /// selectors/combining marks. Keeping them together matters for text-style
 /// emoji such as `⚡︎`: terminals render it in one cell, and splitting the
 /// variation selector makes the frame's later cells drift from the screen.
-fn display_units(text: &str) -> Vec<&str> {
+fn display_units(text: &str) -> Vec<(&str, usize)> {
+    if use_devezcode_graphemes() {
+        return cell_units(text).collect();
+    }
     let mut units = Vec::new();
     let mut start = None;
     for (index, ch) in text.char_indices() {
         if UnicodeWidthChar::width(ch).unwrap_or(0) > 0 {
             if let Some(previous) = start.replace(index) {
-                units.push(&text[previous..index]);
+                let unit = &text[previous..index];
+                units.push((unit, UnicodeWidthStr::width(unit)));
             }
         } else if start.is_none() {
             start = Some(index);
         }
     }
     if let Some(start) = start {
-        units.push(&text[start..]);
+        let unit = &text[start..];
+        units.push((unit, UnicodeWidthStr::width(unit)));
     }
     units
-}
-
-fn terminal_unit_width(unit: &str) -> usize {
-    UnicodeWidthStr::width(unit)
 }
 
 /// 터미널 기본 탭 정지 간격.
@@ -1229,14 +1234,15 @@ fn expand_tabs(text: &str, expand_circled: bool) -> Cow<'_, str> {
     }
     let mut expanded = String::with_capacity(text.len());
     let mut column = 0;
-    for ch in text.chars() {
-        if ch == '\t' {
+    for (unit, width) in cell_units(text) {
+        if unit == "\t" {
             let advance = TAB_STOP - column % TAB_STOP;
             expanded.extend(std::iter::repeat_n(' ', advance));
             column += advance;
         } else {
-            expanded.push(ch);
-            column += display_char_width(ch, expand_circled);
+            expanded.push_str(unit);
+            let displayed = display_unit(unit, expand_circled);
+            column += if displayed == unit { width } else { displayed.len() };
         }
     }
     Cow::Owned(expanded)
@@ -1253,24 +1259,6 @@ fn without_chars(text: &str, dropped: impl Fn(char) -> bool) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(text)
     }
-}
-
-/// 콘솔(ConPTY)은 이 보이지 않는 서식 문자마다 한 칸씩 전진하지만, 폭 계산과
-/// xterm.js는 0칸으로 본다. Windows 파일 속성 창에서 복사한 날짜처럼 한 행에
-/// 여럿 들면 그 행이 콘솔 오른쪽 끝을 넘고, 콘솔이 다음 행을 줄바꿈 없이 이어
-/// 보내 화면에서 두 행이 붙는다. 원문은 두고 출력에서만 뺀다.
-fn is_console_only_invisible(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061c}'
-            | '\u{200b}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}'
-    )
 }
 
 impl CellFrame {
@@ -1302,8 +1290,7 @@ impl CellFrame {
         if row >= self.height {
             return;
         }
-        for unit in display_units(text) {
-            let glyph_width = terminal_unit_width(unit);
+        for (unit, glyph_width) in display_units(text) {
             let unit = without_control_characters(unit);
             let unit = unit.as_ref();
             if glyph_width == 0 {
@@ -4905,8 +4892,8 @@ fn paint_line_holds_wide_glyphs(line: &PaintLine) -> bool {
     std::iter::once(line.prefix.as_str())
         .chain(std::iter::once(line.text.as_str()))
         .chain(line.tail.iter().map(|span| span.text.as_str()))
-        .flat_map(str::chars)
-        .any(|ch| UnicodeWidthChar::width(ch).unwrap_or(0) > 1 || width_may_differ_on_host(ch))
+        .flat_map(cell_units)
+        .any(|(unit, width)| width > 1 || width_may_differ_on_host(unit))
 }
 
 /// A cell whose columns the host may lay out differently than this frame did:
@@ -4914,7 +4901,7 @@ fn paint_line_holds_wide_glyphs(line: &PaintLine) -> bool {
 /// cells while this build keeps it at one (a modern emoji under the xterm 6
 /// profile). Either way a mid-row patch comes back with the columns shifted.
 fn cell_columns_may_shift_on_host(cell: &Cell) -> bool {
-    cell.continuation || cell.glyph.chars().any(width_may_differ_on_host)
+    cell.continuation || width_may_differ_on_host(&cell.glyph)
 }
 
 /// The cell-level twin of [`paint_line_holds_wide_glyphs`] for one-row frames:
@@ -4939,22 +4926,26 @@ fn wide_rows_requiring_sequential_repaint(
     current: &CellFrame,
     composer_rows: Range<usize>,
 ) -> Vec<usize> {
-    let Some(previous) = previous
-        .filter(|previous| previous.width == current.width && previous.height == current.height)
-    else {
+    let previous = previous
+        .filter(|previous| previous.width == current.width && previous.height == current.height);
+    let graphemes = use_devezcode_graphemes();
+    if previous.is_none() && !graphemes {
         return Vec::new();
-    };
+    }
 
     (0..current.height)
-        .filter(|&row| !composer_rows.contains(&row))
         .filter(|&row| {
             let start = row * current.width;
             let end = start + current.width;
-            previous.cells[start..end] != current.cells[start..end]
-                && previous.cells[start..end]
-                    .iter()
-                    .chain(&current.cells[start..end])
-                    .any(cell_columns_may_shift_on_host)
+            let before = previous.map_or(&[][..], |frame| &frame.cells[start..end]);
+            let after = &current.cells[start..end];
+            before != after && before.iter().chain(after).any(|cell| {
+                if previous.is_some() && !composer_rows.contains(&row) {
+                    cell_columns_may_shift_on_host(cell)
+                } else {
+                    graphemes && width_may_differ_on_host(&cell.glyph)
+                }
+            })
         })
         .collect()
 }
@@ -5133,8 +5124,7 @@ fn paint_text_into_frame(
     hovered_columns: Option<&Range<usize>>,
     bold_hover: bool,
 ) {
-    for unit in display_units(text) {
-        let width = terminal_unit_width(unit);
+    for (unit, width) in display_units(text) {
         let end = column.saturating_add(width);
         let selected = range_overlaps(selected_columns, *column, end);
         let hovered = !selected && range_overlaps(hovered_columns, *column, end);
@@ -5621,7 +5611,7 @@ fn emit_row_sequential(
         set_cell_style(out, style)?;
         queue!(out, Print(text))?;
     }
-    if row_end < frame.width.saturating_sub(1) {
+    if row_end < frame.width.saturating_sub(1) && !use_devezcode_graphemes() {
         // ConPTY counts an astral emoji as two columns, while DevezCode's xterm
         // buffer advances one. CSI K is therefore replayed with the terminal's
         // default erase colour and leaves a gap exactly as wide as the emoji
@@ -5655,6 +5645,7 @@ fn emit_row_sequential(
             )
         )?;
     }
+    // With joined glyphs an absolute display column can be inside text in ConPTY.
     set_cell_style(out, frame.cell(frame.width - 1, row).style)?;
     queue!(out, Clear(ClearType::UntilNewLine))?;
     queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;
@@ -7665,10 +7656,9 @@ fn word_range_at(line: &CopyLine, column: usize) -> Option<Range<usize>> {
         .unwrap_or(0..UnicodeWidthStr::width(line.text.as_str()));
     let mut cells = Vec::new();
     let mut start = 0;
-    for ch in line.text.chars() {
-        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+    for (unit, width) in cell_units(&line.text) {
         if width > 0 && start >= content.start && start + width <= content.end {
-            cells.push((ch, start, start + width));
+            cells.push((unit.chars().next().unwrap(), start, start + width));
         }
         start += width;
     }
@@ -10004,11 +9994,15 @@ fn trim_spans(spans: &mut Vec<PaintSpan>, max_width: usize) -> bool {
         let Some(last) = spans.last_mut() else {
             break;
         };
-        let Some(ch) = last.text.pop() else {
-            spans.pop();
-            continue;
-        };
-        overflow = overflow.saturating_sub(UnicodeWidthChar::width(ch).unwrap_or(0));
+        let mut end = last.text.len();
+        for (unit, width) in cell_units(&last.text).collect::<Vec<_>>().into_iter().rev() {
+            end -= unit.len();
+            overflow = overflow.saturating_sub(width);
+            if overflow == 0 {
+                break;
+            }
+        }
+        last.text.truncate(end);
         if last.text.is_empty() {
             spans.pop();
         }
@@ -13385,12 +13379,11 @@ fn attach_markdown_link_picks(lines: &mut [PaintLine], links: &[(String, String)
         for span in std::iter::once((&line.text, line.tone))
             .chain(line.tail.iter().map(|span| (&span.text, span.tone)))
         {
-            for ch in span.0.chars() {
-                let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            for (unit, width) in cell_units(span.0) {
                 if span.1 == Tone::MarkdownLink {
                     while let Some((label, _)) = links.peek_mut() {
                         // 줄바꿈에서 생략한 공백은 다음 링크의 글자로 세지 않는다.
-                        if !ch.is_whitespace() {
+                        if !unit.chars().all(char::is_whitespace) {
                             *label = label.trim_start_matches(char::is_whitespace);
                         }
                         if !label.is_empty() {
@@ -13399,7 +13392,7 @@ fn attach_markdown_link_picks(lines: &mut [PaintLine], links: &[(String, String)
                         links.next();
                     }
                     if let Some((label, target)) = links.peek_mut()
-                        && let Some(rest) = label.strip_prefix(ch)
+                        && let Some(rest) = label.strip_prefix(unit)
                     {
                         regions.push((
                             column,
@@ -13445,7 +13438,7 @@ fn styled_lines(
     expand_circled: bool,
 ) -> Vec<PaintLine> {
     let prefix_width = UnicodeWidthStr::width(prefix);
-    let available = (width as usize).saturating_sub(prefix_width + 1).max(1);
+    let available = (width as usize).saturating_sub(wrap_width(prefix, prefix_width) + 1).max(1);
     let show_decimal = |tone| {
         expand_circled && available >= 2 && !matches!(tone, Tone::InlineCode | Tone::MarkdownLink)
     };
@@ -13454,23 +13447,24 @@ fn styled_lines(
     let mut tokens: Vec<(bool, Vec<PaintSpan>, usize)> = Vec::new();
 
     for span in spans {
-        for ch in span.text.chars() {
-            let whitespace = ch.is_whitespace();
-            let char_width = display_char_width(ch, show_decimal(span.tone));
+        for (unit, width) in cell_units(&span.text) {
+            let whitespace = unit.chars().all(char::is_whitespace);
+            let displayed = display_unit(unit, show_decimal(span.tone));
+            let physical_width = wrap_width(displayed, if displayed == unit { width } else { displayed.len() });
             if let Some((last_whitespace, parts, token_width)) = tokens.last_mut()
                 && *last_whitespace == whitespace
             {
-                push_highlight_span(parts, &ch.to_string(), span.tone, span.bold);
-                *token_width += char_width;
+                push_highlight_span(parts, unit, span.tone, span.bold);
+                *token_width += physical_width;
             } else {
                 tokens.push((
                     whitespace,
                     vec![PaintSpan {
-                        text: ch.to_string(),
+                        text: unit.to_owned(),
                         tone: span.tone,
                         bold: span.bold,
                     }],
-                    char_width,
+                    physical_width,
                 ));
             }
         }
@@ -13498,24 +13492,20 @@ fn styled_lines(
         pending_space_width = 0;
 
         for span in parts {
-            for ch in span.text.chars() {
-                let char_width = display_char_width(ch, show_decimal(span.tone));
-                if used + char_width > available && used > 0 {
+            for (unit, width) in cell_units(&span.text) {
+                let text = display_unit(unit, show_decimal(span.tone));
+                let physical_width = wrap_width(text, if text == unit { width } else { text.len() });
+                if used + physical_width > available && used > 0 {
                     rows.push(Vec::new());
                     used = 0;
                 }
-                let mut encoded = [0; 4];
-                let text = match circled_decimal(ch, show_decimal(span.tone)) {
-                    Some(digits) => digits,
-                    None => ch.encode_utf8(&mut encoded),
-                };
                 push_highlight_span(
                     rows.last_mut().expect("at least one styled row"),
                     text,
                     span.tone,
                     span.bold,
                 );
-                used += char_width;
+                used += physical_width;
             }
         }
     }
@@ -13914,7 +13904,7 @@ fn wrapped_line_with_continuation(
     let prefix_width = UnicodeWidthStr::width(prefix).max(UnicodeWidthStr::width(continuation));
     // `CellFrame` leaves the physical final column blank to avoid terminal
     // autowrap, so text wrapping must reserve that same column as well.
-    let available = width.saturating_sub(prefix_width + 1).max(4);
+    let available = width.saturating_sub(wrap_width(prefix, prefix_width) + 1).max(4);
     let expand_circled = expand_circled && allows_decimal_expansion(text);
     // ASCII-space wrapping keeps links and paths intact so they fold to the next
     // row as one word; long words still break using the active terminal width.
@@ -14108,7 +14098,7 @@ fn copy_metadata_applies(kind: BlockKind) -> bool {
 fn inline_answer_rows(
     editor: &Editor,
     prefix_width: usize,
-    wrap_width: u16,
+    columns: u16,
     preedit: &str,
 ) -> (Vec<String>, usize, usize) {
     let mut text = editor.text().replace('\n', " ");
@@ -14123,28 +14113,38 @@ fn inline_answer_rows(
         text.insert_str(at, preedit);
         cursor_index += preedit.chars().count();
     }
-    let content_width = (wrap_width as usize)
+    let content_width = (columns as usize)
         .saturating_sub(prefix_width + 1)
         .max(4);
     let mut rows = vec![String::new()];
     let mut cursor_row = 0;
     let mut cursor_column = prefix_width;
     let mut column = prefix_width;
-    for (index, ch) in text.chars().enumerate() {
-        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if column + width > prefix_width + content_width && !rows[cursor_last(&rows)].is_empty() {
+    let mut used = 0;
+    let mut index = 0;
+    for (unit, width) in cell_units(&text) {
+        let end = index + unit.chars().count();
+        let physical_width = wrap_width(unit, width);
+        if used + physical_width > content_width && !rows[cursor_last(&rows)].is_empty() {
             rows.push(String::new());
             column = prefix_width;
+            used = 0;
         }
         if index == cursor_index {
             cursor_row = rows.len() - 1;
             cursor_column = column;
         }
         let row = cursor_last(&rows);
-        rows[row].push(ch);
+        rows[row].push_str(unit);
         column += width;
+        used += physical_width;
+        if index < cursor_index && cursor_index < end {
+            cursor_row = row;
+            cursor_column = column;
+        }
+        index = end;
     }
-    if cursor_index >= text.chars().count() {
+    if cursor_index >= index {
         cursor_row = rows.len() - 1;
         cursor_column = column;
     }
@@ -14265,7 +14265,6 @@ fn input_lines_with_controls(
     const COMPOSER_IME_RIGHT_GUTTER: usize = 4;
     let (display, editor_cursor, display_spans, preedit_range) =
         composer_display_with_spans(editor, composer_images, composer_preedit);
-    let display_chars = display.chars().collect::<Vec<_>>();
     let panel_width = (width as usize).saturating_sub(1).max(16);
     let side_prefix = "";
     let shell_mode = mode.is_some_and(|mode| mode.shell_mode);
@@ -14292,18 +14291,22 @@ fn input_lines_with_controls(
     let mut column = input_prefix_width;
     let mut cursor_row = 0;
     let mut cursor_column = column;
+    let mut used = 0;
+    let mut index = 0;
 
-    for (index, ch) in display_chars.iter().copied().enumerate() {
+    for (unit, cell_width) in cell_units(&display) {
         if index == editor_cursor {
             cursor_row = row;
             cursor_column = column;
         }
+        let start = index;
+        index += unit.chars().count();
         let span = display_spans
-            .get(index)
-            .cloned()
-            .unwrap_or_else(|| index..index + 1);
+            .get(start..index)
+            .and_then(|spans| Some(spans.first()?.start..spans.last()?.end))
+            .unwrap_or(start..index);
 
-        if ch == '\n' {
+        if unit == "\n" {
             row_ranges[row].end = span.start;
             raw_rows.push(String::new());
             row_glyphs.push(Vec::new());
@@ -14311,12 +14314,12 @@ fn input_lines_with_controls(
             row_ranges.push(span.end..span.end);
             row += 1;
             column = input_prefix_width;
+            used = 0;
             continue;
         }
 
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        let content_column = column.saturating_sub(input_prefix_width);
-        if content_column + ch_width > content_width && !raw_rows[row].is_empty() {
+        let physical_width = wrap_width(unit, cell_width);
+        if used + physical_width > content_width && !raw_rows[row].is_empty() {
             row_ranges[row].end = span.start;
             raw_rows.push(String::new());
             row_glyphs.push(Vec::new());
@@ -14324,33 +14327,39 @@ fn input_lines_with_controls(
             row_ranges.push(span.start..span.start);
             row += 1;
             column = input_prefix_width;
-            if index == editor_cursor {
+            used = 0;
+            if start == editor_cursor {
                 cursor_row = row;
                 cursor_column = column;
             }
         }
-        if preedit_range.contains(&index) {
+        if !preedit_range.is_empty() && start < preedit_range.end && index > preedit_range.start {
             let at = raw_rows[row].chars().count();
-            row_preedit[row].get_or_insert(at..at).end = at + 1;
+            row_preedit[row].get_or_insert(at..at).end = at + index - start;
         }
-        raw_rows[row].push(ch);
+        raw_rows[row].push_str(unit);
         row_ranges[row].end = span.end;
         // A combining mark rides along with the glyph it attaches to, so it is
         // deleted with it rather than being left behind on its own.
         match row_glyphs[row].last_mut() {
-            Some(last) if ch_width == 0 && span.start < span.end => {
+            Some(last) if cell_width == 0 && span.start < span.end => {
                 last.span.start = last.span.start.min(span.start);
                 last.span.end = last.span.end.max(span.end);
             }
             _ => row_glyphs[row].push(ComposerGlyph {
-                width: ch_width,
+                width: cell_width,
                 span,
             }),
         }
-        column += ch_width;
+        column += cell_width;
+        used += physical_width;
+        if start < editor_cursor && editor_cursor < index {
+            cursor_row = row;
+            cursor_column = column;
+        }
     }
 
-    if editor_cursor == display_chars.len() {
+    if editor_cursor == index {
         cursor_row = row;
         cursor_column = column;
     }
@@ -14871,12 +14880,11 @@ fn compact_text(text: &str, max_width: usize) -> String {
     }
     let mut output = String::new();
     let mut width = 0;
-    for ch in text.chars().rev() {
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+    for (unit, ch_width) in cell_units(text).collect::<Vec<_>>().into_iter().rev() {
         if width + ch_width >= max_width {
             break;
         }
-        output.insert(0, ch);
+        output.insert_str(0, unit);
         width += ch_width;
     }
     format!("…{output}")
@@ -14891,12 +14899,11 @@ fn compact_right(text: &str, max_width: usize) -> String {
     }
     let mut output = String::new();
     let mut width = 0;
-    for ch in text.chars() {
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+    for (unit, ch_width) in cell_units(text) {
         if width + ch_width >= max_width {
             break;
         }
-        output.push(ch);
+        output.push_str(unit);
         width += ch_width;
     }
     output.push('…');
@@ -18990,6 +18997,28 @@ mod tests {
             assert!(!text.chars().any(is_console_only_invisible), "{text:?}");
             assert!(text.contains("2026년 10월 22일 목요일, 오전 9:03:11"), "{text:?}");
         }
+    }
+
+    #[test]
+    fn embedded_emoji_wrap_and_repaint_keep_the_complete_glyph_and_suffix() {
+        crate::terminal_width::with_devezcode_graphemes(|| {
+            let mut editor = Editor::default();
+            editor.set_text("A👩‍💻B");
+            assert_eq!(
+                inline_answer_rows(&editor, 0, 7, ""),
+                (vec!["A👩‍💻".to_owned(), "B".to_owned()], 1, 1)
+            );
+            let mut frame = CellFrame::new(15, 1);
+            frame.write(0, 0, "A👩‍💻BBBBBBBB", CellStyle::plain());
+            assert_eq!(frame.cell(1, 0).glyph, "👩‍💻");
+            assert!(frame.cell(2, 0).continuation);
+            assert_eq!(wide_rows_requiring_sequential_repaint(None, &frame, 0..1), [0]);
+            let mut out = Vec::new();
+            emit_row_sequential(&mut out, &frame, 0, 0).unwrap();
+            let output = String::from_utf8(out).unwrap();
+            assert!(output.contains("A👩‍💻BBBBBBBB"), "{output:?}");
+            assert_eq!(output.matches('H').count(), 1, "{output:?}");
+        });
     }
 
     #[test]

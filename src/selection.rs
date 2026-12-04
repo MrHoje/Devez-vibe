@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use crate::terminal_width::{UnicodeWidthChar, UnicodeWidthStr};
+use crate::terminal_width::{UnicodeWidthStr, cell_units};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct CellPosition {
@@ -193,18 +193,17 @@ fn slice_cells(text: &str, range: Range<usize>) -> String {
     let mut column = 0;
     let mut previous_was_selected = false;
 
-    for ch in text.chars() {
-        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+    for (unit, width) in cell_units(text) {
         if width == 0 {
             if previous_was_selected {
-                output.push(ch);
+                output.push_str(unit);
             }
             continue;
         }
 
         let selected = column < range.end && column + width > range.start;
         if selected {
-            output.push(ch);
+            output.push_str(unit);
         }
         previous_was_selected = selected;
         column += width;
@@ -222,11 +221,10 @@ pub(crate) fn selected_char_count(text: &str, columns: &Range<usize>, limit: usi
     let mut count = 0;
     let mut column = 0;
 
-    for ch in text.chars() {
+    for (_, width) in cell_units(text) {
         if count >= limit {
             break;
         }
-        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
         if width == 0 {
             continue;
         }
@@ -253,8 +251,7 @@ pub(crate) fn selection_chunks(
     let mut chunks: Vec<SelectionChunk> = Vec::new();
     let mut column = start_column;
 
-    for ch in text.chars() {
-        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+    for (unit, width) in cell_units(text) {
         let selected = if width == 0 {
             chunks.last().is_some_and(|chunk| chunk.selected)
         } else {
@@ -266,10 +263,10 @@ pub(crate) fn selection_chunks(
         if let Some(last) = chunks.last_mut()
             && last.selected == selected
         {
-            last.text.push(ch);
+            last.text.push_str(unit);
         } else {
             chunks.push(SelectionChunk {
-                text: ch.to_string(),
+                text: unit.to_owned(),
                 selected,
             });
         }
@@ -282,6 +279,17 @@ pub(crate) fn selection_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_copies_the_whole_joined_emoji_from_either_cell() {
+        crate::terminal_width::with_devezcode_graphemes(|| {
+            for column in [1, 2] {
+                assert_eq!(slice_cells("A👩‍💻B", column..column + 1), "👩‍💻");
+            }
+            assert_eq!(slice_cells("A👩‍💻B", 3..4), "B");
+            assert_eq!(selected_char_count("A👩‍💻B", &(1..3), 2), 1);
+        });
+    }
     use crate::terminal_width::with_devezcode_xterm_widths;
 
     fn point(column: u16, row: usize) -> CellPosition {
