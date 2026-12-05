@@ -30,6 +30,7 @@ use crossterm::{
 use crate::{
     agent::AgentMode,
     editor::{ATTACHMENT_PLACEHOLDER, Editor},
+    rex_activity::Viewer as RexViewer,
     selection::{
         CellPosition, CellRange, CopyLine, Selection, SelectionFinish, extract_text,
         selected_char_count, selection_chunks,
@@ -880,7 +881,7 @@ struct TerminalReading {
     request: TerminalProbeRequest,
     size: Option<(u16, u16)>,
     cursor: Option<(u16, u16)>,
-    rex_ios: Option<bool>,
+    rex_viewer: Option<RexViewer>,
 }
 
 struct TerminalProbe {
@@ -900,11 +901,11 @@ impl TerminalProbe {
             while let Ok(request) = work.recv() {
                 let size = terminal_size().ok();
                 let cursor = request.screen_revision.and_then(|_| cursor_position().ok());
-                let rex_ios = (rex && Instant::now() >= next_rex_check).then(|| {
+                let rex_viewer = (rex && Instant::now() >= next_rex_check).then(|| {
                     next_rex_check = Instant::now() + Duration::from_secs(1);
-                    crate::rex_activity::ios_displays_terminal()
+                    crate::rex_activity::terminal_viewer()
                 });
-                if results.send(TerminalReading { request, size, cursor, rex_ios }).is_err() {
+                if results.send(TerminalReading { request, size, cursor, rex_viewer }).is_err() {
                     break;
                 }
             }
@@ -927,8 +928,7 @@ impl TerminalProbe {
 pub struct Renderer {
     out: BufWriter<ScreenLog>,
     rex_activity: crate::rex_activity::Reporter,
-    rex_terminal: bool,
-    rex_ios: bool,
+    rex_viewer: RexViewer,
     mode: RenderMode,
     terminal_size: (u16, u16),
     resize_revision: u64,
@@ -1144,7 +1144,7 @@ struct ComposerSelection {
     layout: ComposerLayout,
 }
 
-/// One resolved terminal cell. Rex can draw a rule in the last column with autowrap disabled.
+/// One resolved terminal cell. Desktop Rex can draw a rule in the last column with autowrap disabled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Cell {
     glyph: String,
@@ -1832,8 +1832,7 @@ impl Renderer {
         Self {
             out: BufWriter::with_capacity(FRAME_BUFFER_BYTES, ScreenLog::new()),
             rex_activity: crate::rex_activity::Reporter::new(),
-            rex_terminal: crate::rex_activity::is_rex_terminal(),
-            rex_ios: false,
+            rex_viewer: RexViewer::Unknown,
             mode,
             terminal_size: terminal_size().unwrap_or((100, 30)),
             resize_revision: 0,
@@ -1917,7 +1916,7 @@ impl Renderer {
     }
 
     pub(crate) const fn is_rex_ios(&self) -> bool {
-        self.rex_ios
+        matches!(self.rex_viewer, RexViewer::Ios)
     }
 
     pub fn terminal_size(&self) -> (u16, u16) {
@@ -1944,9 +1943,13 @@ impl Renderer {
     }
 
     fn apply_terminal_reading(&mut self, reading: TerminalReading) -> bool {
-        let rex_client_changed = reading.rex_ios.is_some_and(|ios| self.rex_ios != ios);
-        if let Some(ios) = reading.rex_ios {
-            self.rex_ios = ios;
+        let rex_client_changed = reading.rex_viewer.is_some_and(|viewer| self.rex_viewer != viewer);
+        if let Some(viewer) = reading.rex_viewer {
+            self.rex_viewer = viewer;
+        }
+        // Inline row comparisons do not include the viewer's right-edge policy.
+        if rex_client_changed && self.mode == RenderMode::Inline {
+            self.last_width = 0;
         }
         if reading.request.resize_revision != self.resize_revision {
             return rex_client_changed;
@@ -4689,7 +4692,7 @@ impl Renderer {
                 hovered,
                 self.side_panel.map(|layout| layout.main_width),
             );
-            if self.rex_terminal && !self.split_active && right >= 2 {
+            if self.rex_viewer == RexViewer::Desktop && !self.split_active && right >= 2 {
                 let edge = frame.cell(right - 2, row);
                 if !composer_rows.is_empty()
                     && (composer_rows.start == row + 1 || composer_rows.end == row)
@@ -4702,7 +4705,7 @@ impl Renderer {
                     frame.cell_mut(right - 1, row).style.background = edge.style.background;
                 }
             }
-            if self.rex_ios && has_prompt_model_border(line) {
+            if self.is_rex_ios() && has_prompt_model_border(line) {
                 let edge = frame.cell_mut(0, row);
                 edge.glyph = "▐".to_owned();
                 edge.style.background = None;
@@ -4737,7 +4740,7 @@ impl Renderer {
         // cannot flash on the still-empty row below.
         let previous_composer_rows = self.painted_input_rows.clone();
         self.painted_input_rows = composer_rows.clone();
-        let compact_cursor_tail = self.rex_ios && composer_rows.contains(&cursor_line);
+        let compact_cursor_tail = self.is_rex_ios() && composer_rows.contains(&cursor_line);
         let protected_composer_rows = composer_rows_protected_from_sequential_repaint(
             previous_composer_rows,
             composer_rows,
@@ -4811,6 +4814,7 @@ impl Renderer {
 
     fn print_permanent(&mut self, block: &Block, lines: &[PaintLine]) -> Result<()> {
         let tagged = copy_metadata_applies(block.kind);
+        let rex_ios = self.is_rex_ios();
         for line in lines {
             if tagged {
                 let marker_skip = 0;
@@ -4823,7 +4827,7 @@ impl Renderer {
                     ))
                 )?;
             }
-            print_line_with_selection_bounded(&mut self.out, line, None, None, None, self.rex_ios)?;
+            print_line_with_selection_bounded(&mut self.out, line, None, None, None, rex_ios)?;
             queue!(self.out, Print("\r\n"))?;
         }
         self.out.flush()?;
@@ -4856,7 +4860,7 @@ impl Renderer {
     fn print_inline_frame_row(&mut self, frame: &Frame, row: usize, clear: bool) -> Result<()> {
         let line = &frame.lines[row];
         let width = usize::from(self.terminal_size.0);
-        let rex_rule = self.rex_terminal
+        let rex_rule = self.rex_viewer == RexViewer::Desktop
             && painted_line_width(line) + 1 == width
             && frame.composer_index.zip(frame.composer_layout.as_ref()).is_some_and(|(top, layout)| {
                 row == top || row == top + layout.rows.len() + 1
@@ -16233,7 +16237,7 @@ mod tests {
         assert!(probe.poll(request).is_none());
         assert!(matches!(work.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
-        results.send(TerminalReading { request: measured, size: Some((80, 24)), cursor: None, rex_ios: None }).unwrap();
+        results.send(TerminalReading { request: measured, size: Some((80, 24)), cursor: None, rex_viewer: None }).unwrap();
         assert_eq!(probe.poll(request).unwrap().size, Some((80, 24)));
         assert!(work.try_recv().is_ok());
     }
@@ -16247,18 +16251,18 @@ mod tests {
             screen_revision: Some(renderer.out.get_ref().write_revision),
         };
         renderer.set_terminal_size((80, 24));
-        let stale_size = TerminalReading { request: earlier, size: Some((112, 30)), cursor: Some((4, 4)), rex_ios: None };
+        let stale_size = TerminalReading { request: earlier, size: Some((112, 30)), cursor: Some((4, 4)), rex_viewer: None };
         assert!(!renderer.apply_terminal_reading(stale_size));
         assert_eq!(renderer.terminal_size(), (80, 24));
 
         let mut request = TerminalProbeRequest { resize_revision: renderer.resize_revision, ..earlier };
         renderer.out.get_mut().write_revision = 1;
-        let stale_cursor = TerminalReading { request, size: None, cursor: Some((5, 5)), rex_ios: None };
+        let stale_cursor = TerminalReading { request, size: None, cursor: Some((5, 5)), rex_viewer: None };
         assert!(!renderer.apply_terminal_reading(stale_cursor));
         assert!(renderer.painted_frame.is_some());
 
         request.screen_revision = Some(1);
-        let displaced = TerminalReading { request, size: None, cursor: Some((5, 5)), rex_ios: None };
+        let displaced = TerminalReading { request, size: None, cursor: Some((5, 5)), rex_viewer: None };
         assert!(renderer.apply_terminal_reading(displaced));
         assert!(renderer.painted_frame.is_none());
     }
@@ -16481,26 +16485,38 @@ mod tests {
     }
 
     #[test]
-    fn rex_composer_rules_fill_the_final_cell_without_autowrap() {
-        let width = 20;
+    fn rex_paints_the_final_column_only_on_desktop() {
+        set_chat_layout(false);
+        let width = 70;
+        let sent_text = "한글".repeat(35);
+        let sent = Block::new(BlockKind::User, "You", &sent_text);
+        let mut lines = user_prompt_lines(&sent, width);
+        assert_eq!(lines[1..lines.len() - 1].iter().map(|line| line.text.as_str()).collect::<String>(), sent_text);
+        let top = lines.len();
         let mut editor = Editor::default();
         editor.set_text("한글");
-        let (lines, _, _, layout) = input_lines(&editor, &[], width, "", "", None, None);
-        let bottom = 1 + layout.rows.len();
+        let (composer, _, _, layout) = input_lines(&editor, &[], width, "", "", None, None);
+        let bottom = top + 1 + layout.rows.len();
+        lines.extend(composer);
         let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
         let mut previous = None;
-        for rex in [false, true] {
-            renderer.rex_terminal = rex;
-            renderer.paint_screen(&lines, 1, 1..bottom, 0, true, width, None, &[], false, None).unwrap();
+        for viewer in [RexViewer::Unknown, RexViewer::Desktop, RexViewer::Ios, RexViewer::Unknown] {
+            renderer.rex_viewer = viewer;
+            let desktop = viewer == RexViewer::Desktop;
+            renderer.paint_screen(&lines, top + 1, top + 1..bottom, 0, true, width, None, &[], false, None).unwrap();
             let frame = renderer.painted_frame.as_ref().unwrap();
             let last = usize::from(width - 1);
-            assert_eq!(frame.cell(last, 0).glyph, if rex { "─" } else { " " });
-            assert_eq!(frame.cell(last, bottom).glyph, frame.cell(last, 0).glyph);
-            assert_eq!(frame.cell(last, 1).glyph, " ");
+            let rule = if desktop { "─" } else { " " };
+            assert_eq!(frame.cell(last, top).glyph, rule);
+            assert_eq!(frame.cell(last, bottom).glyph, rule);
+            assert_eq!(frame.cell(last, top + 1).glyph, " ");
+            let prompt_bg = row_background(Tone::UserPrompt);
+            assert_eq!(frame.cell(last - 1, 1).style.background, prompt_bg);
+            assert_eq!(frame.cell(last, 1).style.background, if desktop { prompt_bg } else { None });
             let mut output = Vec::new();
             emit_frame_diff(&mut output, previous.as_ref(), frame).unwrap();
             let output = String::from_utf8(output).unwrap();
-            assert_eq!(output.matches("\x1b[?7l─\x1b[?7h").count(), if rex { 2 } else { 0 });
+            assert_eq!(output.matches("\x1b[?7l─\x1b[?7h").count(), if desktop { 2 } else { 0 });
             previous = Some(frame.clone());
         }
     }
@@ -16583,7 +16599,7 @@ mod tests {
         let prompt = Block::new(BlockKind::User, "You", "안녕");
         let lines = user_prompt_lines(&prompt, 20);
         let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
-        renderer.rex_ios = true;
+        renderer.rex_viewer = RexViewer::Ios;
         renderer.paint_screen(&lines, 0, 0..0, 0, false, 20, None, &[], false, None).unwrap();
         let frame = renderer.painted_frame.as_ref().unwrap();
         for row in 0..3 {

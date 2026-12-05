@@ -35,24 +35,31 @@ pub(crate) fn is_rex_terminal() -> bool {
         && stdout().is_terminal()
 }
 
-pub(crate) fn ios_displays_terminal() -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Viewer {
+    Unknown,
+    Desktop,
+    Ios,
+}
+
+pub(crate) fn terminal_viewer() -> Viewer {
     let Some(block) = std::env::var_os("REX_BLOCK") else {
-        return false;
+        return Viewer::Unknown;
     };
     #[cfg(windows)]
     let mut command = {
         let Some(bin) = std::env::var_os("REX_BIN_DIR").map(std::path::PathBuf::from) else {
-            return false;
+            return Viewer::Unknown;
         };
         if !bin.is_absolute() {
-            return false;
+            return Viewer::Unknown;
         }
         Command::new(bin.join("rex.exe"))
     };
     #[cfg(not(windows))]
     let mut command = Command::new("rex");
     crate::child_process::isolate_launcher(&mut command);
-    command
+    let Ok(output) = command
         .args(["--autostart=false", "--timeout=300ms", "do", "--json", "-s"])
         .arg(&block)
         .arg("-b")
@@ -66,8 +73,11 @@ pub(crate) fn ios_displays_terminal() -> bool {
             local session = rex.session.list_clients({})
             for _, client in ipairs(session and session.clients or {}) do
                 if client.client_id == viewer and client.connection_state ~= 'lost'
-                    and client.info and client.info.kind == 'app' and client.info.platform == 'ios' then
-                    return 'ios'
+                    and client.info and client.info.kind == 'app' then
+                    local platform = client.info.platform
+                    if platform == 'ios' then return 'ios' end
+                    if platform == 'macos' or platform == 'windows' or platform == 'linux'
+                        or platform == 'freebsd' then return 'desktop' end
                 end
             end
             return false
@@ -75,8 +85,14 @@ pub(crate) fn ios_displays_terminal() -> bool {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        // Rex serializes a bare true result as null.
-        .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"\"ios\"")
+    else {
+        return Viewer::Unknown;
+    };
+    match (output.status.success(), output.stdout.trim_ascii()) {
+        (true, b"\"desktop\"") => Viewer::Desktop,
+        (true, b"\"ios\"") => Viewer::Ios,
+        _ => Viewer::Unknown,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
