@@ -138,6 +138,14 @@ TUI를 띄우지 않고 실제 에이전트 동작을 확인할 때는 브리지
 
 ## 확인 기록
 
+### 2026-12-05 SDK 0.3.337(Claude Code 2.1.337) 상향 — 1.11.53
+
+- 2.1.337부터 `claude -p`·SDK 실행은 자동 모드가 작업을 검사하지 못하면(`auto_mode_unchecked`) `is_error: true`로 끝난다. 대화형 세션이 끊기지 않도록 세션 기동 env에 `CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1`을 넣어 해당 작업만 거절하던 기존 동작을 유지했다. 도구 없는 보조 조회 옵션에는 넣지 않았다.
+- 시작 실패 사유 `resume_target_not_found`·`consumer_terms_review_in_terminal`·`consumer_terms_accept_on_web`·`org_signin_ended`가 추가돼 한국어 안내를 넣었다. 브리지 자체 검사가 SDK 사유 목록 전체의 안내를 요구한다.
+- `mcpServersDelivery` 기본값이 `argv`→`initialize`로 바뀌었다. 번들 CLI 또는 더 새 설치본만 쓰므로(2.1.326 이상 요구) 영향 없음. Interrupt 훅, 한도 `utilization_precise`, 작업 종료 사유 `unfinished_at_resume`, 권한 분류 `config`, `modelPricing` 캐시 키 분리는 브리지가 쓰지 않는다.
+- 2.1.333~2.1.337에 Anthropic API 신모델·목록 단가 변경은 없다. Haiku 5.5 장문 구간 단가 키는 이미 비용 미추정으로 처리 중이다.
+- 검증: 브리지 자체 검사, Rust 전체 1,740개 통과·27개 기본 제외, 실제 `live_claude_auto_permission_mode` 통과. 실제 자동 모드 검사 불가 상황은 재현하지 않았다.
+
 ### 2026-11-30 SDK 0.3.332(Claude Code 2.1.332) 상향 — 미배포
 
 - `Query.setPermissionMode`가 `void` 대신 실제 적용된 모드(`{ mode }`, 없으면 `undefined`)를 돌려준다. 번들 CLI는 다른 권한 모드 요청에 밀린 경우 등 요청과 다른 모드를 답할 수 있다. 브리지 `applyPermissionMode`가 응답 모드를 기록하고 `auto`가 아니면 거절과 같이 실패시키도록 고치고 자체 검사를 추가했다.

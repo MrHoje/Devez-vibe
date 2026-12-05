@@ -84,6 +84,13 @@ Codex 0.x.y 기준으로 호환성 업데이트해
 
 ## 확인 기록
 
+### 2026-12-05 Codex 0.174.0 기준 갱신 — 코드 변경 없음, 1.11.53
+
+- 0.172.0→0.174.0 스키마는 `account/voiceSettings/read·write` 메서드, 훅 `onFailure`, 동적 도구 결과 형식, Guardian 검토 매개변수 변경, 이미지 생성 `imageMetadata`, `thread/delete`의 선택 `savedSideChatIds`, MCP 시작 상태 `durationMs`, `moderation.promptWellbeingResults` 추가와 `WebSearchProvider`·실시간 `voice` 제거다. DevezVibe가 호출·해석하는 메서드는 선택 필드 추가뿐이라 영향 없음.
+- 기본값 변경: 추론 요약 동시 출력(#62903), 항목별 사용량 귀속 제외(#63219), MCP 연결 공유(#62552). 실제 0.174.0 app-server로 스레드·턴을 돌려 `thread/tokenUsage/updated`와 `turn/completed`가 정상임을 확인했다.
+- 실제 모델 목록은 8개(기본 `gpt-6.2-sol`)로 0.172.0보다 줄었고 모두 단가 표에 있다.
+- `account/read`는 ChatGPT 워크스페이스 라우팅 조회를 기다리며, 이것이 시간 초과되면 `-32603`으로 실패한다(2026-12-05 실사용 재현, 직후 재시도는 1초 안에 정상). 시작 시 1회 재시도 후에도 실패하면 세션을 열고 원인·조치를 안내하도록 바꿨다(`src/main.rs`의 `codex_account_error_notice`).
+
 ### 2026-11-30 Codex 0.172.0 기준 갱신 — 코드 변경 없음
 
 - 0.171.0→0.172.0 스키마는 오류 값 `apiKeySpendLimitExceeded`·`projectSpendLimitExceeded`·`organizationSpendLimitExceeded`, 모델 정보 `daybreakAvailability`, 스레드 `daybreakProgramPropagationEnrolled`, Bedrock `providerId`, 앱 도구 `approvals_reviewer`, `thread/sample`의 선택 `model` 추가다. 지출 한도 오류는 안전 차단이 아니어서 기존처럼 메시지 원문으로 표시하고, 제안은 스레드 모델 상속을 유지한다.

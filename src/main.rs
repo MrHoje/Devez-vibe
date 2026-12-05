@@ -246,13 +246,23 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
     let requested_open_code = requested_model.is_some_and(open_code::is_open_code_model);
     let fallback_to_claude = should_fallback_to_claude(server.has_codex(), requested_model);
     let mut codex_login_needed = false;
+    let mut codex_account_error = None;
     let (account, prefer_open_code) = if requested_claude || default_to_claude || fallback_to_claude
     {
         ("Claude subscription".to_owned(), false)
     } else if requested_open_code {
         ("OpenCode".to_owned(), false)
     } else {
-        match ensure_account(server).await {
+        // The account probe waits on ChatGPT workspace routing, which can time out
+        // for a moment; one retry rides out most of those blips.
+        let account = match ensure_account(server).await {
+            Err(_) => {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                ensure_account(server).await
+            }
+            done => done,
+        };
+        match account {
             Ok(Some(account)) => (account, false),
             // A missing or expired sign-in opens the session anyway, as Claude does,
             // so `/login` can fix it in place instead of the launch failing.
@@ -261,10 +271,12 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
                 ("signed out".to_owned(), false)
             }
             Err(_) if server.has_open_code() => ("OpenCode · /connect".to_owned(), true),
-            // A thread that already exists still has to open; only the header label
-            // is unknown when the account probe fails.
-            Err(_) if is_resuming => ("Codex".to_owned(), false),
-            Err(error) => return Err(error),
+            // The session still opens; only the header label is unknown, and a
+            // notice says which step failed instead of a bare RPC error on exit.
+            Err(error) => {
+                codex_account_error = Some(format!("{error:#}"));
+                ("Codex".to_owned(), false)
+            }
         }
     };
 
@@ -338,6 +350,13 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
     state.prompt_for_provider_if_unconnected();
     if codex_login_needed {
         state.prompt_codex_login();
+    }
+    if let Some(error) = codex_account_error.as_deref() {
+        state.push_notice(
+            BlockKind::Warning,
+            "Codex account check failed",
+            codex_account_error_notice(error),
+        );
     }
 
     let render_mode = renderer::load_render_mode(cli.renderer.as_deref())?;
@@ -7887,6 +7906,31 @@ async fn ensure_account(server: &BackendServer) -> Result<Option<String>> {
     Ok((!codex_needs_sign_in(&response)).then(|| codex_account_label(&response)))
 }
 
+/// Startup notice for an `account/read` that failed twice: which step broke, the
+/// likely cause, what to try, and the condensed provider message.
+fn codex_account_error_notice(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    let cause = if lower.contains("workspace routing") {
+        tr(
+            "ChatGPT 워크스페이스 정보를 받아 오는 데 시간이 초과되었습니다.",
+            "Timed out fetching the ChatGPT workspace info.",
+        )
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        tr("Codex 계정 서버의 응답 시간이 초과되었습니다.", "The Codex account server timed out.")
+    } else {
+        tr("Codex가 계정 정보를 반환하지 못했습니다.", "Codex couldn't return the account info.")
+    };
+    let action = tr(
+        "대개 일시적입니다. 잠시 후 dvz를 다시 실행하고, 반복되면 네트워크·VPN을 확인하거나 /login으로 다시 로그인하세요.",
+        "This is usually temporary. Restart dvz shortly; if it repeats, check the network or VPN, or sign in again with /login.",
+    );
+    let original = app_server::condense_error_message(error);
+    tr(
+        format!("{cause}\n{action}\n원문: {original}"),
+        format!("{cause}\n{action}\nDetail: {original}"),
+    )
+}
+
 fn codex_needs_sign_in(response: &Value) -> bool {
     response.get("requiresOpenaiAuth").and_then(Value::as_bool) == Some(true)
         && response.get("account").is_none_or(Value::is_null)
@@ -9324,6 +9368,16 @@ mod tests {
         assert!(!codex_needs_sign_in(&signed_in));
         // A local provider needs no OpenAI account at all.
         assert!(!codex_needs_sign_in(&json!({ "account": null, "requiresOpenaiAuth": false })));
+    }
+
+    #[test]
+    fn codex_account_error_notice_names_the_cause_and_keeps_the_detail() {
+        let routing = "account/read: workspace routing discovery timed out (-32603)";
+        let notice = codex_account_error_notice(routing);
+        assert!(notice.contains(routing));
+        assert!(notice.contains("워크스페이스") || notice.contains("workspace info"));
+        let other = codex_account_error_notice("account/read: boom (-32603)");
+        assert_ne!(notice.lines().next(), other.lines().next());
     }
 
     #[test]

@@ -852,7 +852,13 @@ function makeOptions(params, sessionId, resume, currentId = () => sessionId) {
     },
     // The SDK reads the CLI's session state itself and drops it; this hands
     // it on, so the host learns when the main session's work is really over.
-    env: { ...sanitizedEnvironment(), CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1" },
+    // Claude Code 2.1.337 ends an SDK run with an error when auto mode cannot
+    // check an action; an interactive session keeps the old refusal instead.
+    env: {
+      ...sanitizedEnvironment(),
+      CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
+      CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR: "1",
+    },
     stderr: (data) => process.stderr.write(data),
   };
   const model = stripClaudeModel(params.model);
@@ -3843,6 +3849,10 @@ const STARTUP_FAILURE_GUIDES = {
   worktree_unverified: "워크트리를 지금 확인하지 못했습니다. 잠시 후 다시 시도하세요.",
   cli_version_too_old: "Claude Code 버전이 최소 요구 버전보다 낮습니다. dvz update로 갱신하세요.",
   bypass_root: "관리자 계정에서는 권한 우회 모드로 시작할 수 없습니다. 일반 계정으로 실행하세요.",
+  resume_target_not_found: "이어 열려는 대화를 찾지 못했습니다. 세션 목록에서 다시 고르거나 새 대화를 시작하세요.",
+  consumer_terms_review_in_terminal: "업데이트된 Claude 이용약관에 아직 답하지 않았습니다. 터미널에서 claude를 한 번 실행해 약관을 확인한 뒤 다시 시작하세요.",
+  consumer_terms_accept_on_web: "업데이트된 Claude 이용약관에 아직 동의하지 않았습니다. claude.ai에서 약관에 동의한 뒤 다시 시작하세요.",
+  org_signin_ended: "조직 로그인이 종료되어 Claude Code가 로그인 정보를 지웠습니다. /login으로 다시 로그인하세요.",
 };
 
 /**

@@ -23,12 +23,14 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Codex 로그인이 만료된 상태로 시작해도 종료하지 않고 로그인 방식 선택 창을 띄웁니다.",
+    "시작할 때 Codex 계정 확인이 실패하면 한 번 더 시도하고, 그래도 실패하면 종료하지 않고 세션을 연 뒤 실패 원인과 조치 방법을 안내합니다.",
+    "Claude Code 2.1.337을 적용하고 Codex 0.174.0 호환을 확인했습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Starting with an expired Codex login no longer exits; the sign-in method picker opens instead.",
+    "If the Codex account check fails at startup, dvz retries once and, if it still fails, opens the session anyway and explains the cause and what to do.",
+    "Applied Claude Code 2.1.337 and confirmed compatibility with Codex 0.174.0.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
