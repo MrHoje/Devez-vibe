@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Rex 연동을 최적화했습니다.",
+    "Codex 로그인이 만료된 상태로 시작해도 종료하지 않고 로그인 방식 선택 창을 띄웁니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Optimized Rex integration.",
+    "Starting with an expired Codex login no longer exits; the sign-in method picker opens instead.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

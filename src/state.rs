@@ -6151,6 +6151,20 @@ impl AppState {
         self.pending = Some(PendingInteraction::LoginMethodPicker { selected: 0 });
     }
 
+    /// Launch found Codex signed out or its login expired: say so and offer the
+    /// sign-in methods at once, unless another dialog (the provider picker) is up.
+    /// The notice stays English whatever `/language` says (see the knowledge base).
+    pub fn prompt_codex_login(&mut self) {
+        self.push_notice(
+            BlockKind::Warning,
+            "Codex login required",
+            "Codex login expired or missing. Sign in below, or run /login later.",
+        );
+        if self.pending.is_none() {
+            self.open_login_picker();
+        }
+    }
+
     /// Login id of an in-flight `/login`, so a caller can cancel it.
     pub fn active_login_id(&self) -> Option<&str> {
         match self.pending.as_ref() {
@@ -27690,6 +27704,34 @@ mod tests {
             state.click_overlay_row(1),
             Action::StartLogin(LoginMethod::DeviceCode)
         ));
+    }
+
+    #[test]
+    fn codex_login_prompt_warns_and_opens_the_method_list() {
+        let mut state = test_state();
+        state.prompt_codex_login();
+
+        let block = state.committed.last().expect("login notice");
+        assert_eq!(block.title, "Codex login required");
+        assert!(block.body.contains("/login"));
+        let overlay = state.overlay_view().expect("login method list");
+        assert_eq!(overlay.title, "Select login method");
+        assert!(matches!(
+            state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Action::StartLogin(LoginMethod::Browser)
+        ));
+    }
+
+    #[test]
+    fn codex_login_prompt_leaves_an_open_dialog_alone() {
+        let mut state = test_state();
+        state.open_runtime_picker();
+        let before = state.overlay_view().expect("provider picker").title;
+
+        state.prompt_codex_login();
+
+        assert_eq!(state.committed.last().expect("login notice").title, "Codex login required");
+        assert_eq!(state.overlay_view().expect("provider picker").title, before);
     }
 
     #[test]

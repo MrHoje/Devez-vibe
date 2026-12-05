@@ -245,6 +245,7 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
         || (is_resuming && claude::is_claude_thread(&resume_id));
     let requested_open_code = requested_model.is_some_and(open_code::is_open_code_model);
     let fallback_to_claude = should_fallback_to_claude(server.has_codex(), requested_model);
+    let mut codex_login_needed = false;
     let (account, prefer_open_code) = if requested_claude || default_to_claude || fallback_to_claude
     {
         ("Claude subscription".to_owned(), false)
@@ -252,7 +253,13 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
         ("OpenCode".to_owned(), false)
     } else {
         match ensure_account(server).await {
-            Ok(account) => (account, false),
+            Ok(Some(account)) => (account, false),
+            // A missing or expired sign-in opens the session anyway, as Claude does,
+            // so `/login` can fix it in place instead of the launch failing.
+            Ok(None) => {
+                codex_login_needed = true;
+                ("signed out".to_owned(), false)
+            }
             Err(_) if server.has_open_code() => ("OpenCode · /connect".to_owned(), true),
             // A thread that already exists still has to open; only the header label
             // is unknown when the account probe fails.
@@ -329,6 +336,9 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
     // No runtime is connected until this machine has picked one, so a fresh
     // install opens the picker on the first frame rather than assuming.
     state.prompt_for_provider_if_unconnected();
+    if codex_login_needed {
+        state.prompt_codex_login();
+    }
 
     let render_mode = renderer::load_render_mode(cli.renderer.as_deref())?;
     let terminal = TerminalSession::enter(render_mode)?;
@@ -7868,21 +7878,18 @@ fn apply_claude_account_metadata(state: &mut AppState, response: &Value) {
     state.set_account_plan(AccountPlan::from_claude(account, usage));
 }
 
-async fn ensure_account(server: &BackendServer) -> Result<String> {
+/// The Codex account label, or `None` when Codex needs a sign-in — never signed
+/// in, or a login that expired and could not be refreshed.
+async fn ensure_account(server: &BackendServer) -> Result<Option<String>> {
     let response = server
         .request("account/read", json!({ "refreshToken": false }))
         .await?;
-    let requires_auth = response
-        .get("requiresOpenaiAuth")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if requires_auth && response.get("account").is_none_or(Value::is_null) {
-        bail!(tr(
-            "OpenAI 로그인이 필요합니다. 공식 `codex login`을 먼저 실행하세요.",
-            "An OpenAI sign-in is needed. Run the official `codex login` first.",
-        ));
-    }
-    Ok(codex_account_label(&response))
+    Ok((!codex_needs_sign_in(&response)).then(|| codex_account_label(&response)))
+}
+
+fn codex_needs_sign_in(response: &Value) -> bool {
+    response.get("requiresOpenaiAuth").and_then(Value::as_bool) == Some(true)
+        && response.get("account").is_none_or(Value::is_null)
 }
 
 fn codex_account_label(response: &Value) -> String {
@@ -9303,6 +9310,20 @@ mod tests {
             scroll_request(&renderer, &press(KeyCode::PageDown, KeyModifiers::NONE)),
             Some(-renderer.page_rows())
         );
+    }
+
+    #[test]
+    fn codex_sign_in_is_needed_only_without_an_account_when_auth_is_required() {
+        // Codex 0.174 answers this for both a missing and an expired login.
+        let signed_out = json!({ "account": null, "requiresOpenaiAuth": true });
+        assert!(codex_needs_sign_in(&signed_out));
+        let signed_in = json!({
+            "account": { "type": "chatgpt", "email": "dev@example.invalid" },
+            "requiresOpenaiAuth": true
+        });
+        assert!(!codex_needs_sign_in(&signed_in));
+        // A local provider needs no OpenAI account at all.
+        assert!(!codex_needs_sign_in(&json!({ "account": null, "requiresOpenaiAuth": false })));
     }
 
     #[test]
