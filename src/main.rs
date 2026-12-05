@@ -155,8 +155,13 @@ enum Command {
     Version,
 }
 
+fn main() -> Result<()> {
+    rex_activity::take_resume_token();
+    run_cli()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     language::load();
     if let Some(command) = cli.command.as_ref() {
@@ -7545,6 +7550,14 @@ fn sync_host_state(state: &AppState, renderer: &mut Renderer) {
         return;
     }
     renderer.report_rex_activity(state.rex_activity());
+    if !state.host_loading() {
+        let session = if state.thread_pending() {
+            ""
+        } else {
+            state.host_session_id()
+        };
+        renderer.report_rex_resume(session, &state.cwd);
+    }
     // Full frames and activity ticks share the same root state. Ticks also
     // retry a failed host write while rendering uses its animation-only path.
     // The turn flag and compaction are handed over separately: the host spins its

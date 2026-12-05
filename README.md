@@ -75,6 +75,23 @@ API key 또는 OAuth로 인증합니다 (`opencode-go` 포함).
 
 `dvz doctor`는 현재 실행 파일, 작업 폴더, 업데이트 전환 경로와 각 제공자의 실행 준비 상태를 점검합니다.
 
+### Rex 서버 재시작 후 대화 이어가기
+
+Rex 서버의 설정 파일(Windows에서는 `%AppData%\rex\init.lua`)에 `dvz.exe`의 절대 경로를 등록합니다.
+전역 npm 설치본의 경로는 PowerShell에서 `Join-Path (npm root -g) 'devez-vibe/bin/dvz.exe'`로 확인할 수 있습니다.
+
+```lua
+rex.set("resume.trust.devezvibe", {
+    command = { [[C:/path/to/devez-vibe/bin/dvz.exe]], "--resume", rex.match.name },
+    env = { CODEX_HOME = "keep", CLAUDE_CONFIG_DIR = "keep", OPENCODE_DB = "keep" },
+})
+```
+
+서버 PC에서 `rex config reload`를 실행한 뒤 Rex에서 `dvz-rex`로 엽니다. 기존 대화는
+`dvz-rex -r <세션 ID>`로 한 번 열어 두면 Rex 서버가 재시작된 뒤에도 같은 창에서 이어집니다.
+직접 빌드한 경우 신뢰 규칙에 등록한 `dvz.exe`를 실행합니다. `dvz-rex`의 바이너리는
+`npm install -g devez-vibe`로 갱신합니다.
+
 ### 업데이트
 
 새 버전이 배포되면 시작 시 안내 배너가 표시됩니다.

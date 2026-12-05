@@ -927,6 +927,7 @@ impl TerminalProbe {
 pub struct Renderer {
     out: BufWriter<ScreenLog>,
     rex_activity: crate::rex_activity::Reporter,
+    rex_terminal: bool,
     rex_ios: bool,
     mode: RenderMode,
     terminal_size: (u16, u16),
@@ -1143,8 +1144,7 @@ struct ComposerSelection {
     layout: ComposerLayout,
 }
 
-/// One resolved terminal cell. The last terminal column may carry a style, but
-/// never a glyph: emitting a glyph there risks terminal autowrap.
+/// One resolved terminal cell. Rex can draw a rule in the last column with autowrap disabled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Cell {
     glyph: String,
@@ -1832,6 +1832,7 @@ impl Renderer {
         Self {
             out: BufWriter::with_capacity(FRAME_BUFFER_BYTES, ScreenLog::new()),
             rex_activity: crate::rex_activity::Reporter::new(),
+            rex_terminal: crate::rex_activity::is_rex_terminal(),
             rex_ios: false,
             mode,
             terminal_size: terminal_size().unwrap_or((100, 30)),
@@ -2696,6 +2697,10 @@ impl Renderer {
     /// prompt rather than a range of painted cells.
     pub fn composer_select_all_active(&self) -> bool {
         self.composer_select_all && self.selection.range().is_some()
+    }
+
+    pub(crate) fn report_rex_resume(&mut self, session: &str, cwd: &str) {
+        self.rex_activity.sync_resume(session, cwd, &mut self.out);
     }
 
     /// Tells DevezCode whether the whole prompt is selected, when that turns.
@@ -4665,6 +4670,7 @@ impl Renderer {
             (selection, _) => (selection, panel_whole_rows),
         };
         let mut frame = CellFrame::new(usize::from(total_width), lines.len());
+        let right = self.side_panel.map_or(frame.width, |layout| layout.main_width);
         for (row, line) in lines.iter().enumerate() {
             let hovered = Self::hover_columns(line, self.hovered_tool, self.hovered_pick.as_ref());
             let selected_columns = transcript_selection.and_then(|range| {
@@ -4683,6 +4689,19 @@ impl Renderer {
                 hovered,
                 self.side_panel.map(|layout| layout.main_width),
             );
+            if self.rex_terminal && !self.split_active && right >= 2 {
+                let edge = frame.cell(right - 2, row);
+                if !composer_rows.is_empty()
+                    && (composer_rows.start == row + 1 || composer_rows.end == row)
+                    && edge.glyph == "─"
+                {
+                    *frame.cell_mut(right - 1, row) = edge.clone();
+                } else if line.tone == Tone::ModelChange
+                    || (!chat_layout() && has_prompt_model_border(line))
+                {
+                    frame.cell_mut(right - 1, row).style.background = edge.style.background;
+                }
+            }
             if self.rex_ios && has_prompt_model_border(line) {
                 let edge = frame.cell_mut(0, row);
                 edge.glyph = "▐".to_owned();
@@ -4813,8 +4832,8 @@ impl Renderer {
 
     fn print_frame_full(&mut self, frame: &Frame) -> Result<()> {
         queue!(self.out, Hide)?;
-        for (index, line) in frame.lines.iter().enumerate() {
-            print_line(&mut self.out, line)?;
+        for index in 0..frame.lines.len() {
+            self.print_inline_frame_row(frame, index, false)?;
             if index + 1 < frame.lines.len() {
                 queue!(self.out, Print("\r\n"))?;
             }
@@ -4830,6 +4849,28 @@ impl Renderer {
         )?;
         if frame.show_cursor {
             queue!(self.out, Show)?;
+        }
+        Ok(())
+    }
+
+    fn print_inline_frame_row(&mut self, frame: &Frame, row: usize, clear: bool) -> Result<()> {
+        let line = &frame.lines[row];
+        let width = usize::from(self.terminal_size.0);
+        let rex_rule = self.rex_terminal
+            && painted_line_width(line) + 1 == width
+            && frame.composer_index.zip(frame.composer_layout.as_ref()).is_some_and(|(top, layout)| {
+                row == top || row == top + layout.rows.len() + 1
+            });
+        if clear && rex_rule {
+            queue!(self.out, Clear(ClearType::UntilNewLine))?;
+        }
+        print_line(&mut self.out, line)?;
+        if rex_rule {
+            let tone = line.tail.last().map_or(line.tone, |span| span.tone);
+            emit_terminal_edge(&mut self.out, width - 1, cell_style(tone, false, None, false), true)?;
+            queue!(self.out, ResetColor)?;
+        } else if clear {
+            queue!(self.out, Clear(ClearType::UntilNewLine))?;
         }
         Ok(())
     }
@@ -4868,8 +4909,7 @@ impl Renderer {
             if changed {
                 move_to_row(&mut self.out, &mut current_row, row)?;
                 queue!(self.out, MoveToColumn(0))?;
-                print_line(&mut self.out, &frame.lines[row])?;
-                queue!(self.out, Clear(ClearType::UntilNewLine))?;
+                self.print_inline_frame_row(frame, row, true)?;
             }
         }
 
@@ -5399,6 +5439,16 @@ fn set_cell_style(out: &mut impl Write, style: CellStyle) -> Result<()> {
     Ok(())
 }
 
+fn emit_terminal_edge(out: &mut impl Write, column: usize, style: CellStyle, rule: bool) -> Result<()> {
+    set_cell_style(out, style)?;
+    if rule {
+        queue!(out, MoveToColumn(column as u16), Print("\x1b[?7l─\x1b[?7h"))?;
+    } else {
+        queue!(out, Clear(ClearType::UntilNewLine))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn emit_frame_diff(
     out: &mut impl Write,
@@ -5447,8 +5497,6 @@ fn emit_frame_diff_at(
                 continue;
             }
             if column + 1 == current.width {
-                // The terminal erase fills its final visual cell with this
-                // background without printing into the autowrap column.
                 queue!(
                     out,
                     MoveTo(
@@ -5456,8 +5504,7 @@ fn emit_frame_diff_at(
                         screen_row.min(u16::MAX as usize) as u16
                     )
                 )?;
-                set_cell_style(out, cell.style)?;
-                queue!(out, Clear(ClearType::UntilNewLine))?;
+                emit_terminal_edge(out, column, cell.style, cell.glyph == "─")?;
                 column += 1;
                 continue;
             }
@@ -5544,11 +5591,9 @@ fn emit_row_tail_from(
         set_cell_style(out, style)?;
         queue!(out, Print(text))?;
     }
-    // The terminal erase fills the final visual cell with this background
-    // without printing into the autowrap column.
     if end_column == frame.width {
-        set_cell_style(out, frame.cell(frame.width - 1, row).style)?;
-        queue!(out, Clear(ClearType::UntilNewLine))?;
+        let cell = frame.cell(frame.width - 1, row);
+        emit_terminal_edge(out, frame.width - 1, cell.style, cell.glyph == "─")?;
     }
     Ok(())
 }
@@ -5685,8 +5730,8 @@ fn emit_row_sequential(
         )?;
     }
     // With joined glyphs an absolute display column can be inside text in ConPTY.
-    set_cell_style(out, frame.cell(frame.width - 1, row).style)?;
-    queue!(out, Clear(ClearType::UntilNewLine))?;
+    let cell = frame.cell(frame.width - 1, row);
+    emit_terminal_edge(out, frame.width - 1, cell.style, cell.glyph == "─")?;
     queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;
     Ok(())
 }
@@ -16433,6 +16478,31 @@ mod tests {
 
         assert_eq!(frame.cell(6, 0).glyph, "x");
         assert_eq!(frame.cell(7, 0).glyph, " ");
+    }
+
+    #[test]
+    fn rex_composer_rules_fill_the_final_cell_without_autowrap() {
+        let width = 20;
+        let mut editor = Editor::default();
+        editor.set_text("한글");
+        let (lines, _, _, layout) = input_lines(&editor, &[], width, "", "", None, None);
+        let bottom = 1 + layout.rows.len();
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        let mut previous = None;
+        for rex in [false, true] {
+            renderer.rex_terminal = rex;
+            renderer.paint_screen(&lines, 1, 1..bottom, 0, true, width, None, &[], false, None).unwrap();
+            let frame = renderer.painted_frame.as_ref().unwrap();
+            let last = usize::from(width - 1);
+            assert_eq!(frame.cell(last, 0).glyph, if rex { "─" } else { " " });
+            assert_eq!(frame.cell(last, bottom).glyph, frame.cell(last, 0).glyph);
+            assert_eq!(frame.cell(last, 1).glyph, " ");
+            let mut output = Vec::new();
+            emit_frame_diff(&mut output, previous.as_ref(), frame).unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert_eq!(output.matches("\x1b[?7l─\x1b[?7h").count(), if rex { 2 } else { 0 });
+            previous = Some(frame.clone());
+        }
     }
 
     #[test]
