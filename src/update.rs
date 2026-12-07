@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "순정 Claude Code처럼 입력창 마지막 줄에서 ↓로 하단 작업 표시를 고르고 Enter로 열며, 작업 창과 상세 화면에서 `x`로 실행 중인 셸이나 모니터를 멈출 수 있습니다.",
+    "사소한 오류를 수정했습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Like stock Claude Code, press ↓ on the last line of the prompt to select the background task indicator and Enter to open it, then press `x` in the task list or details to stop a running shell or monitor.",
+    "Minor bug fixes.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
