@@ -1998,7 +1998,27 @@ async fn event_loop(
         let paste_deadline = composer_paste.flush_deadline();
         let action = tokio::select! {
             terminal_event = input_hub::next_event() => {
+                let pill = task_pill_input(
+                    focused_state_mut(state, &mut btw_state, split_focus),
+                    renderer,
+                    split_focus,
+                    &terminal_event,
+                );
                 match terminal_event {
+                    // 하단 작업 알약을 고른 동안 알약 키는 다른 처리보다 먼저 알약이 받는다.
+                    _ if pill.is_some() => {
+                        if let Some(Ok(Event::Key(key))) = terminal_event {
+                            // 눌림을 적어 두어, 그 뗌이 홀로 와 누름으로 바뀌지 않게 한다.
+                            let key = alt_code.normalize(key);
+                            input_log::record(|| {
+                                format!(
+                                    "task pill key {:?} mods={:?} kind={:?}",
+                                    key.code, key.modifiers, key.kind
+                                )
+                            });
+                        }
+                        pill.unwrap_or(Action::None)
+                    }
                     Some(Ok(Event::Key(key))) if preedit_capture.claims(&key) => {
                         let input_state = focused_state_mut(state, &mut btw_state, split_focus);
                         apply_composer_preedit_input(
@@ -2553,8 +2573,15 @@ async fn event_loop(
             action => execute_action(server, state, renderer, &management_tx, action).await?,
         };
         sync_subagent_watch(server, state).await;
+        state.settle_background_tasks();
+        if let Some(btw) = btw_state.as_mut() {
+            btw.settle_background_tasks();
+        }
         // 새 출력은 조용한 회차에 와도 다시 그리고, 부분 갱신으로 넘기지 않는다.
-        let output_arrived = sync_task_output(server, state).await;
+        let mut output_arrived = sync_task_output(server, state).await;
+        if let Some(btw) = btw_state.as_mut() {
+            output_arrived |= sync_task_output(server, btw).await;
+        }
         animation_tick &= !output_arrived;
         let redraw = redraw || output_arrived;
         if returning_from_side {
@@ -3239,6 +3266,7 @@ async fn execute_action(
         Action::RemoveMarketplace(_) => "Removing",
         Action::SetPlugin { .. } | Action::SetSkill { .. } => "Updating",
         Action::SubmitProviderAuth(_) | Action::CompleteProviderOAuth { .. } => "Connecting",
+        Action::StopTask(_) => "Stopping",
         Action::PreparePluginInstall(_)
         | Action::PreparePluginUninstall(_)
         | Action::ShowSkills
@@ -3820,6 +3848,25 @@ async fn run_action(
                 Err(error) => {
                     state.end_compaction();
                     state.push_notice(BlockKind::Error, "Compaction failed", error.to_string());
+                }
+            }
+        }
+        Action::StopTask(id) => {
+            // 답 없는 CLI를 요청 상한까지 기다리면 화면이 멈춘다. 브리지가 5초에 먼저 끊고 알린다.
+            let request = server.request("task/stop", json!({ "threadId": state.thread_id, "id": id }));
+            match timeout(Duration::from_secs(6), request).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    state.task_stop_failed();
+                    state.push_notice(BlockKind::Error, "Stop failed", error.to_string());
+                }
+                Err(_) => {
+                    state.task_stop_failed();
+                    state.push_notice(
+                        BlockKind::Error,
+                        "Stop failed",
+                        tr("Claude Code가 응답하지 않습니다.", "Claude Code did not respond."),
+                    );
                 }
             }
         }
@@ -7390,11 +7437,15 @@ fn apply_composer_inputs_with_scroll(
     let mut action = Action::None;
     for input in inputs {
         action = match input {
-            ComposerInput::Key(key) => composer_vertical_move(state, renderer, &key)
-                .unwrap_or_else(|| match scroll_request(renderer, &key) {
-                    Some(delta) => Action::Tick(renderer.scroll(delta)),
-                    None => state.handle_key(key),
-                }),
+            // 알약이 골라져 있으면 ↑나 PageUp도 입력창과 화면보다 알약이 먼저 받는다.
+            ComposerInput::Key(key) => state.task_pill_key(&key).unwrap_or_else(|| {
+                composer_vertical_move(state, renderer, &key).unwrap_or_else(|| {
+                    match scroll_request(renderer, &key) {
+                        Some(delta) => Action::Tick(renderer.scroll(delta)),
+                        None => state.handle_key(key),
+                    }
+                })
+            }),
             ComposerInput::Text(text) => {
                 apply_composer_text(state, text);
                 Action::None
@@ -7402,6 +7453,30 @@ fn apply_composer_inputs_with_scroll(
         };
     }
     action
+}
+
+/// 하단 작업 알약을 고른 동안 들어온 입력. 알약 키면 그 동작을 돌려주고, 다른 키나 누름,
+/// 휠, 붙여넣기는 선택을 풀고 평소대로 넘긴다. 잘려 보이지 않는 알약은 고르지 않도록 지난
+/// 화면에 알약이 그려졌는지도 여기서 알린다.
+fn task_pill_input(
+    state: &mut AppState,
+    renderer: &Renderer,
+    pane: SplitFocus,
+    event: &Option<std::io::Result<Event>>,
+) -> Option<Action> {
+    state.background_tasks_hidden = !renderer.shows_background_tasks(pane);
+    match event {
+        Some(Ok(Event::Key(key))) => state.task_pill_key(key),
+        Some(Ok(Event::Mouse(mouse))) if mouse.kind != MouseEventKind::Moved => {
+            state.release_task_pill();
+            None
+        }
+        Some(Ok(Event::Paste(_))) => {
+            state.release_task_pill();
+            None
+        }
+        _ => None,
+    }
 }
 
 fn integration_mcp_thread_id(server: &BackendServer, state: &AppState) -> Option<String> {
@@ -9231,6 +9306,82 @@ mod tests {
         );
         assert_eq!(state.editor.text(), "remembered prompt");
         assert!(state.editor.history_position().is_some());
+    }
+
+    /// 하단 작업 알약을 고른 동안 알약 키는 입력창과 화면보다 먼저 알약이 받고, 다른 키나
+    /// 누름, 휠, 붙여넣기는 선택을 푼다. 마우스 이동과 키 뗌은 선택을 지킨다.
+    #[test]
+    fn the_task_pill_takes_its_keys_first_and_lets_go_of_other_input() {
+        let mut state = starting_state();
+        state.handle_notification(
+            "turn/subagents/updated",
+            &json!({ "subagents": [{ "id": "a", "name": "Bash", "backgroundTask": true }] }),
+        );
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        let key = |code: KeyCode, modifiers: KeyModifiers| Some(Ok(Event::Key(press(code, modifiers))));
+        let mouse = |kind: MouseEventKind| {
+            Some(Ok(Event::Mouse(MouseEvent { kind, column: 0, row: 0, modifiers: KeyModifiers::NONE })))
+        };
+        let pick = |state: &mut AppState, renderer: &mut Renderer| {
+            apply_composer_inputs_with_scroll(
+                state,
+                renderer,
+                vec![ComposerInput::Key(press(KeyCode::Down, KeyModifiers::NONE))],
+            );
+        };
+
+        // 지난 화면에 알약이 없으면 고르지 않는다.
+        assert!(task_pill_input(&mut state, &renderer, SplitFocus::Main, &key(KeyCode::Down, KeyModifiers::NONE)).is_none());
+        pick(&mut state, &mut renderer);
+        assert!(!state.task_pill_focused());
+
+        renderer.show_background_tasks_for_test();
+        assert!(task_pill_input(&mut state, &renderer, SplitFocus::Main, &key(KeyCode::Down, KeyModifiers::NONE)).is_none());
+        pick(&mut state, &mut renderer);
+        assert!(state.task_pill_focused());
+        let release = Some(Ok(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ))));
+        assert!(task_pill_input(&mut state, &renderer, SplitFocus::Main, &release).is_none());
+        assert!(task_pill_input(&mut state, &renderer, SplitFocus::Main, &mouse(MouseEventKind::Moved)).is_none());
+        assert!(state.task_pill_focused(), "a key release and a pointer move keep the pill");
+        assert!(task_pill_input(&mut state, &renderer, SplitFocus::Main, &key(KeyCode::Down, KeyModifiers::NONE)).is_some());
+
+        for input in [
+            mouse(MouseEventKind::Down(MouseButton::Left)),
+            mouse(MouseEventKind::ScrollUp),
+            Some(Ok(Event::Paste("text".to_owned()))),
+            key(KeyCode::PageUp, KeyModifiers::NONE),
+            key(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            key(KeyCode::Tab, KeyModifiers::NONE),
+        ] {
+            pick(&mut state, &mut renderer);
+            assert!(state.task_pill_focused());
+            assert!(task_pill_input(&mut state, &renderer, SplitFocus::Main, &input).is_none());
+            assert!(!state.task_pill_focused(), "{input:?} lets go of the pill");
+        }
+
+        // 버퍼를 거친 ↑도 커서를 옮기지 않고 선택만 푼다.
+        state.editor.set_text("a
+b");
+        renderer.set_composer_navigation_layout_for_test(&state.editor, 40);
+        let end = state.editor.display_cursor();
+        pick(&mut state, &mut renderer);
+        assert!(state.task_pill_focused());
+        apply_composer_inputs_with_scroll(
+            &mut state,
+            &mut renderer,
+            vec![ComposerInput::Key(press(KeyCode::Up, KeyModifiers::NONE))],
+        );
+        assert!(!state.task_pill_focused());
+        assert_eq!(state.editor.display_cursor(), end);
+
+        pick(&mut state, &mut renderer);
+        let enter = task_pill_input(&mut state, &renderer, SplitFocus::Main, &key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(enter.is_some());
+        assert_eq!(state.view().overlay.expect("the task window").title, "Shell details");
     }
 
     /// Alt+P opens the docked panel and shuts it again, without ever leaving a

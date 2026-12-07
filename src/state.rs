@@ -1223,6 +1223,8 @@ pub enum Action {
     /// 업데이트 알림을 눌렀을 때 백그라운드로 도는 `dvz update`.
     RunUpdate,
     Interrupt,
+    /// 작업 창의 x. 그 백그라운드 명령 하나만 멈춘다.
+    StopTask(String),
     NewThread,
     Worktree(Option<String>),
     OpenResume,
@@ -3922,6 +3924,19 @@ const CODEX_SUBAGENT_PROBE_FAILURE_LIMIT: u8 = 3;
 const CODEX_SUBAGENT_ITEM_LIMIT: usize = 400;
 /// 순정 Claude Code가 끝난 에이전트 줄을 목록에 남겨 두는 시간.
 const SUBAGENT_FINISHED_LINGER: Duration = Duration::from_secs(30);
+/// 작업 창 목록의 선택이 저절로 옆 명령으로 넘어간 뒤 x를 받지 않는 시간. 넘어간 선택을
+/// 보고 누르기에는 짧고, 그 전에 누른 키가 도착하기에는 충분하다.
+const TASK_LIST_MOVE_GUARD: Duration = Duration::from_millis(400);
+/// 끝난 명령의 출력에 종료 코드나 `[killed]`가 아직 붙지 않았을 때 다시 읽는 간격과 기한.
+const TASK_END_REREAD: Duration = Duration::from_millis(300);
+const TASK_END_MARKER_WAIT: Duration = Duration::from_secs(3);
+/// 끝난 명령의 출력 읽기가 실패를 거듭해도 이 시간이 지나면 더 묻지 않는다.
+const TASK_END_READ_LIMIT: Duration = Duration::from_secs(10);
+/// 작업 창의 Enter, Space, x가 같은 키로 이 간격 안에 다시 오면 누르고 있는 키의 반복으로
+/// 본다. Windows는 반복을 누름으로 보내고, 첫 반복은 설정에 따라 1초 뒤에도 온다.
+const TASK_KEY_REPEAT_GAP: Duration = Duration::from_millis(1200);
+/// 중지를 보낸 명령에 x를 다시 보내지 않는 시간. 그 안에 목록에서 빠지는 것이 보통이다.
+const TASK_STOP_SETTLE: Duration = Duration::from_secs(3);
 /// 작업 창이 보여 줄 명령 출력의 마지막 줄 수.
 const BACKGROUND_TASK_OUTPUT_ROWS: usize = 8;
 
@@ -4262,6 +4277,26 @@ pub struct AppState {
     task_output_requested_at: Option<Instant>,
     /// 끝난 명령의 마지막 출력(종료 코드 포함)을 한 번 읽었는지.
     task_output_settled: bool,
+    /// 보던 명령이 끝난 것을 본 시각. 출력 끝 표식이 늦게 붙어도 이 뒤로 잠시 더 읽는다.
+    task_output_ended_at: Option<Instant>,
+    /// 끝난 명령의 작업 id를 몰라 더 읽어도 출력이 오지 않는지.
+    task_output_final: bool,
+    /// 작업 창에서 마지막으로 받은 Enter, Space, x와 그 시각. 뗌이 오면 비운다.
+    task_key_held: Option<(KeyCode, Instant)>,
+    /// 마지막으로 중지를 보낸 명령과 그 시각. 같은 명령에 중지를 거듭 보내지 않는다.
+    task_stop_sent: Option<(String, Instant)>,
+    /// 순정처럼 입력창에서 ↓로 상태 줄의 작업 알약을 골랐는지. 알약 키가 아닌 입력이 오면
+    /// 메인 루프가 바로 푼다.
+    task_pill_focus: bool,
+    /// 지난 화면에서 상태 줄이 좁아 작업 알약이 잘렸는지. 보이지 않는 알약은 고르지 않는다.
+    pub background_tasks_hidden: bool,
+    /// 작업 창을 명령 하나의 상세로 바로 열었는지. 순정처럼 그때는 돌아갈 목록이 없다.
+    task_list_skipped: bool,
+    /// 작업 창 목록에서 고른 명령. 다른 명령이 빠지거나 생겨도 이 명령을 따라간다.
+    task_list_selected_id: Option<String>,
+    /// 고른 명령이 목록에서 빠져 선택이 옆 명령으로 넘어간 시각. 그 직후의 x는 넘어간
+    /// 선택을 보기 전에 누른 것이라 받지 않는다.
+    task_list_moved_at: Option<Instant>,
     /// 브리지가 기록을 지켜보는 하위 에이전트. 본문과 다르면 메인 루프가 맞춘다.
     watched_subagent: Option<String>,
     /// 띄운 하위 에이전트의 기록을 전사 블록으로 바꾼 것. 바뀔 때마다 판이 오른다.
@@ -4578,6 +4613,15 @@ impl AppState {
             task_output: None,
             task_output_requested_at: None,
             task_output_settled: false,
+            task_output_ended_at: None,
+            task_output_final: false,
+            task_key_held: None,
+            task_stop_sent: None,
+            task_pill_focus: false,
+            background_tasks_hidden: false,
+            task_list_skipped: false,
+            task_list_selected_id: None,
+            task_list_moved_at: None,
             watched_subagent: None,
             subagent_view_blocks: Vec::new(),
             subagent_view_revision: 0,
@@ -7925,6 +7969,7 @@ impl AppState {
         self.turn_response_blocks.clear();
         self.response_grouped = false;
         self.subagents.clear();
+        self.task_pill_focus = false;
         self.artifacts.clear();
         self.codex_subagents.clear();
         self.codex_shells.clear();
@@ -8356,6 +8401,7 @@ impl AppState {
         }
         let before = std::mem::take(&mut self.subagents);
         self.linger_finished_subagents(before);
+        self.task_pill_focus = false;
         true
     }
 
@@ -9035,6 +9081,10 @@ impl AppState {
         if !(key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)) {
             self.disarm_quit();
         }
+        // 메인 루프가 먼저 받지 못한 길(시작 화면, 버퍼를 거친 키)에서도 알약 키는 여기서 받는다.
+        if let Some(action) = self.task_pill_key(&key) {
+            return action;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if self.pending.is_none()
             && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
@@ -9593,6 +9643,17 @@ impl AppState {
                 Action::None
             }
             KeyCode::Down => {
+                // 순정처럼 기록 밖 마지막 줄에서 ↓를 누르면 하단 작업 알약을 고른다. 접힌
+                // 붙여넣기가 있어 커서가 움직이지 않는 마지막 줄도 같다.
+                if key.modifiers.is_empty()
+                    && self.editor.history_position().is_none()
+                    && self.editor.cursor_on_last_line()
+                    && !self.background_tasks_hidden
+                    && !self.background_tasks().is_empty()
+                {
+                    self.task_pill_focus = true;
+                    return Action::None;
+                }
                 if !self.editor.move_down() {
                     // Outside history, ↓ has nothing to move and must leave the mode alone.
                     let navigating = self.editor.history_position().is_some();
@@ -13275,24 +13336,76 @@ impl AppState {
                 Action::None
             }
             PendingInteraction::BackgroundTasks { mut selected, detail } => {
-                // 목록이 줄어도 선택은 남은 명령 안에 둔다.
-                selected = selected.min(self.background_tasks().len().saturating_sub(1));
+                // 목록이 바뀌어도 선택은 고른 명령을 따라가고, 줄어도 남은 명령 안에 둔다.
+                selected = if detail.is_none() {
+                    self.follow_task_list_selection(selected)
+                } else {
+                    selected.min(self.background_tasks().len().saturating_sub(1))
+                };
+                // 누르고 있는 Enter나 x의 반복이 창을 열고 닫거나 다음 명령까지 멈추지 않게 한다.
+                if self.task_key_repeats(&key) {
+                    self.pending = Some(PendingInteraction::BackgroundTasks { selected, detail });
+                    return Action::None;
+                }
+                // 누르고 있는 x의 반복은 앞 명령이 빠진 자리의 다음 명령까지 멈추므로 받지 않는다.
+                let stop = key.kind == KeyEventKind::Press
+                    && !ctrl
+                    && !alt
+                    && matches!(key.code, KeyCode::Char('x' | 'ㅌ'));
                 match (detail, key.code) {
                     (_, KeyCode::Esc) => Action::None,
-                    (Some(_), KeyCode::Left | KeyCode::Backspace) => {
+                    // 순정 상세 화면은 Enter와 Space로도 닫힌다.
+                    (Some(_), KeyCode::Enter | KeyCode::Char(' ')) => Action::None,
+                    (Some(row), KeyCode::Left | KeyCode::Backspace) if self.task_list_reachable() =>
+                    {
+                        // 목록을 한 번 거친 뒤의 상세는 순정처럼 늘 목록으로 돌아가고, 보던
+                        // 명령을 고른 채로 둔다.
+                        self.task_list_skipped = false;
+                        self.task_list_selected_id = Some(row.id);
+                        self.task_list_moved_at = None;
+                        // 보던 명령이 이미 빠졌으면 옆 명령으로 넘어간 선택이라 x를 잠시 막는다.
+                        selected = self.follow_task_list_selection(selected);
                         self.pending =
                             Some(PendingInteraction::BackgroundTasks { selected, detail: None });
                         Action::None
                     }
+                    // 상세는 보던 명령을, 목록은 고른 명령을 멈춘다. 끝난 명령은 멈출 것이 없고,
+                    // 고른 명령이 막 빠져 선택이 넘어간 직후의 x는 넘어간 명령을 멈추지 않는다.
+                    (detail, _) if stop => {
+                        let id = match &detail {
+                            _ if !self.tasks_stoppable() => None,
+                            Some(row) => Some(row.id.clone())
+                                .filter(|id| self.subagents.iter().any(|running| running.id == *id)),
+                            None if self
+                                .task_list_moved_at
+                                .is_some_and(|at| at.elapsed() < TASK_LIST_MOVE_GUARD) =>
+                            {
+                                None
+                            }
+                            None => self.background_tasks().get(selected).map(|running| running.id.clone()),
+                        }
+                        .filter(|id| {
+                            !self.task_stop_sent.as_ref().is_some_and(|(sent, at)| {
+                                sent == id && at.elapsed() < TASK_STOP_SETTLE
+                            })
+                        });
+                        if let Some(id) = &id {
+                            self.task_stop_sent = Some((id.clone(), Instant::now()));
+                        }
+                        self.pending = Some(PendingInteraction::BackgroundTasks { selected, detail });
+                        id.map_or(Action::None, Action::StopTask)
+                    }
                     (None, KeyCode::Enter) => self.open_background_task_detail(selected),
                     (None, KeyCode::Up | KeyCode::Char('k')) if !ctrl && !alt => {
                         selected = selected.saturating_sub(1);
+                        self.select_task_in_list(selected);
                         self.pending =
                             Some(PendingInteraction::BackgroundTasks { selected, detail: None });
                         Action::None
                     }
                     (None, KeyCode::Down | KeyCode::Char('j')) if !ctrl && !alt => {
                         selected = (selected + 1).min(self.background_tasks().len().saturating_sub(1));
+                        self.select_task_in_list(selected);
                         self.pending =
                             Some(PendingInteraction::BackgroundTasks { selected, detail: None });
                         Action::None
@@ -16028,6 +16141,7 @@ impl AppState {
             notice: self.transient_status.clone(),
             update_notice: self.update_notice.clone(),
             background_tasks: background_task_summary(&self.background_tasks()),
+            background_tasks_selected: self.task_pill_focused(),
         }
     }
 
@@ -16637,10 +16751,18 @@ impl AppState {
         if self.pending.is_some() {
             return Action::None;
         }
+        self.task_pill_focus = false;
         self.pending = Some(PendingInteraction::BackgroundTasks {
             selected: 0,
             detail: None,
         });
+        self.task_list_selected_id = self.background_tasks().first().map(|running| running.id.clone());
+        self.task_list_moved_at = None;
+        // 순정처럼 명령이 하나뿐이면 목록 없이 바로 상세를 연다.
+        self.task_list_skipped = self.background_tasks().len() == 1;
+        if self.task_list_skipped {
+            self.open_background_task_detail(0);
+        }
         Action::Tick(true)
     }
 
@@ -16736,9 +16858,150 @@ impl AppState {
             self.task_output = None;
             self.task_output_requested_at = None;
             self.task_output_settled = false;
+            self.task_output_ended_at = None;
+            self.task_output_final = false;
         }
         self.pending = Some(PendingInteraction::BackgroundTasks { selected, detail });
         Action::None
+    }
+
+    /// 알약을 골랐고, 다른 창이나 하위 에이전트 본문이 입력을 가져가지 않았는지. 고른 뒤
+    /// 창이 좁아져 알약이 잘려도 선택은 지켜, Enter가 입력창의 글을 보내지 않게 한다.
+    pub fn task_pill_focused(&self) -> bool {
+        self.task_pill_focus
+            && self.pending.is_none()
+            && self.viewing_subagent.is_none()
+            && !self.background_tasks().is_empty()
+    }
+
+    /// 작업 알약이 골라져 있을 때 키를 먼저 받는다. 순정처럼 Enter는 작업 창을 열고, Esc와
+    /// ↑는 입력창으로 돌아가며, ↓와 ←→는 선택을 지킨다. 다른 키는 선택을 풀고 그대로 넘긴다.
+    pub fn task_pill_key(&mut self, key: &KeyEvent) -> Option<Action> {
+        if key.kind == KeyEventKind::Release {
+            self.note_task_key_release(key);
+        }
+        if !self.task_pill_focused() {
+            self.task_pill_focus = false;
+            return None;
+        }
+        // 알약을 고른 ↓의 뗌처럼 뗌 신호는 선택을 건드리지 않는다.
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        let plain = key.modifiers.is_empty();
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        match key.code {
+            KeyCode::Enter if plain => {
+                // 창을 연 Enter를 누르고 있어도 그 반복이 창 안에서 다시 눌리지 않게 한다.
+                self.task_key_held = Some((KeyCode::Enter, Instant::now()));
+                Some(self.open_background_tasks())
+            }
+            KeyCode::Down | KeyCode::Left | KeyCode::Right if plain => Some(Action::None),
+            KeyCode::Char('n' | 'ㅜ') if ctrl => Some(Action::None),
+            KeyCode::Esc | KeyCode::Up if plain => {
+                self.task_pill_focus = false;
+                Some(Action::None)
+            }
+            KeyCode::Char('p' | 'ㅔ') if ctrl => {
+                self.task_pill_focus = false;
+                Some(Action::None)
+            }
+            _ => {
+                self.task_pill_focus = false;
+                None
+            }
+        }
+    }
+
+    /// 작업 창에서 받은 키가 누르고 있는 Enter, Space, x의 반복인지. 다른 키나 그 키의 뗌이
+    /// 끼어들면 새로 누른 것으로 본다. 뗌을 보내지 않는 터미널에서는 간격만으로 가른다.
+    fn task_key_repeats(&mut self, key: &KeyEvent) -> bool {
+        let code = match key.code {
+            KeyCode::Char('ㅌ') => KeyCode::Char('x'),
+            code => code,
+        };
+        if !matches!(code, KeyCode::Enter | KeyCode::Char(' ' | 'x')) {
+            self.task_key_held = None;
+            return false;
+        }
+        if key.kind == KeyEventKind::Repeat {
+            return true;
+        }
+        let repeated = self
+            .task_key_held
+            .is_some_and(|(held, at)| held == code && at.elapsed() < TASK_KEY_REPEAT_GAP);
+        self.task_key_held = Some((code, Instant::now()));
+        repeated
+    }
+
+    /// 작업 창의 Enter, Space, x를 뗐을 때. 다음 누름은 반복이 아니다.
+    fn note_task_key_release(&mut self, key: &KeyEvent) {
+        let code = match key.code {
+            KeyCode::Char('ㅌ') => KeyCode::Char('x'),
+            code => code,
+        };
+        if self.task_key_held.is_some_and(|(held, _)| held == code) {
+            self.task_key_held = None;
+        }
+    }
+
+    /// 작업 창의 x로 명령을 멈출 수 있는지. 백그라운드 명령 중지는 Claude 세션만 지원한다.
+    fn tasks_stoppable(&self) -> bool {
+        self.selected_provider() == ModelProvider::Claude
+    }
+
+    /// 중지 요청이 실패했을 때. 같은 명령을 바로 다시 멈출 수 있게 한다.
+    pub fn task_stop_failed(&mut self) {
+        self.task_stop_sent = None;
+    }
+
+    /// 키가 아닌 입력(누름, 휠, 붙여넣기)이 오면 알약 선택을 푼다.
+    pub fn release_task_pill(&mut self) {
+        self.task_pill_focus = false;
+    }
+
+    /// 매 회차 그리기 전에 부른다. 다른 창이 뜨거나 알약이 사라진 선택은 그 자리에서 풀어,
+    /// 창이 닫히거나 명령이 다시 생겼을 때 골라진 채 되살아나지 않게 한다. 작업 창 목록의
+    /// 선택은 고른 명령을 따라간다.
+    pub fn settle_background_tasks(&mut self) {
+        if !self.task_pill_focused() {
+            self.task_pill_focus = false;
+        }
+        if let Some(PendingInteraction::BackgroundTasks { selected, detail: None }) = &self.pending {
+            let selected = self.follow_task_list_selection(*selected);
+            if let Some(PendingInteraction::BackgroundTasks { selected: current, .. }) = &mut self.pending {
+                *current = selected;
+            }
+        }
+    }
+
+    /// 목록에서 직접 고른 명령. 사용자가 고른 것이니 넘어간 선택의 x 막기를 푼다.
+    fn select_task_in_list(&mut self, selected: usize) {
+        self.task_list_selected_id = self.background_tasks().get(selected).map(|running| running.id.clone());
+        self.task_list_moved_at = None;
+    }
+
+    /// 목록이 바뀌어도 고른 명령의 자리를 돌려준다. 고른 명령이 빠졌으면 같은 자리의 명령으로
+    /// 넘어가고 그 시각을 적는다.
+    fn follow_task_list_selection(&mut self, selected: usize) -> usize {
+        let tasks = self.background_tasks();
+        let found = self
+            .task_list_selected_id
+            .as_ref()
+            .and_then(|id| tasks.iter().position(|running| running.id == *id));
+        let index = found.unwrap_or_else(|| selected.min(tasks.len().saturating_sub(1)));
+        let id = tasks.get(index).map(|running| running.id.clone());
+        // 고른 명령이 빠졌거나, 빈 목록에 새 명령이 생겨 선택이 저절로 바뀌었다.
+        if found.is_none() && id != self.task_list_selected_id {
+            self.task_list_moved_at = Some(Instant::now());
+        }
+        self.task_list_selected_id = id;
+        index
+    }
+
+    /// 순정처럼 목록을 건너뛰고 연 상세는 명령이 더 생겨야 목록으로 돌아갈 수 있다.
+    fn task_list_reachable(&self) -> bool {
+        !self.task_list_skipped || self.background_tasks().len() > 1
     }
 
     /// 작업 창이 명령 출력을 보이는 동안 1초마다 다시 물을 명령 id.
@@ -16749,15 +17012,36 @@ impl AppState {
         else {
             return None;
         };
-        if self
-            .task_output_requested_at
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
-        {
+        let ended = !self.subagents.iter().any(|running| running.id == row.id);
+        if !ended {
+            // 목록에 다시 보인 명령은 끝을 처음부터 다시 센다.
+            self.task_output_ended_at = None;
+            self.task_output_settled = false;
+            self.task_output_final = false;
+        }
+        // 끝난 뒤 읽은 출력에 끝 표식(종료 코드나 `[killed]`)이 왔거나, 작업 id를 몰라 출력이
+        // 오지 않으면 더 읽을 것이 없다.
+        let marked = self
+            .task_output
+            .as_ref()
+            .is_some_and(|(id, output)| *id == row.id && background_task_end_marked(output));
+        if ended && (self.task_output_final || self.task_output_settled && marked) {
             return None;
         }
-        // 끝난 명령은 종료 코드가 붙은 마지막 출력을 한 번만 더 읽는다.
-        if !self.subagents.iter().any(|running| running.id == row.id) {
-            if self.task_output_settled {
+        // 끝난 명령의 마지막 출력은 1초를 기다리지 않고 바로 읽어, 상태가 finished로 잠깐
+        // 보였다가 바뀌지 않게 한다. 표식이 늦게 붙으면 잠시 짧게 다시 읽는다. 읽기 실패 뒤의
+        // 대기는 지킨다.
+        let wait = match (ended, self.task_output_settled) {
+            (true, false) => Duration::ZERO,
+            (true, true) => TASK_END_REREAD,
+            (false, _) => Duration::from_secs(1),
+        };
+        if self.task_output_requested_at.is_some_and(|at| Instant::now() < at + wait) {
+            return None;
+        }
+        if ended {
+            let past = self.task_output_ended_at.get_or_insert_with(Instant::now).elapsed();
+            if past >= TASK_END_READ_LIMIT || (self.task_output_settled && past >= TASK_END_MARKER_WAIT) {
                 return None;
             }
             self.task_output_settled = true;
@@ -16786,9 +17070,16 @@ impl AppState {
     /// 끝난 명령의 작업 id를 몰라 출력이 오지 않았을 때. 기다릴 출력이 더 없으므로 빈 출력으로
     /// 둔다. 도는 명령은 작업 id가 곧 오므로 그대로 기다린다. 다시 그릴지 알린다.
     pub fn task_output_missing(&mut self, id: &str) -> bool {
-        if self.subagents.iter().any(|running| running.id == id)
-            || self.task_output.as_ref().is_some_and(|(previous, _)| previous == id)
-        {
+        if self.subagents.iter().any(|running| running.id == id) {
+            return false;
+        }
+        if matches!(
+            &self.pending,
+            Some(PendingInteraction::BackgroundTasks { detail: Some(row), .. }) if row.id == id
+        ) {
+            self.task_output_final = true;
+        }
+        if self.task_output.as_ref().is_some_and(|(previous, _)| previous == id) {
             return false;
         }
         self.set_task_output(id, String::new());
@@ -16799,6 +17090,8 @@ impl AppState {
     /// 아직 받은 출력이 없을 때만 그 사실을 보인다. 다시 그릴지 알린다.
     pub fn task_output_failed(&mut self, id: &str) -> bool {
         self.task_output_requested_at = Some(Instant::now() + Duration::from_secs(4));
+        // 끝난 명령의 마지막 읽기가 실패하면 상태 줄(종료 코드, stopped)을 못 얻으니 다시 읽는다.
+        self.task_output_settled = false;
         if self.task_output.as_ref().is_some_and(|(previous, _)| previous == id) {
             return false;
         }
@@ -16831,7 +17124,8 @@ impl AppState {
                     muted: false,
                 })
                 .collect::<Vec<_>>();
-            if lines.is_empty() {
+            let empty = lines.is_empty();
+            if empty {
                 lines.push(line(
                     tr("실행 중인 작업이 없습니다", "No tasks currently running").to_owned(),
                     true,
@@ -16842,7 +17136,15 @@ impl AppState {
                 title: "Background tasks".to_owned(),
                 lines,
                 slider: None,
-                hint: "↑↓ select  ·  Enter view  ·  Esc close".to_owned(),
+                // 고를 명령이 없으면 닫기만 안내한다.
+                hint: if empty {
+                    "Esc close"
+                } else if self.tasks_stoppable() {
+                    "↑↓ select  /  Enter view  /  x stop  /  Esc close"
+                } else {
+                    "↑↓ select  /  Enter view  /  Esc close"
+                }
+                .to_owned(),
                 style: OverlayStyle::Picker,
                 input: None,
                 input_label: "",
@@ -16856,8 +17158,12 @@ impl AppState {
             .filter(|(id, _)| *id == row.id)
             .map(|(_, output)| output.as_str());
         // 끝난 명령은 순정처럼 출력 끝의 종료 코드로 성공·실패를 가른다.
-        let status = if self.subagents.iter().any(|running| running.id == row.id) {
+        let running = self.subagents.iter().any(|running| running.id == row.id);
+        let status = if running {
             "running".to_owned()
+        } else if output.and_then(background_task_last_line) == Some("[killed]") {
+            // 순정처럼 멈춘(killed) 명령은 stopped로 보인다. 중지가 실패하면 이 줄이 없다.
+            "stopped".to_owned()
         } else {
             match output.and_then(background_task_exit_code) {
                 Some(0) => "completed (exit code: 0)".to_owned(),
@@ -16892,7 +17198,16 @@ impl AppState {
             title: if monitor { "Monitor details" } else { "Shell details" }.to_owned(),
             lines,
             slider: None,
-            hint: "← back  ·  Esc close".to_owned(),
+            // 순정처럼 돌아갈 목록이 있을 때만 ←, 도는 중일 때만 x를 안내한다.
+            hint: [
+                self.task_list_reachable().then_some("← back"),
+                (running && self.tasks_stoppable()).then_some("x stop"),
+                Some("Esc close"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("  /  "),
             style: OverlayStyle::Picker,
             input: None,
             input_label: "",
@@ -20237,13 +20552,20 @@ fn background_task_summary(tasks: &[&RunningSubagent]) -> Option<String> {
     Some(parts.join(", "))
 }
 
+/// SDK가 끝난 명령의 출력 끝에 붙이는 `[exited with code N]`이나 `[killed]` 줄.
+fn background_task_last_line(output: &str) -> Option<&str> {
+    Some(output.lines().rev().find(|line| !line.trim().is_empty())?.trim())
+}
+
+/// 명령이 끝나며 출력 끝에 붙는 표식이 왔는지.
+fn background_task_end_marked(output: &str) -> bool {
+    background_task_last_line(output)
+        .is_some_and(|line| line == "[killed]" || line.starts_with("[exited with code "))
+}
+
 /// 명령이 끝나면 출력 끝에 붙는 `[exited with code N]`의 N.
 fn background_task_exit_code(output: &str) -> Option<i64> {
-    output
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())?
-        .trim()
+    background_task_last_line(output)?
         .strip_prefix("[exited with code ")?
         .strip_suffix(']')?
         .parse()
@@ -26239,7 +26561,17 @@ mod tests {
         let lines = state.view().overlay.expect("details").lines;
         assert_eq!(lines.last().map(|line| line.text.as_str()), Some("built"));
         state.task_output_requested_at = None;
-        assert_eq!(state.take_task_output_request(), None, "an ended command is read once");
+        assert_eq!(
+            state.take_task_output_request().as_deref(),
+            Some("a"),
+            "an end marker that has not landed yet is read again"
+        );
+        state.task_output_requested_at = None;
+        state.task_output_ended_at = Some(Instant::now() - TASK_END_MARKER_WAIT);
+        assert_eq!(state.take_task_output_request(), None, "the wait for the marker ends");
+        state.task_output_ended_at = None;
+        state.set_task_output("a", "built\n[exited with code 0]\n".to_owned());
+        assert_eq!(state.take_task_output_request(), None, "a marked output is final");
     }
 
     /// 작업 id를 모르는 끝난 명령은 불러오는 중에 머물지 않고 출력 없음으로 끝난다.
@@ -26250,8 +26582,8 @@ mod tests {
             "turn/subagents/updated",
             &json!({ "subagents": [{ "id": "shell", "name": "Bash", "backgroundTask": true }] }),
         );
+        // 명령이 하나뿐이면 순정처럼 목록 없이 상세가 바로 열린다.
         state.open_background_tasks();
-        state.handle_key(KeyEvent::from(KeyCode::Enter));
         assert!(!state.task_output_missing("shell"), "a running command keeps waiting");
 
         state.handle_notification("turn/subagents/updated", &json!({ "subagents": [] }));
@@ -26259,6 +26591,8 @@ mod tests {
         assert!(state.task_output_missing("shell"));
         let lines = state.view().overlay.expect("details").lines;
         assert_eq!(lines.last().map(|line| line.text.as_str()), Some("(출력 없음)"));
+        state.task_output_requested_at = None;
+        assert_eq!(state.take_task_output_request(), None, "an unknown task id is not asked again");
     }
 
     /// 끝난 명령은 순정처럼 출력 끝의 종료 코드로 completed·failed를 가른다.
@@ -26270,7 +26604,6 @@ mod tests {
             &json!({ "subagents": [{ "id": "shell", "name": "Bash", "backgroundTask": true }] }),
         );
         state.open_background_tasks();
-        state.handle_key(KeyEvent::from(KeyCode::Enter));
         state.handle_notification("turn/subagents/updated", &json!({ "subagents": [] }));
         let status = |state: &AppState| state.view().overlay.expect("details").lines[0].text.clone();
         assert_eq!(status(&state), "Status: finished");
@@ -26280,6 +26613,54 @@ mod tests {
         state.set_task_output("shell", "built\n[exited with code 0]\n".to_owned());
         assert_eq!(status(&state), "Status: completed (exit code: 0)");
         assert_eq!(background_task_exit_code("[exited with code x]"), None);
+    }
+
+    /// 멈춘 명령은 출력 끝 줄 `[killed]`로만 stopped가 되고, 끝나면 1초를 기다리지 않고
+    /// 마지막 출력을 읽으며, 그 읽기가 실패하면 다시 읽는다. 누르고 있는 x는 한 번만 멈춘다.
+    #[test]
+    fn a_stopped_command_is_judged_by_its_last_output_line() {
+        let mut state = test_state();
+        state.handle_notification(
+            "turn/subagents/updated",
+            &json!({ "subagents": [{ "id": "a", "name": "Bash", "backgroundTask": true }] }),
+        );
+        state.open_background_tasks();
+        assert_eq!(state.take_task_output_request().as_deref(), Some("a"));
+        state.set_task_output("a", "[killed]\n".to_owned());
+        let status = |state: &AppState| state.view().overlay.expect("details").lines[0].text.clone();
+        assert_eq!(status(&state), "Status: running", "a running command is not judged by output");
+        let held = KeyEvent::new_with_kind(KeyCode::Char('x'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert!(matches!(state.handle_key(held), Action::None));
+
+        state.handle_notification("turn/subagents/updated", &json!({ "subagents": [] }));
+        assert_eq!(state.take_task_output_request().as_deref(), Some("a"), "read at once when it ends");
+        assert!(matches!(state.handle_key(KeyEvent::from(KeyCode::Char('x'))), Action::None));
+        for (output, expected) in [
+            ("tick\n[killed]\n\n", "Status: stopped"),
+            ("[killed]\nmore\n", "Status: finished"),
+            ("[killed]\n[exited with code 0]\n", "Status: completed (exit code: 0)"),
+        ] {
+            state.set_task_output("a", output.to_owned());
+            assert_eq!(status(&state), expected);
+        }
+
+        state.task_output_failed("a");
+        assert_eq!(state.take_task_output_request(), None, "a failed read still waits");
+        state.task_output_requested_at = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(state.take_task_output_request().as_deref(), Some("a"), "a failed last read is retried");
+        state.task_output_ended_at = Some(Instant::now() - TASK_END_READ_LIMIT);
+        state.task_output_failed("a");
+        state.task_output_requested_at = Some(Instant::now() - Duration::from_secs(5));
+        assert_eq!(state.take_task_output_request(), None, "reads that keep failing stop in time");
+
+        // 목록에 다시 보인 명령은 끝을 처음부터 다시 센다.
+        state.handle_notification(
+            "turn/subagents/updated",
+            &json!({ "subagents": [{ "id": "a", "name": "Bash", "backgroundTask": true }] }),
+        );
+        state.task_output_requested_at = None;
+        assert_eq!(state.take_task_output_request().as_deref(), Some("a"));
+        assert!(state.task_output_ended_at.is_none() && !state.task_output_settled);
     }
 
     /// 작업 창의 명령 줄은 마우스로도 눌러 연다. 모니터는 Script로 보인다.
@@ -26316,6 +26697,252 @@ mod tests {
             state.pending,
             Some(PendingInteraction::StatusLinePicker { .. })
         ));
+    }
+
+    /// 순정처럼 입력창 ↓로 작업 알약을 골라 Enter로 열고, 목록과 상세의 x는 그 명령만 멈춘다.
+    #[test]
+    fn the_task_pill_opens_by_keyboard_and_x_stops_one_command() {
+        let mut state = claude_test_state();
+        state.handle_notification(
+            "turn/subagents/updated",
+            &json!({
+                "subagents": [
+                    { "id": "a", "name": "Bash", "backgroundTask": true, "description": "first" },
+                    { "id": "b", "name": "Bash", "backgroundTask": true, "description": "second" },
+                ]
+            }),
+        );
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        assert!(state.status_line().background_tasks_selected);
+        state.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(!state.status_line().background_tasks_selected, "Esc goes back to the prompt");
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        state.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(state.view().overlay.expect("the list").hint.contains("x stop"));
+        assert!(!state.status_line().background_tasks_selected);
+
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        let stop = state.handle_key(KeyEvent::from(KeyCode::Char('x')));
+        assert!(matches!(stop, Action::StopTask(id) if id == "b"));
+        state.handle_key(KeyEvent::from(KeyCode::Up));
+        state.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(state.view().overlay.expect("details").hint.starts_with("← back  /  x stop"));
+        let stop = state.handle_key(KeyEvent::from(KeyCode::Char('ㅌ')));
+        assert!(matches!(stop, Action::StopTask(id) if id == "a"));
+        state.handle_notification("turn/subagents/updated", &json!({ "subagents": [] }));
+        assert_eq!(
+            state.view().overlay.expect("details").lines[0].text,
+            "Status: finished",
+            "a stop that did not land is not shown as stopped"
+        );
+        state.set_task_output("a", "\n[killed]\n".to_owned());
+        let overlay = state.view().overlay.expect("the details stay");
+        assert_eq!(overlay.lines[0].text, "Status: stopped");
+        assert!(!overlay.hint.contains("x stop"));
+        assert!(matches!(state.handle_key(KeyEvent::from(KeyCode::Char('x'))), Action::None));
+        state.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(state.view().overlay.is_none(), "Enter closes the details");
+
+        // 명령이 하나뿐이면 목록 없이 상세가 열리고 돌아갈 목록이 없다.
+        state.handle_notification(
+            "turn/subagents/updated",
+            &json!({ "subagents": [{ "id": "c", "name": "Bash", "backgroundTask": true }] }),
+        );
+        state.open_background_tasks();
+        assert_eq!(state.view().overlay.expect("details").hint, "x stop  /  Esc close");
+        state.handle_key(KeyEvent::from(KeyCode::Left));
+        assert_eq!(state.view().overlay.expect("still details").title, "Shell details");
+    }
+
+    /// 알약 키가 아닌 키는 선택을 풀고 입력창이 받는다. 여러 줄 입력의 ↑는 커서를 옮기지
+    /// 않고 선택만 풀며, 마지막 줄이 아니면 ↓는 줄을 내려간다. 잘려 보이지 않는 알약은
+    /// 고르지 않고, 다른 창이나 하위 에이전트 본문이 떴다 닫혀도 선택이 되살아나지 않는다.
+    #[test]
+    fn the_task_pill_lets_go_of_any_other_key() {
+        let mut state = test_state();
+        state.handle_notification(
+            "turn/subagents/updated",
+            &json!({ "subagents": [{ "id": "a", "name": "Bash", "backgroundTask": true }] }),
+        );
+        state.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+        assert!(!state.task_pill_focused(), "Ctrl+↓ is not the pill key");
+
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        assert!(state.task_pill_focused());
+        let release = KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::NONE, KeyEventKind::Release);
+        state.handle_key(release);
+        state.handle_key(KeyEvent::from(KeyCode::Right));
+        state.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert!(state.task_pill_focused(), "a release, → and Ctrl+N keep the pill");
+        state.handle_key(KeyEvent::from(KeyCode::Char('h')));
+        assert!(!state.task_pill_focused());
+        assert_eq!(state.editor.text(), "h");
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        state.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert!(!state.task_pill_focused(), "Ctrl+Z lets go");
+        assert_eq!(state.editor.text(), "", "and undoes the typing");
+        state.handle_key(KeyEvent::from(KeyCode::Char('h')));
+        assert!(matches!(state.handle_key(KeyEvent::from(KeyCode::Enter)), Action::Submit(_)));
+
+        state.handle_buffered_composer_text("a\nb", false);
+        let end = state.editor.cursor();
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        assert!(state.task_pill_focused());
+        state.handle_key(KeyEvent::from(KeyCode::Up));
+        assert!(!state.task_pill_focused());
+        assert_eq!(state.editor.cursor(), end, "↑ only lets go of the pill");
+        state.handle_key(KeyEvent::from(KeyCode::Up));
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        assert!(!state.task_pill_focused(), "↓ above the last line moves down");
+        assert_eq!(state.editor.cursor(), end);
+        state.editor.clear();
+
+        // 접힌 붙여넣기가 있어도 마지막 줄의 ↓는 알약을 고른다.
+        state.editor.insert_paste_str(&"line\n".repeat(12));
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        assert!(state.task_pill_focused());
+        state.handle_key(KeyEvent::from(KeyCode::Char('!')));
+        assert!(!state.task_pill_focused(), "the shell toggle lets go");
+        state.editor.clear();
+
+        state.background_tasks_hidden = true;
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        assert!(!state.task_pill_focused(), "a trimmed pill is not picked");
+        state.background_tasks_hidden = false;
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        state.background_tasks_hidden = true;
+        assert!(state.task_pill_focused(), "a pill picked before it was trimmed stays picked");
+        state.handle_key(KeyEvent::from(KeyCode::Esc));
+        state.background_tasks_hidden = false;
+        state.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT | KeyModifiers::SUPER));
+        assert!(!state.task_pill_focused(), "a modified ↓ is not the pill key");
+
+        // Windows는 누르고 있는 Enter의 반복을 누름으로 보낸다. 창을 연 Enter의 반복은 창을
+        // 닫지 않고, 뗀 뒤의 Enter는 닫는다.
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        state.handle_key(KeyEvent::from(KeyCode::Enter));
+        state.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(state.view().overlay.expect("details stay").title, "Shell details");
+        state.handle_key(KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release));
+        state.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(state.view().overlay.is_none());
+
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        state.pending = Some(PendingInteraction::StatusLinePicker { selected: 0 });
+        state.settle_background_tasks();
+        state.pending = None;
+        assert!(!state.task_pill_focused(), "a panel that came and went takes the pill");
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        state.viewing_subagent = Some("child".to_owned());
+        assert!(!state.status_line().background_tasks_selected);
+        state.settle_background_tasks();
+        state.viewing_subagent = None;
+        assert!(!state.task_pill_focused(), "a subagent view takes the pill");
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        state.handle_notification("turn/subagents/updated", &json!({ "subagents": [] }));
+        state.settle_background_tasks();
+        state.handle_notification(
+            "turn/subagents/updated",
+            &json!({ "subagents": [{ "id": "b", "name": "Bash", "backgroundTask": true }] }),
+        );
+        assert!(!state.task_pill_focused(), "the next pill starts unpicked");
+    }
+
+    /// 목록의 선택은 고른 명령을 따라가고, 선택이 저절로 넘어간 직후의 x는 넘어간 명령을
+    /// 멈추지 않는다. Windows처럼 누르고 있는 x가 누름으로 거듭 와도 한 번만 멈추고, 중지를
+    /// 보낸 명령에는 실패하기 전까지 다시 보내지 않는다. 고를 명령이 없으면 닫기만 안내한다.
+    #[test]
+    fn the_task_list_keeps_its_choice_and_x_never_hits_a_neighbor() {
+        let mut state = claude_test_state();
+        let tasks = |ids: &[&str]| {
+            json!({ "subagents": ids
+                .iter()
+                .map(|id| json!({ "id": id, "name": "Bash", "backgroundTask": true }))
+                .collect::<Vec<_>>() })
+        };
+        let x = || KeyEvent::from(KeyCode::Char('x'));
+        let release = || KeyEvent::new_with_kind(KeyCode::Char('x'), KeyModifiers::NONE, KeyEventKind::Release);
+        let stops = |action: Action, id: &str| matches!(action, Action::StopTask(stopped) if stopped == id);
+        state.handle_notification("turn/subagents/updated", &tasks(&["a", "b", "c"]));
+        state.open_background_tasks();
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        state.handle_notification("turn/subagents/updated", &tasks(&["b", "c"]));
+        state.settle_background_tasks();
+        assert!(state.view().overlay.expect("the list").lines[0].selected, "b stays picked");
+        assert!(stops(state.handle_key(x()), "b"));
+        assert!(matches!(state.handle_key(x()), Action::None), "a held x stops once");
+        state.handle_key(release());
+        assert!(matches!(state.handle_key(x()), Action::None), "a stop already sent is not sent again");
+        state.handle_key(release());
+
+        state.handle_notification("turn/subagents/updated", &tasks(&["c"]));
+        assert!(matches!(state.handle_key(x()), Action::None), "the moved choice is not stopped at once");
+        state.handle_key(release());
+        assert!(state.view().overlay.expect("the list").lines[0].selected);
+        state.task_list_moved_at = Some(Instant::now() - TASK_LIST_MOVE_GUARD);
+        assert!(stops(state.handle_key(x()), "c"));
+        state.handle_key(release());
+        state.task_stop_failed();
+        assert!(stops(state.handle_key(x()), "c"), "a failed stop can be tried again");
+        state.handle_key(release());
+
+        state.handle_notification("turn/subagents/updated", &tasks(&[]));
+        state.settle_background_tasks();
+        assert_eq!(state.view().overlay.expect("the empty list").hint, "Esc close");
+        state.handle_notification("turn/subagents/updated", &tasks(&["d"]));
+        assert!(matches!(state.handle_key(x()), Action::None), "a command that just appeared is not stopped");
+        state.handle_key(release());
+
+        // 상세에서 멈춘 명령이 빠진 뒤 ←로 돌아오면 넘어간 선택의 x도 잠시 막는다.
+        state.handle_notification("turn/subagents/updated", &tasks(&["d", "e"]));
+        state.task_list_moved_at = None;
+        state.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(stops(state.handle_key(x()), "d"));
+        state.handle_key(release());
+        state.handle_notification("turn/subagents/updated", &tasks(&["e"]));
+        state.handle_key(KeyEvent::from(KeyCode::Left));
+        assert!(state.view().overlay.expect("the list").lines[0].selected);
+        assert!(matches!(state.handle_key(x()), Action::None));
+    }
+
+    /// 백그라운드 명령 중지는 Claude 세션만 지원하므로, 다른 세션은 x를 안내하지도 받지도 않는다.
+    #[test]
+    fn only_a_claude_session_offers_x_stop() {
+        let mut state = test_state();
+        state.handle_notification(
+            "turn/subagents/updated",
+            &json!({ "subagents": [
+                { "id": "a", "name": "Bash", "backgroundTask": true },
+                { "id": "b", "name": "Bash", "backgroundTask": true },
+            ] }),
+        );
+        state.open_background_tasks();
+        assert_eq!(state.view().overlay.expect("the list").hint, "↑↓ select  /  Enter view  /  Esc close");
+        assert!(matches!(state.handle_key(KeyEvent::from(KeyCode::Char('x'))), Action::None));
+        state.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(state.view().overlay.expect("details").hint, "← back  /  Esc close");
+        assert!(matches!(state.handle_key(KeyEvent::from(KeyCode::Char('x'))), Action::None));
+    }
+
+    /// 순정처럼 목록을 한 번 거쳐 연 상세는 명령이 하나로 줄어도 ←로 목록에 돌아간다.
+    #[test]
+    fn a_detail_reached_from_the_list_keeps_its_way_back() {
+        let mut state = test_state();
+        let tasks = |ids: &[&str]| {
+            json!({ "subagents": ids
+                .iter()
+                .map(|id| json!({ "id": id, "name": "Bash", "backgroundTask": true }))
+                .collect::<Vec<_>>() })
+        };
+        state.handle_notification("turn/subagents/updated", &tasks(&["a"]));
+        state.open_background_tasks();
+        state.handle_notification("turn/subagents/updated", &tasks(&["a", "b"]));
+        state.handle_key(KeyEvent::from(KeyCode::Left));
+        state.handle_key(KeyEvent::from(KeyCode::Enter));
+        state.handle_notification("turn/subagents/updated", &tasks(&["a"]));
+        assert!(state.view().overlay.expect("details").hint.starts_with("← back"));
+        state.handle_key(KeyEvent::from(KeyCode::Left));
+        assert_eq!(state.view().overlay.expect("the list").title, "Background tasks");
     }
 
     /// 상태 줄의 작업 수는 순정 Claude Code와 같은 말로 센다.

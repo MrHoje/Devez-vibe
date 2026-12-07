@@ -5183,11 +5183,26 @@ async function dispatch(method, params = {}) {
   }
   // 작업 창이 보는 백그라운드 명령의 출력 끝부분(최대 8KiB). 끝난 명령도 남겨 둔 작업 id로
   // 마지막 출력을 읽는다. 작업 id를 모르면 출력 없이 답해, 화면이 받은 출력을 그대로 두게 한다.
-  if (method === "session/taskOutput") {
+  if (method === "session/taskOutput" || method === "session/stopTask") {
     const session = lookupSession(params.sessionId);
     const id = String(params.id || "");
     const taskId = (session && (findSubagent(session, id)?.taskId || session.rowTaskIds?.get(id)))
       || (id.startsWith("task:") ? id.slice(5) : "");
+    // 작업 창의 x: perTaskStopAffordance로 약속한 작업 하나 멈추기다.
+    if (method === "session/stopTask") {
+      // 못 찾은 작업을 조용히 넘기면 화면은 멈춘 줄 알고 명령은 계속 돈다.
+      if (!session?.query) throw new Error("This Claude session is no longer running.");
+      if (!taskId) throw new Error("This task has not reported its id yet. Try again in a moment.");
+      const query = session.query;
+      const stop = withSessionQuery(session, (current) => current.stopTask(taskId));
+      // 답 없는 CLI는 Esc 중단처럼 끊는다. 거절은 끊지 않고 그 사유를 그대로 알린다.
+      if (!await cliAnswers(stop.catch(() => {}), CLI_INTERRUPT_TIMEOUT_MS)) {
+        dropUnresponsiveCli(session, query);
+        throw new Error("Claude CLI did not answer, so it was disconnected. The next prompt reopens the session.");
+      }
+      await stop;
+      return {};
+    }
     if (!session || !taskId || typeof session.query.getTaskOutput !== "function") return {};
     const result = await withSessionQuery(session, (query) => query.getTaskOutput(taskId));
     return { output: String(result?.output ?? "") };
@@ -5827,6 +5842,28 @@ async function runSelfTest() {
     || placeholderOutput.output !== "tick 3\n") {
     throw new Error(`Claude task output self-test failed: ${outputReads}`);
   }
+  // 작업 창의 x도 행 id를 SDK 작업 id로 바꿔 멈춘다. 작업 id를 모르거나 세션이 없으면 멈춘 척하지 않는다.
+  const stops = [];
+  const stopSession = { ...outputSession, id: "task-stop-self-test", query: { async stopTask(taskId) { stops.push(taskId); } } };
+  sessions.set(stopSession.id, stopSession);
+  const stopRefusals = [];
+  try {
+    for (const id of ["toolu_shell", "task:bash-2", "toolu_done"]) {
+      await dispatch("session/stopTask", { sessionId: stopSession.id, id });
+    }
+    for (const [sessionId, id] of [[stopSession.id, "toolu_pending"], ["no-such-session", "task:bash-4"]]) {
+      await dispatch("session/stopTask", { sessionId, id }).catch((error) => stopRefusals.push(error.message));
+    }
+    stopSession.query.stopTask = async () => { throw new Error("mock stop refusal"); };
+    await dispatch("session/stopTask", { sessionId: stopSession.id, id: "toolu_shell" })
+      .catch((error) => stopRefusals.push(error.message));
+  } finally {
+    sessions.delete(stopSession.id);
+  }
+  if (stops.join() !== "bash-1,bash-2,bash-3" || stopRefusals.length !== 3 || stopRefusals[2] !== "mock stop refusal"
+    || stopSession.queryRequests) {
+    throw new Error(`Claude task stop self-test failed: ${stops} ${stopRefusals}`);
+  }
   // 끝나서 작업 id를 모르는 행도 meta 파일의 toolUseId로 그 기록을 찾는다.
   const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
   const configDir = join(tmpdir(), `devez-subagent-self-test-${randomUUID()}`);
@@ -6114,7 +6151,7 @@ async function runSelfTest() {
       throw new Error("Claude unexpected open-query failure lost its error notification");
     }
     // 메인 MCP 요청처럼 턴 밖에서 await하는 실제 SDK 제어·조회 함수도 보호한다.
-    for (const kind of ["reconnect", "status", "toggle", "permission", "account", "skills", "output", "resume"]) {
+    for (const kind of ["reconnect", "status", "toggle", "permission", "account", "skills", "output", "stop", "resume"]) {
       const { session: requestSession } = await createSession({ cwd: process.cwd() });
       const requestQuery = requestSession.query;
       const requestConsumer = requestSession.consumer;
@@ -6144,6 +6181,10 @@ async function runSelfTest() {
         result = [];
         requestQuery.supportedCommands = () => pendingResult;
         requestPromise = supportedClaudeSkills({ cwd: requestSession.cwd, forceReload: true });
+      } else if (kind === "stop") {
+        requestSession.rowTaskIds = new Map([["shell-row", "shell-task"]]);
+        requestQuery.stopTask = () => pendingResult;
+        requestPromise = dispatch("session/stopTask", { sessionId: requestSession.id, id: "shell-row" });
       } else {
         result = { output: "saved task output" };
         requestSession.rowTaskIds = new Map([["finished-row", "finished-task"]]);

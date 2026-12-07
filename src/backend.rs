@@ -765,16 +765,23 @@ impl BackendServer {
                     )
                     .await
             }
-            // 작업 창이 보는 백그라운드 명령의 출력 끝부분. Claude만 SDK가 읽어 준다.
-            "task/output" => {
+            // 작업 창이 보는 백그라운드 명령의 출력 끝부분과 x 중지. Claude만 SDK가 해 준다.
+            "task/output" | "task/stop" => {
                 let visible = thread_id(&params)?;
                 if self.route_kind(visible) != RuntimeKind::Claude {
+                    // 다른 제공자에는 멈출 수단이 없으니 멈춘 것처럼 답하지 않는다.
+                    if method == "task/stop" {
+                        anyhow::bail!(tr(
+                            "Claude 세션에서만 백그라운드 명령을 멈출 수 있습니다.",
+                            "Background commands can be stopped only in a Claude session.",
+                        ));
+                    }
                     return Ok(json!({}));
                 }
                 let backing = self.backing_id(visible, RuntimeKind::Claude)?;
                 self.claude
                     .request(
-                        "session/taskOutput",
+                        if method == "task/stop" { "session/stopTask" } else { "session/taskOutput" },
                         json!({ "sessionId": backing, "id": params.get("id") }),
                     )
                     .await
@@ -3119,6 +3126,18 @@ mod question_runtime_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_a_claude_session_stops_a_background_command() {
+        let server = backend_with_routes(HashMap::from([(
+            "ses_codex".to_owned(),
+            route(RuntimeKind::Codex, Some("thr_codex"), None),
+        )]));
+        let params = json!({ "threadId": "ses_codex", "id": "task:a" });
+        assert_eq!(server.request("task/output", params.clone()).await.unwrap(), json!({}));
+        assert!(server.request("task/stop", params).await.is_err());
+        server.shutdown().await;
+    }
 
     #[tokio::test]
     async fn rename_rejects_empty_names_before_contacting_a_provider() {

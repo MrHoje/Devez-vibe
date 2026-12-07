@@ -23,14 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "시작할 때 Codex 계정 확인이 실패하면 한 번 더 시도하고, 그래도 실패하면 종료하지 않고 세션을 연 뒤 실패 원인과 조치 방법을 안내합니다.",
-    "Claude Code 2.1.337을 적용하고 Codex 0.174.0 호환을 확인했습니다.",
+    "순정 Claude Code처럼 입력창 마지막 줄에서 ↓로 하단 작업 표시를 고르고 Enter로 열며, 작업 창과 상세 화면에서 `x`로 실행 중인 셸이나 모니터를 멈출 수 있습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "If the Codex account check fails at startup, dvz retries once and, if it still fails, opens the session anyway and explains the cause and what to do.",
-    "Applied Claude Code 2.1.337 and confirmed compatibility with Codex 0.174.0.",
+    "Like stock Claude Code, press ↓ on the last line of the prompt to select the background task indicator and Enter to open it, then press `x` in the task list or details to stop a running shell or monitor.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

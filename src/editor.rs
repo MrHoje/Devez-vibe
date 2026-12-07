@@ -334,6 +334,11 @@ impl Editor {
         true
     }
 
+    /// 커서 아래로 더 내려갈 줄이 없는지.
+    pub fn cursor_on_last_line(&self) -> bool {
+        !self.buffer[self.cursor..].contains(&'\n')
+    }
+
     /// Moves within physical input rows. Returns false at the last row so the
     /// caller can fall back to history navigation.
     pub fn move_down(&mut self) -> bool {

@@ -470,6 +470,8 @@ pub struct StatusLineView {
     pub update_notice: Option<String>,
     /// 순정처럼 백그라운드 명령을 줄 대신 세는 말(`2 shells`). 누르면 작업 창이 열린다.
     pub background_tasks: Option<String>,
+    /// 입력창에서 ↓로 고른 작업 알약. 순정처럼 반전해 칠한다.
+    pub background_tasks_selected: bool,
 }
 
 /// Internal footer marker used when the user disables the status line entirely.
@@ -2430,6 +2432,21 @@ impl Renderer {
             .at(usize::from(column))
     }
 
+    /// 지난 화면의 상태 줄에 작업 알약이 그려졌는지. 폭이 모자라 잘린 알약은 없는 것으로 본다.
+    /// 화면을 나눴으면 입력을 받는 창의 줄만 본다.
+    pub fn shows_background_tasks(&self, pane: SplitFocus) -> bool {
+        let rows = if self.split_main_rows == 0 {
+            0..self.previous_lines.len()
+        } else {
+            self.split_pane_row_bounds(pane)
+        };
+        self.previous_lines[rows].iter().any(|line| {
+            line.pick
+                .as_ref()
+                .is_some_and(|picks| picks.0.iter().any(|(_, _, pick)| *pick == Pick::BackgroundTasks))
+        })
+    }
+
     /// Tracks what the pointer is over: a tool heading, or a clickable piece of
     /// chrome. Everything that answers to a click lights up under the pointer, so
     /// what is clickable is discoverable without a legend.
@@ -2863,6 +2880,12 @@ impl Renderer {
     #[cfg(test)]
     pub(crate) fn set_markdown_screen_for_test(&mut self, source: &str, width: u16) {
         self.previous_lines = markdown_line("  ", Tone::Plain, source, Tone::Plain, false, width, false, false);
+    }
+
+    /// 지난 화면에 작업 알약이 그려진 것처럼 둔다.
+    #[cfg(test)]
+    pub(crate) fn show_background_tasks_for_test(&mut self) {
+        self.previous_lines = vec![PaintLine::plain("1 shell").with_tight_picks(&[(0, Pick::BackgroundTasks)])];
     }
 
     #[cfg(test)]
@@ -9951,7 +9974,12 @@ fn status_line_row(
         push_status_span(&mut spans, notice, Tone::Muted);
     }
     if let Some(tasks) = status.background_tasks.filter(|tasks| !tasks.is_empty()) {
-        let span = push_status_span(&mut spans, tasks, Tone::Accent);
+        let tone = if status.background_tasks_selected {
+            Tone::SelectedInput
+        } else {
+            Tone::Accent
+        };
+        let span = push_status_span(&mut spans, tasks, tone);
         picks.push((span, Pick::BackgroundTasks));
     }
     // Align with the activity controls above by keeping two blank terminal
@@ -17130,6 +17158,7 @@ mod tests {
                     notice: None,
                     update_notice: None,
                     background_tasks: None,
+                    background_tasks_selected: false,
                 }),
                 "",
                 120,
@@ -18714,6 +18743,7 @@ mod tests {
                 notice: None,
                 update_notice: None,
                 background_tasks: None,
+                background_tasks_selected: false,
             }),
             "",
             80,
@@ -21279,10 +21309,11 @@ mod tests {
         assert_eq!(pick_on(&lines[3], "x"), Some(Pick::RemoveQueuedPrompt(3)));
     }
 
-    /// 상태 줄 끝의 작업 수는 순정의 알약처럼 눌러서 작업 창을 연다.
+    /// 상태 줄 끝의 작업 수는 순정의 알약처럼 눌러서 작업 창을 연다. 키로 고르면 입력창의
+    /// 선택 색으로 바뀌고, 폭이 모자라 잘린 알약은 그려지지 않은 것으로 본다.
     #[test]
     fn the_status_line_counts_background_tasks_as_a_click_target() {
-        let line = status_line_row(
+        let row = |selected: bool, width: u16| status_line_row(
             Some(StatusLineView {
                 agent: AgentMode::Standard,
                 shell_mode: false,
@@ -21298,15 +21329,33 @@ mod tests {
                 notice: None,
                 update_notice: None,
                 background_tasks: Some("2 shells".to_owned()),
+                background_tasks_selected: selected,
             }),
             "",
-            100,
+            width,
             false,
         );
+        let line = row(false, 100);
 
         assert!(painted(&line).contains("week: 37% | 2 shells"));
         assert_eq!(pick_on(&line, "2 shells"), Some(Pick::BackgroundTasks));
         assert_eq!(pick_on(&line, "week"), None);
+        let tone = |line: &PaintLine| {
+            line.tail.iter().find(|span| span.text == "2 shells").map(|span| span.tone)
+        };
+        assert_eq!(tone(&line), Some(Tone::Accent));
+        assert_eq!(tone(&row(true, 100)), Some(Tone::SelectedInput));
+
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.previous_lines = vec![line];
+        assert!(renderer.shows_background_tasks(SplitFocus::Main));
+        renderer.previous_lines = vec![row(true, 14)];
+        assert!(!renderer.shows_background_tasks(SplitFocus::Main), "a trimmed pill is not on screen");
+        // 화면을 나눴으면 입력을 받는 창의 알약만 센다.
+        renderer.previous_lines = vec![row(false, 14), row(false, 100)];
+        renderer.split_main_rows = 1;
+        assert!(!renderer.shows_background_tasks(SplitFocus::Main));
+        assert!(renderer.shows_background_tasks(SplitFocus::Btw));
     }
 
     /// 끝나 잠시 남은 줄은 점을 완료 색으로 칠하고, 보고 있으면 테마색이 이긴다.
@@ -21922,6 +21971,7 @@ mod tests {
                     notice: None,
                     update_notice: Some("Update available: 1.8.3 · dvz update or click here".to_owned()),
                     background_tasks: None,
+                    background_tasks_selected: false,
                 }),
                 diff_reference_lines: None,
                 side_panel_open: false,
@@ -26129,6 +26179,7 @@ mod tests {
                 notice: Some("connected".to_owned()),
                 update_notice: None,
                 background_tasks: None,
+                background_tasks_selected: false,
             }),
             "",
             32,
@@ -26157,6 +26208,7 @@ mod tests {
                 notice: None,
                 update_notice: None,
                 background_tasks: None,
+                background_tasks_selected: false,
             }),
             "",
             80,
@@ -26187,6 +26239,7 @@ mod tests {
                 notice: None,
                 update_notice: None,
                 background_tasks: None,
+                background_tasks_selected: false,
             }),
             "",
             45,
@@ -26215,6 +26268,7 @@ mod tests {
                 notice: None,
                 update_notice: None,
                 background_tasks: None,
+                background_tasks_selected: false,
             }),
             "",
             100,
@@ -26242,6 +26296,7 @@ mod tests {
                 notice: None,
                 update_notice: None,
                 background_tasks: None,
+                background_tasks_selected: false,
             }),
             "",
             100,
@@ -26270,6 +26325,7 @@ mod tests {
                 notice: None,
                 update_notice: None,
                 background_tasks: None,
+                background_tasks_selected: false,
             }),
             "",
             100,
@@ -26299,6 +26355,7 @@ mod tests {
                 notice: None,
                 update_notice: None,
                 background_tasks: None,
+                background_tasks_selected: false,
             }),
             "",
             100,
@@ -26345,6 +26402,7 @@ mod tests {
                 notice: None,
                 update_notice: None,
                 background_tasks: None,
+                background_tasks_selected: false,
             }),
             "",
             120,
@@ -26374,6 +26432,7 @@ mod tests {
                 notice: None,
                 update_notice: None,
                 background_tasks: None,
+                background_tasks_selected: false,
             })
         };
 
@@ -26407,6 +26466,7 @@ mod tests {
                 notice: None,
                 update_notice: None,
                 background_tasks: None,
+                background_tasks_selected: false,
             }),
             "",
             80,
@@ -26434,6 +26494,7 @@ mod tests {
                 notice: None,
                 update_notice: None,
                 background_tasks: None,
+                background_tasks_selected: false,
             }),
             "",
             80,
@@ -26465,6 +26526,7 @@ mod tests {
                 notice: None,
                 update_notice: None,
                 background_tasks: None,
+                background_tasks_selected: false,
             }),
             "",
             80,
@@ -26515,6 +26577,7 @@ mod tests {
                 notice: None,
                 update_notice: None,
                 background_tasks: None,
+                background_tasks_selected: false,
             }),
             "",
             80,
@@ -29469,6 +29532,7 @@ mod tests {
                 notice: None,
                 update_notice: None,
                 background_tasks: None,
+                background_tasks_selected: false,
             }),
             "",
             120,
