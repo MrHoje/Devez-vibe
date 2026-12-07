@@ -7571,6 +7571,14 @@ fn apply_composer_preedit_input(
     // the paste classifier. Flushing them changes the editor even when that same
     // text already settled the preedit, so either change must request a repaint.
     let flushed = flush_composer_paste_now(state, buffer);
+    // DevezCode's mobile upload ends its image path with an empty frame. A busy
+    // loop can split that path into typed-looking pieces, so look across them.
+    let images = state.composer_image_count();
+    if text.is_empty() && !state.has_pending_interaction() {
+        let cursor = state.editor.display_cursor();
+        attach_split_image_path(state, cursor.saturating_sub(1));
+    }
+    let flushed = flushed || state.composer_image_count() != images;
     state.host_enter_pending = host_enter;
     let preedit_changed = state.set_composer_preedit(&text);
     Action::Tick(flushed || preedit_changed)
@@ -8611,6 +8619,30 @@ mod tests {
             assert_eq!(state.view().composer_preedit, "");
             assert!(!buffer.is_buffering());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_empty_frame_attaches_an_image_path_that_arrived_as_typing() {
+        let path = std::env::temp_dir().join(format!(
+            "devez-mobile-frame-image-{}.png",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let text = path.to_string_lossy().into_owned();
+        let mut state = starting_state();
+        let mut buffer = ComposerPasteBuffer::new();
+        // A busy loop let the path arrive slowly, so it reached the editor as typing.
+        state.handle_buffered_composer_text("note ", false);
+        state.handle_buffered_composer_text(&text, false);
+        assert_eq!(state.composer_image_count(), 0);
+
+        let action = apply_composer_preedit_input(&mut state, &mut buffer, PreeditInput::Update(String::new()));
+
+        assert!(matches!(action, Action::Tick(true)));
+        assert_eq!(state.editor.text(), "note ");
+        assert_eq!(state.composer_image_count(), 1);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
