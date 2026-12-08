@@ -23,16 +23,14 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "컴포저 아래 하위 에이전트를 눌러 들어간 화면은 Vibe 모드와 관계없이 도구 실행과 파일 변경을 모두 펼쳐 보여 줍니다.",
-    "열 줄을 넘겨 길어진 컴포저 위에서 마우스 휠을 굴리면 대화 대신 컴포저 내용이 스크롤됩니다.",
-    "Vibe 모드에서 도구 실행은 결과 본문 대신 `Tool · Grep 2`처럼 이름과 연속 호출 횟수, 숨긴 줄 수만 보여 줍니다.",
+    "Super Vibe에서는 에이전트가 파일을 읽기 전에 고치려다 거부된 `Failed · Update` 경고를 표시하지 않습니다.",
+    "Vibe 모드의 도구 줄이 `Tool · Read 2 … +20 lines`처럼 한 줄로 보이고, 같은 도구가 이어지면 줄이 오르내리지 않고 그 자리에서 숫자만 늘어납니다. 다시 연 대화도 같은 모양으로 보입니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "The subagent view opened from below the composer shows every tool run and file change expanded, whatever the Vibe mode.",
-    "Scrolling the mouse wheel over a composer taller than ten lines scrolls the composer instead of the conversation.",
-    "In Vibe mode, tool runs show only the name, the consecutive call count and the hidden line count, like `Tool · Grep 2`, instead of the result body.",
+    "Super Vibe no longer shows the `Failed · Update` warning when the agent tries to edit a file before reading it.",
+    "In Vibe mode, tool runs show as one line like `Tool · Read 2 … +20 lines`, and consecutive calls to the same tool raise the count in place instead of making lines jump. Reopened conversations look the same.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

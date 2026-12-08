@@ -4098,8 +4098,8 @@ pub struct AppState {
     /// Super Vibe에서 이어진 웹 검색 줄의 횟수와 최근 검색어, 이번 턴에 센 검색 ID.
     web_search_run: (usize, String),
     counted_web_searches: HashSet<String>,
-    /// Vibe에서 이어진 같은 도구 줄: 도구 제목, 호출 수, 숨긴 줄 수, 갱신할 줄.
-    vibe_tool_run: Option<(String, usize, usize, Block)>,
+    /// Vibe에서 진행 중인 같은 도구 줄: 도구 제목, 호출 수, 숨긴 줄 수.
+    vibe_tool_run: Option<(String, usize, usize)>,
     shell_batches: HashMap<String, ShellBatch>,
     /// Completed Shell calls in the current turn. Sequential batches keep
     /// updating one transcript row instead of leaving one row per command.
@@ -6958,6 +6958,8 @@ impl AppState {
         // the plain accent.
         let resumed_model = self.selected_model_name().to_owned();
         let mut async_questions = Vec::new();
+        // 라이브와 같게 이어진 같은 도구를 한 줄로 복원한다: 도구 제목, 호출 수, 숨긴 줄 수.
+        let mut tool_run: Option<(String, usize, usize)> = None;
         for turn in turns {
             let Some(items) = turn.get("items").and_then(Value::as_array) else {
                 continue;
@@ -6965,6 +6967,9 @@ impl AppState {
             let peer_response = turn.get("peerResponse").and_then(Value::as_bool) == Some(true);
             let mut blocks = if unanswered_cancelled_turn(turn) {
                 Vec::new()
+            } else if self.vibe_mode == VibeMode::SuperVibe {
+                let kept = items.iter().filter(|item| !is_unread_edit_refusal(item)).cloned().collect::<Vec<_>>();
+                merged_turn_blocks(&self.cwd, turn, &kept, rollout)
             } else {
                 merged_turn_blocks(&self.cwd, turn, items, rollout)
             };
@@ -7012,6 +7017,24 @@ impl AppState {
                 if matches!(block.kind, BlockKind::User) && block.title == UNKNOWN_PROMPT_MODEL {
                     block.title = resumed_model.clone();
                 }
+                if self.vibe_mode == VibeMode::Vibe && block.title.starts_with("Tool ·") {
+                    let lines = block.body.lines().count();
+                    match tool_run.as_mut() {
+                        Some((title, count, hidden)) if *title == block.title => {
+                            *count += 1;
+                            *hidden += lines;
+                        }
+                        _ => {
+                            tool_run = Some((block.title.clone(), 1, lines));
+                            self.committed.push(block);
+                        }
+                    }
+                    let (title, count, hidden) = tool_run.as_ref().expect("run set");
+                    let row = self.committed.last_mut().expect("tool row pushed");
+                    set_vibe_tool_row(row, title, *count, *hidden);
+                    continue;
+                }
+                tool_run = None;
                 self.committed.push(block);
             }
             // Read straight off the server's own item order, not the
@@ -7250,6 +7273,7 @@ impl AppState {
         // 웹 검색 줄은 검색이 끝나도 다음 출력까지 진행 영역에 남는다. 이 프롬프트보다
         // 먼저 일어난 일이므로, 카드가 그 위에 놓이지 않게 먼저 확정한다.
         self.settle_web_search_run();
+        self.settle_vibe_tool_run();
         self.finish_active_turn_prompt(started_at);
         self.clear_prompt_suggestion();
         prompt.response_agent = Some(self.active_turn_agent);
@@ -8154,40 +8178,37 @@ impl AppState {
             // summary that precedes them is dropped here too.
             committed.retain(|block| !is_thinking(block));
         }
-        self.end_vibe_tool_run_after(committed.last());
         committed
     }
 
-    /// 도구 줄 뒤에 다른 블록이 보이면 다음 같은 도구는 새 줄에서 다시 센다.
-    fn end_vibe_tool_run_after(&mut self, last: Option<&Block>) {
-        if let (Some(last), Some((.., anchor))) = (last, self.vibe_tool_run.as_ref())
-            && last.id() != anchor.id()
-        {
-            self.vibe_tool_run = None;
+    /// Vibe는 이어진 같은 도구를 진행 영역의 한 줄에서 시작 즉시 센다. 출력한 줄을
+    /// 고쳐 쓰면 화면 전체가 다시 그려져 줄이 오르내리므로, 다른 출력이 나올 때 확정한다.
+    fn count_vibe_tool(&mut self, title: &str, lines: usize, new_call: bool) {
+        let same_run = self.active.contains_key(VIBE_TOOL_RUN_ID)
+            && self.vibe_tool_run.as_ref().is_some_and(|(run, ..)| run == title);
+        if same_run {
+            let (_, count, hidden) = self.vibe_tool_run.as_mut().expect("run checked");
+            *count += usize::from(new_call);
+            *hidden += lines;
+        } else if new_call {
+            self.settle_vibe_tool_run();
+            self.vibe_tool_run = Some((title.to_owned(), 1, lines));
+        } else {
+            // shortcut: 다른 도구가 끼어 이미 확정된 줄에는 숨긴 줄 수를 더하지 않는다.
+            return;
         }
+        let (title, count, hidden) = self.vibe_tool_run.clone().expect("run set");
+        let run = self.ensure_active(VIBE_TOOL_RUN_ID, BlockKind::Tool, "");
+        set_vibe_tool_row(&mut run.block, &title, count, hidden);
+        run.revision = run.revision.wrapping_add(1);
     }
 
-    /// Vibe는 도구 본문 대신 `Tool · 이름 N`과 숨긴 줄 수만 보이고, 이어진 같은
-    /// 도구는 그 줄의 횟수만 올린다.
-    fn commit_vibe_tool(&mut self, block: Block) {
-        let last = self.committed.last().cloned();
-        self.end_vibe_tool_run_after(last.as_ref());
-        let lines = block.body.lines().count();
-        let run = match self.vibe_tool_run.take() {
-            Some((title, count, hidden, anchor)) if title == block.title => {
-                (title, count + 1, hidden + lines, anchor)
-            }
-            _ => (block.title.clone(), 1, lines, block),
-        };
-        let (title, count, hidden, mut anchor) = run;
-        anchor.title = format!("{title} {count}");
-        anchor.body = if hidden > 0 {
-            format!("… +{hidden} lines")
-        } else {
-            String::new()
-        };
-        self.commit_replacing(anchor.clone());
-        self.vibe_tool_run = Some((title, count, hidden, anchor));
+    fn settle_vibe_tool_run(&mut self) {
+        self.vibe_tool_run = None;
+        if let Some(run) = self.active.remove(VIBE_TOOL_RUN_ID) {
+            self.active_order.retain(|id| id != VIBE_TOOL_RUN_ID);
+            self.committed.push(run.block);
+        }
     }
 
     fn plan_is_active(&self) -> bool {
@@ -8219,7 +8240,14 @@ impl AppState {
         let live_blocks = self
             .active_order
             .iter()
-            .filter_map(|id| self.active.get(id))
+            .filter_map(|id| {
+                // Vibe는 도구 호출을 따로 그리지 않고 세는 줄 하나로 보인다.
+                self.active.get(id).filter(|item| {
+                    self.vibe_mode != VibeMode::Vibe
+                        || id == VIBE_TOOL_RUN_ID
+                        || !item.block.title.starts_with("Tool ·")
+                })
+            })
             // A Shell item can briefly carry the app-server's running title
             // instead of its eventual Shell title. Its batch membership is the
             // stable discriminator, and keeps Hide from flashing it.
@@ -18101,9 +18129,11 @@ impl AppState {
         if !self.active.contains_key(id) && shown_in_super_vibe(&block) {
             self.settle_web_search_run();
         }
-        if self.vibe_mode == VibeMode::Vibe && block.title.starts_with("Tool ·") {
-            // 실행 중에도 인자 JSON 없이 도구 이름만 보인다.
-            block.body.clear();
+        if self.vibe_mode == VibeMode::Vibe
+            && block.title.starts_with("Tool ·")
+            && !self.active.contains_key(id)
+        {
+            self.count_vibe_tool(&block.title, 0, true);
         }
         if matches!(block.kind, BlockKind::Assistant) {
             // A provider can label the streaming item's phase late or not at all.
@@ -18181,13 +18211,25 @@ impl AppState {
             self.active_order.retain(|candidate| candidate != id);
             active
         });
-        if item.get("type").and_then(Value::as_str) == Some("userMessage") {
+        if item.get("type").and_then(Value::as_str) == Some("userMessage")
+            || (self.vibe_mode == VibeMode::SuperVibe && is_unread_edit_refusal(item))
+        {
             return;
         }
         self.count_super_vibe_web_search(item);
         if let Some(mut block) = completed_item_block(&self.cwd, item) {
             if shown_in_super_vibe(&block) {
                 self.settle_web_search_run();
+            }
+            if self.vibe_mode == VibeMode::Vibe {
+                if block.title.starts_with("Tool ·") {
+                    // 시작 알림 없이 끝난 호출은 여기서 센다.
+                    self.count_vibe_tool(&block.title, block.body.lines().count(), active.is_none());
+                    return;
+                }
+                if !is_empty_thinking(&block) {
+                    self.settle_vibe_tool_run();
+                }
             }
             if let Some(active) = active.as_ref() {
                 block.adopt_id(&active.block);
@@ -18236,10 +18278,6 @@ impl AppState {
                     return;
                 }
                 self.commit_turn_file_change(block);
-                return;
-            }
-            if self.vibe_mode == VibeMode::Vibe && block.title.starts_with("Tool ·") {
-                self.commit_vibe_tool(block);
                 return;
             }
             let assistant = matches!(block.kind, BlockKind::Assistant);
@@ -19381,8 +19419,27 @@ fn is_shell_hidden_block(block: &Block) -> bool {
 }
 
 const WEB_SEARCH_RUN_ID: &str = "devez-web-search-run";
+const VIBE_TOOL_RUN_ID: &str = "devez-vibe-tool-run";
+
+/// Vibe 도구 줄: 결과 본문 대신 `Tool · 이름 N … +M lines` 한 줄만 남긴다.
+fn set_vibe_tool_row(block: &mut Block, title: &str, count: usize, hidden: usize) {
+    block.title = if hidden > 0 {
+        format!("{title} {count} … +{hidden} lines")
+    } else {
+        format!("{title} {count}")
+    };
+    block.body.clear();
+}
 
 /// Super Vibe 화면에 실제로 나타나는 블록. 이런 블록이 끼어들면 웹 검색 줄을 새로 센다.
+/// Claude Code가 읽지 않은 파일의 수정을 거부한 결과. 에이전트가 읽고 다시
+/// 고치는 일상 과정이라 Super Vibe에서는 실패 경고로 띄우지 않는다.
+fn is_unread_edit_refusal(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("fileChange")
+        && item.get("status").and_then(Value::as_str) == Some("failed")
+        && item.get("result").is_some_and(|result| result.to_string().contains("File has not been read yet"))
+}
+
 fn shown_in_super_vibe(block: &Block) -> bool {
     !(is_shell_hidden_block(block)
         || is_thinking(block)
@@ -23380,6 +23437,28 @@ mod tests {
     /// A Super Vibe answer is the conclusion alone, so the dim italic thought
     /// that streams ahead of it is dropped. Only the model that emits reasoning
     /// showed it at all, which made the mode look inconsistent between models.
+    fn super_vibe_hides_only_the_unread_file_edit_refusal() {
+        let mut state = test_state();
+        state.show_welcome = false;
+        state.apply_vibe_mode(VibeMode::SuperVibe);
+        let failed = |id: &str, result: &str| json!({
+            "id": id, "type": "fileChange", "status": "failed", "result": result,
+            "changes": [{ "path": "cwd/a.csproj", "kind": { "type": "update" }, "diff": "" }]
+        });
+        let refusal = "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>";
+
+        state.complete_item(&failed("e1", refusal));
+        assert!(state.drain_committed().is_empty());
+
+        state.complete_item(&failed("e2", "<tool_use_error>String to replace not found</tool_use_error>"));
+        assert!(state.drain_committed().iter().any(|block| matches!(block.kind, BlockKind::Warning)));
+
+        state.apply_vibe_mode(VibeMode::Vibe);
+        state.complete_item(&failed("e3", refusal));
+        assert!(state.drain_committed().iter().any(|block| matches!(block.kind, BlockKind::Warning)));
+    }
+
+    #[test]
     fn super_vibe_drops_the_reasoning_summary_from_the_transcript() {
         let mut state = test_state();
         state.show_welcome = false;
@@ -24672,31 +24751,49 @@ mod tests {
             json!({
                 "id": id, "type": "dynamicToolCall", "tool": name,
                 "arguments": { "pattern": "x" },
-                "contentItems": [{ "type": "text", "text": "a" }]
+                "contentItems": [{ "type": "text", "text": id }]
             })
         };
-        let hidden = format!("… +{} lines", pretty_json(tool("", "").get("contentItems")).lines().count());
+        let lines = pretty_json(tool("", "").get("contentItems")).lines().count();
+        let row = |name: &str, count: usize| format!("Tool · {name} {count} … +{} lines", count * lines);
         let rows = |blocks: Vec<Block>| {
-            blocks.into_iter().map(|block| (block.title, block.body)).collect::<Vec<_>>()
+            blocks.into_iter().map(|block| block.title).collect::<Vec<_>>()
+        };
+        let live = |state: &AppState| {
+            rows(state.view().live_blocks.iter().map(|live| live.block.clone()).collect())
         };
 
+        // 시작하자마자 세고, 같은 도구는 줄을 새로 쓰지 않고 진행 영역의 한 줄에서 센다.
         state.start_item(&tool("g1", "Grep"));
-        assert!(state.view().live_blocks[0].block.body.is_empty());
+        assert_eq!(live(&state), ["Tool · Grep 1"]);
+        state.start_item(&tool("g2", "Grep"));
+        assert_eq!(live(&state), ["Tool · Grep 2"]);
         state.complete_item(&tool("g1", "Grep"));
-        let first = state.drain_committed();
-        assert_eq!(rows(first.clone()), [("Tool · Grep 1".to_owned(), hidden.clone())]);
-
         state.complete_item(&tool("g2", "Grep"));
-        let second = state.drain_committed();
-        assert_eq!(second[0].id(), first[0].id());
-        assert_eq!(second[0].title, "Tool · Grep 2");
+        assert!(state.drain_committed().is_empty());
+        assert_eq!(live(&state), [row("Grep", 2)]);
+        assert!(state.view().live_blocks[0].block.body.is_empty());
 
+        // 다른 도구가 시작되면 앞 줄을 확정하고 새로 센다. 시작 알림이 없던 호출도 센다.
+        state.start_item(&tool("r1", "Read"));
+        assert_eq!(rows(state.drain_committed()), [row("Grep", 2)]);
         state.complete_item(&tool("r1", "Read"));
-        state.complete_item(&tool("g3", "Grep"));
-        assert_eq!(
-            rows(state.drain_committed()),
-            [("Tool · Read 1".to_owned(), hidden.clone()), ("Tool · Grep 1".to_owned(), hidden)]
+        state.complete_item(&tool("r2", "Read"));
+        assert_eq!(live(&state), [row("Read", 2)]);
+
+        // 답변이 나오면 도구 줄이 먼저 확정돼 순서가 바뀌지 않는다.
+        state.complete_item(&json!({ "id": "msg-1", "type": "agentMessage", "text": "중간 답변" }));
+        let settled = state.drain_committed();
+        assert_eq!(settled[0].title, row("Read", 2));
+        assert_eq!(settled[1].body, "중간 답변");
+        assert!(live(&state).is_empty());
+
+        // 재개한 대화의 기록도 같은 모양으로 복원한다.
+        state.load_history(
+            &json!({ "turns": [{ "items": [tool("h1", "Grep"), tool("h2", "Grep"), tool("h3", "Read")] }] }),
+            None,
         );
+        assert_eq!(rows(state.drain_committed()), [row("Grep", 2), row("Read", 1)]);
     }
 
     #[test]
