@@ -10189,7 +10189,19 @@ const TOOL_OUTPUT_ROWS: usize = 5;
 /// Output is printed verbatim rather than through the markdown pipeline — a
 /// shell writes text, not documents.
 fn tool_lines(block: &Block, width: u16) -> Vec<PaintLine> {
-    let mut lines = wrapped_line("● ", Tone::Accent, &block.title, Tone::Plain, true, width);
+    // Vibe가 묶은 도구 줄의 `… +N lines`는 숨긴 본문 요약이라 흐린 색으로 붙인다.
+    let (heading, hidden) = block
+        .title
+        .split_once(" … +")
+        .map_or((block.title.as_str(), None), |(heading, hidden)| (heading, Some(hidden)));
+    let mut lines = wrapped_line("● ", Tone::Accent, heading, Tone::Plain, true, width);
+    if let (Some(hidden), Some(last)) = (hidden, lines.last_mut()) {
+        last.tail.push(PaintSpan {
+            text: format!(" … +{hidden}"),
+            tone: Tone::Muted,
+            bold: false,
+        });
+    }
     // Blank rows say nothing and would spend the row budget, so they go before
     // anything is counted. A shell almost always leaves at least one.
     let rows = block
@@ -25672,6 +25684,14 @@ mod tests {
 
         assert!(!renderer.toggle_tool_at(0));
         assert!(renderer.expanded_tools.is_empty());
+    }
+
+    #[test]
+    fn vibe_tool_row_mutes_the_hidden_line_count() {
+        let lines = block_lines(&Block::new(BlockKind::Tool, "Tool · Read 2 … +20 lines", ""), 80);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Tool · Read 2");
+        assert!(lines[0].tail.iter().any(|span| span.text == " … +20 lines" && span.tone == Tone::Muted));
     }
 
     #[test]

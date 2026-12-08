@@ -23,14 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Super Vibe에서는 에이전트가 파일을 읽기 전에 고치려다 거부된 `Failed · Update` 경고를 표시하지 않습니다.",
-    "Vibe 모드의 도구 줄이 `Tool · Read 2 … +20 lines`처럼 한 줄로 보이고, 같은 도구가 이어지면 줄이 오르내리지 않고 그 자리에서 숫자만 늘어납니다. 다시 연 대화도 같은 모양으로 보입니다.",
+    "Vibe 모드는 답변 사이에 부른 도구를 Grep, Read, PowerShell처럼 도구마다 한 줄로 모아 횟수와 줄 수만 늘리고, 파일 변경은 Update 한 줄, 생각은 마지막 요약 하나로 함께 모으며, `… +N lines`는 파일 변경 요약처럼 흐린 색으로 보입니다. 대화에 남던 Plan 블록은 Super Vibe처럼 표시하지 않습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Super Vibe no longer shows the `Failed · Update` warning when the agent tries to edit a file before reading it.",
-    "In Vibe mode, tool runs show as one line like `Tool · Read 2 … +20 lines`, and consecutive calls to the same tool raise the count in place instead of making lines jump. Reopened conversations look the same.",
+    "In Vibe mode, the tools called between answers are gathered one line per tool, like Grep, Read and PowerShell, raising only the call and line counts; file changes gather into one Update line and thinking into its latest summary, and `… +N lines` is dimmed like the file change summary. The Plan block no longer stays in the conversation, as in Super Vibe.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
