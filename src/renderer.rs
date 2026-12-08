@@ -2834,6 +2834,24 @@ impl Renderer {
     /// Maps a click on a visible composer row to the closest safe cursor
     /// boundary. Clicking blank space clamps to that row instead of selecting
     /// terminal padding, and wide glyphs can be approached from either side.
+    /// A wheel over a composer that stopped growing scrolls its draft, not the transcript.
+    pub fn composer_scrolls_at(&self, column: u16, row: u16) -> bool {
+        let Some(composer) = self.composer_selection.as_ref() else {
+            return false;
+        };
+        let rows = composer.layout.rows.len();
+        rows >= COMPOSER_MAX_PROMPT_ROWS
+            && (composer.first_row..composer.first_row + rows).contains(&usize::from(row))
+            && self
+                .side_panel
+                .is_none_or(|layout| usize::from(column) < layout.panel_left)
+    }
+
+    /// Start of the composer's bottom painted row, where scrolling down begins.
+    pub fn composer_bottom_row_start(&self) -> Option<usize> {
+        Some(self.composer_selection.as_ref()?.layout.rows.last()?.start)
+    }
+
     pub fn composer_cursor_position(&self, column: u16, row: u16) -> Option<usize> {
         let composer = self.composer_selection.as_ref()?;
         let offset = usize::from(row).checked_sub(composer.first_row)?;
@@ -3701,6 +3719,10 @@ impl Renderer {
         if key == self.subagent_view_key {
             return;
         }
+        // 하위 에이전트 보기는 Vibe 모드와 무관하게 Vibe off(모두 펼침)로 그려 진행 중인 도구 줄이 보이게 한다.
+        let main_modes = (self.shell_display_mode, self.diff_display_mode);
+        (self.shell_display_mode, self.diff_display_mode) =
+            (ShellDisplayMode::Expand, DiffDisplayMode::Expand);
         self.subagent_view_lines = view.map(|view| {
             // 웰컴 UI의 `DEVEZ VIBE` 자리에 이름·설명을 두고, `What's New`가 서는 줄부터
             // 프롬프트가 시작되도록 경로 줄과 빈 줄 몫을 그대로 비운다.
@@ -3730,6 +3752,7 @@ impl Renderer {
             }
             lines
         });
+        (self.shell_display_mode, self.diff_display_mode) = main_modes;
         self.subagent_view_key = key;
     }
 
@@ -17851,6 +17874,22 @@ mod tests {
     }
 
     #[test]
+    fn only_a_composer_that_stopped_growing_takes_the_wheel() {
+        let tall = (1..=20).map(|line| line.to_string()).collect::<Vec<_>>().join("\n");
+        let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
+        for (text, scrolls) in [("1\n2", false), (tall.as_str(), true)] {
+            let mut editor = Editor::default();
+            editor.set_text(text);
+            let (_, _, _, layout) = input_lines(&editor, &[], 40, "", "placeholder", None, None);
+            let bottom = layout.rows.last().unwrap().start;
+            renderer.composer_selection = Some(ComposerSelection { first_row: 5, layout });
+            assert_eq!(renderer.composer_scrolls_at(3, 6), scrolls, "{text}");
+            assert_eq!(renderer.composer_bottom_row_start(), Some(bottom));
+        }
+        assert!(!renderer.composer_scrolls_at(3, 4), "the row above the prompt scrolls the transcript");
+    }
+
+    #[test]
     fn composer_clicks_resolve_text_width_and_line_boundaries() {
         let mut editor = Editor::default();
         editor.set_text("ab한\ncd");
@@ -21414,6 +21453,23 @@ mod tests {
             row == title_row || paint_line_is_visually_blank(line)
         }));
         assert!(lines[news_row..] == renderer.history_block_lines(&blocks[0], 80)[..]);
+    }
+
+    /// 메인 대화가 슈퍼 바이브여도 하위 에이전트 보기는 Vibe off처럼 도구 줄을 모두 보인다.
+    #[test]
+    fn the_subagent_view_ignores_the_vibe_mode() {
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.shell_display_mode = ShellDisplayMode::Hide;
+        renderer.diff_display_mode = DiffDisplayMode::Hide;
+        let blocks = [Block::new(BlockKind::Tool, "Agent", "ok")];
+        renderer.update_subagent_view(
+            Some(&SubagentTranscript { id: "toolu_1", revision: 1, blocks: &blocks, name: "explore", description: "" }),
+            80,
+        );
+        let lines = renderer.subagent_view_lines.clone().expect("body lines");
+        assert!(lines.iter().any(|line| painted(line).contains("Agent")));
+        assert!(renderer.shell_display_mode == ShellDisplayMode::Hide);
+        assert!(renderer.diff_display_mode == DiffDisplayMode::Hide);
     }
 
     fn test_subagent(name: &str, description: &str, tool: &str, secs: u64) -> SubagentView {

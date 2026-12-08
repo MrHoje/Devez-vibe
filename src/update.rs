@@ -23,12 +23,16 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "사소한 오류를 수정했습니다.",
+    "컴포저 아래 하위 에이전트를 눌러 들어간 화면은 Vibe 모드와 관계없이 도구 실행과 파일 변경을 모두 펼쳐 보여 줍니다.",
+    "열 줄을 넘겨 길어진 컴포저 위에서 마우스 휠을 굴리면 대화 대신 컴포저 내용이 스크롤됩니다.",
+    "Vibe 모드에서 도구 실행은 결과 본문 대신 `Tool · Grep 2`처럼 이름과 연속 호출 횟수, 숨긴 줄 수만 보여 줍니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Minor bug fixes.",
+    "The subagent view opened from below the composer shows every tool run and file change expanded, whatever the Vibe mode.",
+    "Scrolling the mouse wheel over a composer taller than ten lines scrolls the composer instead of the conversation.",
+    "In Vibe mode, tool runs show only the name, the consecutive call count and the hidden line count, like `Tool · Grep 2`, instead of the result body.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

@@ -4098,6 +4098,8 @@ pub struct AppState {
     /// Super Vibe에서 이어진 웹 검색 줄의 횟수와 최근 검색어, 이번 턴에 센 검색 ID.
     web_search_run: (usize, String),
     counted_web_searches: HashSet<String>,
+    /// Vibe에서 이어진 같은 도구 줄: 도구 제목, 호출 수, 숨긴 줄 수, 갱신할 줄.
+    vibe_tool_run: Option<(String, usize, usize, Block)>,
     shell_batches: HashMap<String, ShellBatch>,
     /// Completed Shell calls in the current turn. Sequential batches keep
     /// updating one transcript row instead of leaving one row per command.
@@ -4515,6 +4517,7 @@ impl AppState {
             active: HashMap::new(),
             web_search_run: (0, String::new()),
             counted_web_searches: HashSet::new(),
+            vibe_tool_run: None,
             shell_batches: HashMap::new(),
             turn_shell_results: Vec::new(),
             turn_shell_anchor: None,
@@ -8151,7 +8154,40 @@ impl AppState {
             // summary that precedes them is dropped here too.
             committed.retain(|block| !is_thinking(block));
         }
+        self.end_vibe_tool_run_after(committed.last());
         committed
+    }
+
+    /// 도구 줄 뒤에 다른 블록이 보이면 다음 같은 도구는 새 줄에서 다시 센다.
+    fn end_vibe_tool_run_after(&mut self, last: Option<&Block>) {
+        if let (Some(last), Some((.., anchor))) = (last, self.vibe_tool_run.as_ref())
+            && last.id() != anchor.id()
+        {
+            self.vibe_tool_run = None;
+        }
+    }
+
+    /// Vibe는 도구 본문 대신 `Tool · 이름 N`과 숨긴 줄 수만 보이고, 이어진 같은
+    /// 도구는 그 줄의 횟수만 올린다.
+    fn commit_vibe_tool(&mut self, block: Block) {
+        let last = self.committed.last().cloned();
+        self.end_vibe_tool_run_after(last.as_ref());
+        let lines = block.body.lines().count();
+        let run = match self.vibe_tool_run.take() {
+            Some((title, count, hidden, anchor)) if title == block.title => {
+                (title, count + 1, hidden + lines, anchor)
+            }
+            _ => (block.title.clone(), 1, lines, block),
+        };
+        let (title, count, hidden, mut anchor) = run;
+        anchor.title = format!("{title} {count}");
+        anchor.body = if hidden > 0 {
+            format!("… +{hidden} lines")
+        } else {
+            String::new()
+        };
+        self.commit_replacing(anchor.clone());
+        self.vibe_tool_run = Some((title, count, hidden, anchor));
     }
 
     fn plan_is_active(&self) -> bool {
@@ -9072,6 +9108,28 @@ impl AppState {
             return false;
         }
         self.editor.move_to_display_index(index)
+    }
+
+    /// The composer window follows the cursor, so a wheel over it moves the
+    /// cursor by input rows; reaching an edge stops short of prompt history.
+    pub fn scroll_composer(&mut self, from: Option<usize>, delta: isize) -> bool {
+        if self.pending.is_some() {
+            return false;
+        }
+        let mut moved =
+            from.is_some_and(|index| self.editor.move_to_display_index_preserving_history(index));
+        for _ in 0..delta.unsigned_abs() {
+            let step = if delta > 0 {
+                self.editor.move_up()
+            } else {
+                self.editor.move_down()
+            };
+            if !step {
+                break;
+            }
+            moved = true;
+        }
+        moved
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
@@ -18043,6 +18101,10 @@ impl AppState {
         if !self.active.contains_key(id) && shown_in_super_vibe(&block) {
             self.settle_web_search_run();
         }
+        if self.vibe_mode == VibeMode::Vibe && block.title.starts_with("Tool ·") {
+            // 실행 중에도 인자 JSON 없이 도구 이름만 보인다.
+            block.body.clear();
+        }
         if matches!(block.kind, BlockKind::Assistant) {
             // A provider can label the streaming item's phase late or not at all.
             // Treat every new assistant item as the next visible response boundary:
@@ -18174,6 +18236,10 @@ impl AppState {
                     return;
                 }
                 self.commit_turn_file_change(block);
+                return;
+            }
+            if self.vibe_mode == VibeMode::Vibe && block.title.starts_with("Tool ·") {
+                self.commit_vibe_tool(block);
                 return;
             }
             let assistant = matches!(block.kind, BlockKind::Assistant);
@@ -21446,6 +21512,23 @@ mod tests {
     use crate::terminal_width::with_devezcode_xterm_widths;
 
     #[test]
+    fn composer_wheel_moves_by_rows_and_stops_at_the_edges() {
+        let mut state = test_state();
+        state.editor.set_text("a\nb\nc\nd\ne");
+        // The text cursor is at the end; three rows up lands on "b".
+        assert!(state.scroll_composer(None, 3));
+        assert_eq!(state.editor.cursor(), 3);
+        assert!(state.scroll_composer(None, 3));
+        assert_eq!(state.editor.cursor(), 1);
+        assert!(!state.scroll_composer(None, 3), "the top row is not history");
+        // Scrolling down starts from the given row, then steps past it.
+        assert!(state.scroll_composer(Some(2), -1));
+        assert_eq!(state.editor.cursor(), 4);
+        assert!(state.scroll_composer(None, -9));
+        assert_eq!(state.editor.cursor(), 8);
+    }
+
+    #[test]
     fn legacy_vibe_settings_move_without_overwriting_current_choices() {
         let root = env::temp_dir().join(format!(
             "devez-vibe-config-migration-{}-{}",
@@ -24575,6 +24658,44 @@ mod tests {
         assert_eq!(
             titles,
             ["Web search · rust async", "Web search · rust channels"]
+        );
+    }
+
+    #[test]
+    fn vibe_counts_consecutive_same_tool_on_one_line() {
+        let mut state = test_state();
+        state.show_welcome = false;
+        state.apply_vibe_mode(VibeMode::Vibe);
+        state.shell_display_mode = ShellDisplayMode::Collapse;
+        state.set_turn_started("turn-1".to_owned());
+        let tool = |id: &str, name: &str| {
+            json!({
+                "id": id, "type": "dynamicToolCall", "tool": name,
+                "arguments": { "pattern": "x" },
+                "contentItems": [{ "type": "text", "text": "a" }]
+            })
+        };
+        let hidden = format!("… +{} lines", pretty_json(tool("", "").get("contentItems")).lines().count());
+        let rows = |blocks: Vec<Block>| {
+            blocks.into_iter().map(|block| (block.title, block.body)).collect::<Vec<_>>()
+        };
+
+        state.start_item(&tool("g1", "Grep"));
+        assert!(state.view().live_blocks[0].block.body.is_empty());
+        state.complete_item(&tool("g1", "Grep"));
+        let first = state.drain_committed();
+        assert_eq!(rows(first.clone()), [("Tool · Grep 1".to_owned(), hidden.clone())]);
+
+        state.complete_item(&tool("g2", "Grep"));
+        let second = state.drain_committed();
+        assert_eq!(second[0].id(), first[0].id());
+        assert_eq!(second[0].title, "Tool · Grep 2");
+
+        state.complete_item(&tool("r1", "Read"));
+        state.complete_item(&tool("g3", "Grep"));
+        assert_eq!(
+            rows(state.drain_committed()),
+            [("Tool · Read 1".to_owned(), hidden.clone()), ("Tool · Grep 1".to_owned(), hidden)]
         );
     }
 

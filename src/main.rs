@@ -909,6 +909,9 @@ async fn await_thread(
                             MouseClick::Composer(index) => {
                                 Action::Tick(state.move_composer_cursor(index))
                             }
+                            MouseClick::ComposerScroll(from, delta) => {
+                                Action::Tick(state.scroll_composer(from, delta))
+                            }
                             MouseClick::DiffSelection(text) => {
                                 Action::Tick(state.set_diff_reference(text))
                             }
@@ -2205,6 +2208,9 @@ async fn event_loop(
                             MouseClick::Composer(index) => {
                                 Action::Tick(input_state.move_composer_cursor(index))
                             }
+                            MouseClick::ComposerScroll(from, delta) => {
+                                Action::Tick(input_state.scroll_composer(from, delta))
+                            }
                             MouseClick::DiffSelection(text) => {
                                 Action::Tick(input_state.set_diff_reference(text))
                             }
@@ -2738,6 +2744,8 @@ enum MouseRequest {
 enum MouseClick {
     Pick(Pick),
     Composer(usize),
+    /// Wheel rows over a tall composer, from an optional start; positive moves up.
+    ComposerScroll(Option<usize>, isize),
     /// Text dragged out of the panel's patch, which the next prompt quotes.
     DiffSelection(String),
 }
@@ -2806,6 +2814,15 @@ fn renderer_mouse_action(
     match request {
         MouseRequest::ContextClick(column, row) => {
             context_click_action(renderer.pick_at(column, row), &mut std::io::stdout())
+        }
+        MouseRequest::Scroll(delta, column, row) if renderer.composer_scrolls_at(column, row) => {
+            // The window only moves down once the cursor passes its bottom row.
+            let from = if delta < 0 { renderer.composer_bottom_row_start() } else { None };
+            let cleared = renderer.clear_selection();
+            match on_click(MouseClick::ComposerScroll(from, delta)) {
+                Action::Tick(changed) => Action::Tick(changed || cleared),
+                action => action,
+            }
         }
         MouseRequest::Scroll(delta, column, row) => {
             Action::Tick(renderer.scroll_at(column, row, delta))
