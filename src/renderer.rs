@@ -674,6 +674,8 @@ pub struct View<'a> {
     pub plan_shimmer_phase: Option<f32>,
     /// The agent role selected in the composer, used for the plan shimmer colour.
     pub plan_agent: AgentMode,
+    /// A turn is running. Its start and end each repaint the whole screen.
+    pub busy: bool,
     pub editor: &'a Editor,
     /// The syllable the host's IME is still composing, drawn at the cursor and
     /// pushing the rest of the prompt along like the committed character will.
@@ -964,6 +966,8 @@ pub struct Renderer {
     /// a wide highlighted picker with transcript and composer rows in a single
     /// frame, so that transition must not reuse the picker's painted cells.
     question_overlay_open: bool,
+    /// Whether the last frame was painted during a running turn.
+    painted_busy: bool,
     theme: ThemeKind,
     history: Vec<Block>,
     /// Unwrapped originals for provider handoff and its durable sidecar. Display
@@ -1852,6 +1856,7 @@ impl Renderer {
             history_view_rows_anchor: None,
             history_view_start_anchor: None,
             question_overlay_open: false,
+            painted_busy: false,
             theme: selected_theme,
             history: Vec::new(),
             handoff_history: Vec::new(),
@@ -2197,6 +2202,16 @@ impl Renderer {
             self.painted_frame = None;
         }
         self.question_overlay_open = open;
+    }
+
+    /// The host can shift the whole screen a row without moving the cursor,
+    /// which the cell diff never notices. Painting every cell when a turn
+    /// starts or ends bounds how long such stale rows stay on screen.
+    fn observe_turn_boundary(&mut self, busy: bool) {
+        if self.mode == RenderMode::Fullscreen && self.painted_busy != busy {
+            self.painted_frame = None;
+        }
+        self.painted_busy = busy;
     }
 
     /// Places a previously sent prompt at the top of the fullscreen transcript,
@@ -3444,6 +3459,7 @@ impl Renderer {
         }
         set_chat_layout(view.chat_layout);
         self.observe_question_overlay(view.overlay.as_ref().map(|overlay| overlay.style));
+        self.observe_turn_boundary(view.busy);
         let response_collapse_changed = self.update_response_collapse(view.response_collapse);
         // The welcome masthead survives until the first plan. The first prompt
         // removes the release notes.
@@ -15731,6 +15747,7 @@ mod tests {
             plan_active: false,
             plan_shimmer_phase: None,
             plan_agent: AgentMode::Standard,
+            busy: false,
             editor,
             composer_preedit: "",
             composer_images: &[],
@@ -28344,6 +28361,19 @@ mod tests {
         renderer.painted_frame = Some(CellFrame::new(80, 24));
         renderer.observe_question_overlay(None);
         assert!(renderer.painted_frame.is_some());
+    }
+
+    #[test]
+    fn turn_start_and_end_each_discard_the_painted_frame_once() {
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        for busy in [true, false] {
+            renderer.painted_frame = Some(CellFrame::new(80, 24));
+            renderer.observe_turn_boundary(busy);
+            assert!(renderer.painted_frame.is_none(), "busy={busy} repaints whole");
+            renderer.painted_frame = Some(CellFrame::new(80, 24));
+            renderer.observe_turn_boundary(busy);
+            assert!(renderer.painted_frame.is_some(), "busy={busy} keeps the diff");
+        }
     }
 
     /// A two-column picker uses the same full-row target as every other picker.

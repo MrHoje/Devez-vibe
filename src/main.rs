@@ -1281,6 +1281,7 @@ async fn choose_startup_session(
                 plan_active: false,
                 plan_shimmer_phase: None,
                 plan_agent: agent::AgentMode::Standard,
+                busy: false,
                 editor: &editor,
                 composer_images: &[],
                 queued_prompts: Vec::new(),

@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Vibe 모드는 답변 사이에 부른 도구를 Grep, Read, PowerShell처럼 도구마다 한 줄로 모아 횟수와 줄 수만 늘리고, 파일 변경은 Update 한 줄, 생각은 마지막 요약 하나로 함께 모으며, `… +N lines`는 파일 변경 요약처럼 흐린 색으로 보입니다. 대화에 남던 Plan 블록은 Super Vibe처럼 표시하지 않습니다.",
+    "DevezCode에서 화면이 한 줄 밀려 상태줄이나 Working 줄이 두 벌로 남아도, 턴이 시작되거나 끝날 때 화면 전체를 다시 그려 바로잡습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "In Vibe mode, the tools called between answers are gathered one line per tool, like Grep, Read and PowerShell, raising only the call and line counts; file changes gather into one Update line and thinking into its latest summary, and `… +N lines` is dimmed like the file change summary. The Plan block no longer stays in the conversation, as in Super Vibe.",
+    "In DevezCode, when the screen shifts by a row and leaves a doubled status line or Working row, the whole screen is now redrawn as a turn starts or ends.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

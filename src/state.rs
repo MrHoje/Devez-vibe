@@ -8327,6 +8327,7 @@ impl AppState {
             plan_active: self.plan_is_active(),
             plan_shimmer_phase: self.plan_shimmer_phase(),
             plan_agent: self.active_turn_agent,
+            busy: self.busy,
             editor: &self.editor,
             composer_images: self.visible_composer_images(),
             queued_prompts: self.queued_prompts.iter().map(|queued| queued.display.clone()).collect(),
