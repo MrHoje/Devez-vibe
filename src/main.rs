@@ -2885,6 +2885,10 @@ fn renderer_mouse_action(
 /// picks belong to whoever painted the overlay.
 fn pick_action(state: &mut AppState, pick: Pick) -> Action {
     match pick {
+        Pick::VibeMode if state.is_viewing_subagent() => {
+            state.toggle_subagent_vibe_mode();
+            Action::Tick(true)
+        }
         Pick::VibeMode => {
             let (shell, diff) = state.cycle_vibe_mode();
             Action::PersistVibeDisplayModes {

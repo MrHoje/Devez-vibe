@@ -616,6 +616,8 @@ pub struct SubagentTranscript<'a> {
     /// 하단 줄과 같은 `이름 · 설명`을 웰컴 UI의 제목 자리에 세운다.
     pub name: &'a str,
     pub description: &'a str,
+    /// 모든 하위 에이전트가 함께 쓰는 Vibe(켜짐이면 접어서, 꺼짐이면 펼쳐서 그린다).
+    pub vibe_on: bool,
 }
 
 /// One page this session published as a claude.ai Artifact, listed under the
@@ -1006,7 +1008,7 @@ pub struct Renderer {
     expanded_tools: HashSet<u64>,
     /// 본문에 띄운 하위 에이전트 기록을 감싼 줄과, 그 줄을 만든 id·제목·판·폭·펼친 도구 수.
     subagent_view_lines: Option<Vec<PaintLine>>,
-    subagent_view_key: Option<(String, String, u64, u16, usize)>,
+    subagent_view_key: Option<(String, String, u64, u16, usize, bool)>,
     response_collapse: Option<(u64, f32)>,
     fold_progress_groups: bool,
     /// Wrapped transcript rows owned by folded progress records. Double-click
@@ -3723,6 +3725,7 @@ impl Renderer {
                 view.revision,
                 width,
                 self.expanded_tools.len(),
+                view.vibe_on,
             )
         });
         if key.as_ref().map(|key| &key.0) != self.subagent_view_key.as_ref().map(|key| &key.0) {
@@ -3735,10 +3738,13 @@ impl Renderer {
         if key == self.subagent_view_key {
             return;
         }
-        // 하위 에이전트 보기는 Vibe 모드와 무관하게 Vibe off(모두 펼침)로 그려 진행 중인 도구 줄이 보이게 한다.
+        // 하위 에이전트 보기는 슈퍼 바이브가 없어 진행 중인 도구 줄을 숨기지 않는다.
         let main_modes = (self.shell_display_mode, self.diff_display_mode);
-        (self.shell_display_mode, self.diff_display_mode) =
-            (ShellDisplayMode::Expand, DiffDisplayMode::Expand);
+        (self.shell_display_mode, self.diff_display_mode) = if view.is_some_and(|view| view.vibe_on) {
+            (ShellDisplayMode::Collapse, DiffDisplayMode::Collapse)
+        } else {
+            (ShellDisplayMode::Expand, DiffDisplayMode::Expand)
+        };
         self.subagent_view_lines = view.map(|view| {
             // 웰컴 UI의 `DEVEZ VIBE` 자리에 이름·설명을 두고, `What's New`가 서는 줄부터
             // 프롬프트가 시작되도록 경로 줄과 빈 줄 몫을 그대로 비운다.
@@ -21452,6 +21458,7 @@ mod tests {
                 blocks: &blocks,
                 name: "explore",
                 description: "Find auth code",
+                vibe_on: false,
             }),
             80,
         );
@@ -21484,19 +21491,26 @@ mod tests {
         assert!(lines[news_row..] == renderer.history_block_lines(&blocks[0], 80)[..]);
     }
 
-    /// 메인 대화가 슈퍼 바이브여도 하위 에이전트 보기는 Vibe off처럼 도구 줄을 모두 보인다.
+    /// 메인 대화가 슈퍼 바이브여도 하위 에이전트 보기는 자기 Vibe(켜짐/꺼짐)로 그리고 도구 줄을 숨기지 않는다.
     #[test]
-    fn the_subagent_view_ignores_the_vibe_mode() {
+    fn the_subagent_view_follows_its_own_vibe() {
         let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
         renderer.shell_display_mode = ShellDisplayMode::Hide;
         renderer.diff_display_mode = DiffDisplayMode::Hide;
-        let blocks = [Block::new(BlockKind::Tool, "Agent", "ok")];
-        renderer.update_subagent_view(
-            Some(&SubagentTranscript { id: "toolu_1", revision: 1, blocks: &blocks, name: "explore", description: "" }),
-            80,
-        );
-        let lines = renderer.subagent_view_lines.clone().expect("body lines");
-        assert!(lines.iter().any(|line| painted(line).contains("Agent")));
+        let (_, shell) = expanding_shell_replacement();
+        let blocks = [Block::new(BlockKind::Tool, "Agent", "ok"), shell];
+        let mut paint = |vibe_on| {
+            renderer.update_subagent_view(
+                Some(&SubagentTranscript { id: "toolu_1", revision: 1, blocks: &blocks, name: "explore", description: "", vibe_on }),
+                80,
+            );
+            renderer.subagent_view_lines.clone().expect("body lines").iter().map(painted).collect::<Vec<_>>()
+        };
+        let off = paint(false);
+        let on = paint(true);
+        assert!(off.iter().chain(&on).any(|line| line.contains("Agent")));
+        assert!(off.iter().any(|line| line.contains("output one")));
+        assert!(on.iter().any(|line| line.contains("▸ Shell")) && !on.iter().any(|line| line.contains("output one")));
         assert!(renderer.shell_display_mode == ShellDisplayMode::Hide);
         assert!(renderer.diff_display_mode == DiffDisplayMode::Hide);
     }
@@ -21939,7 +21953,7 @@ mod tests {
         };
 
         renderer.update_subagent_view(
-            Some(&SubagentTranscript { id: "toolu_1", revision: 1, blocks: &blocks, name: "explore", description: "Find auth code" }),
+            Some(&SubagentTranscript { id: "toolu_1", revision: 1, blocks: &blocks, name: "explore", description: "Find auth code", vibe_on: false }),
             60,
         );
         assert_eq!(renderer.scroll_back, 0);
@@ -21950,7 +21964,7 @@ mod tests {
         );
 
         renderer.update_subagent_view(
-            Some(&SubagentTranscript { id: "toolu_1", revision: 1, blocks: &[], name: "explore", description: "Find auth code" }),
+            Some(&SubagentTranscript { id: "toolu_1", revision: 1, blocks: &[], name: "explore", description: "Find auth code", vibe_on: false }),
             60,
         );
         assert!(shown(&renderer));

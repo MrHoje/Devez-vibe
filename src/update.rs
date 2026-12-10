@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "DevezCode에서 화면이 한 줄 밀려 상태줄이나 Working 줄이 두 벌로 남아도, 턴이 시작되거나 끝날 때 화면 전체를 다시 그려 바로잡습니다.",
+    "하위 에이전트 보기는 Vibe 켜짐/꺼짐 두 단계만 쓰고, 그 설정은 메인과 따로 저장되어 모든 하위 에이전트에 함께 적용됩니다. 직접 바꾸기 전에는 메인이 꺼짐일 때만 꺼짐으로 보입니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "In DevezCode, when the screen shifts by a row and leaves a doubled status line or Working row, the whole screen is now redrawn as a turn starts or ends.",
+    "The subagent view now offers only Vibe On and Off, saved separately from the main conversation and shared by every subagent. Until you change it, it shows Off only when the main conversation is Off.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
