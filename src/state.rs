@@ -714,6 +714,15 @@ fn is_slash_command_name(name: &str) -> bool {
             .any(|command| command.name[1..].eq_ignore_ascii_case(name))
 }
 
+/// 폰 목록 한 줄에 쓸 만큼만 남긴다. 스킬 설명은 여러 줄 문단일 수 있다.
+fn clip_mobile_text(text: &str, chars: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(chars) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line,
+    }
+}
+
 /// At most this many credits are listed before the rest are summarised.
 const CREDIT_LIST_LIMIT: usize = 4;
 
@@ -10254,6 +10263,16 @@ impl AppState {
                 "used": self.context_tokens,
                 "window": window,
             })),
+            // 폰 입력칸은 글자를 다 쓴 뒤에야 보내 `/` 메뉴가 뜨지 않는다. 같은 목록을 넘겨 폰이 직접 띄우게 한다.
+            "commands": self.available_slash_commands().map(|command| json!({
+                "name": command.name,
+                "description": command.description(),
+                "argument": command.takes_argument,
+            })).collect::<Vec<_>>(),
+            "skills": self.slash_menu_skills("").into_iter().map(|skill| json!({
+                "name": skill.name,
+                "description": clip_mobile_text(&skill.description, 160),
+            })).collect::<Vec<_>>(),
         })
     }
 
@@ -10285,10 +10304,20 @@ impl AppState {
                 "options": choices.iter().map(|choice| json!({ "label": choice.label })).collect::<Vec<_>>(),
                 "confirming": confirming.then_some(*selected),
             })),
-            PendingInteraction::McpForm(_)
-            | PendingInteraction::McpApproval(_)
-            | PendingInteraction::McpUrl { .. } => Some(json!({ "kind": "terminal" })),
-            _ => None,
+            // 그 밖에 터미널에 열린 창(모델·테마 고르기, 사용량, 로그인, MCP 양식 등)은 폰에서 고를 수 없다.
+            // 창 제목과 닫을 수 있는지만 알려, 폰이 '터미널에서 보기'와 '닫기'(Esc)를 내밀게 한다.
+            pending => {
+                let view = self.overlay_view();
+                let mcp = matches!(
+                    pending,
+                    PendingInteraction::McpForm(_) | PendingInteraction::McpApproval(_) | PendingInteraction::McpUrl { .. }
+                );
+                (mcp || view.is_some()).then(|| json!({
+                    "kind": "terminal",
+                    "title": view.as_ref().map(|view| view.title.clone()).unwrap_or_default(),
+                    "closable": view.as_ref().is_some_and(|view| view.closable),
+                }))
+            }
         }
     }
 
@@ -15743,19 +15772,25 @@ impl AppState {
         if !text.starts_with('/') || text.chars().any(char::is_whitespace) {
             return Vec::new();
         }
+        self.available_slash_commands()
+            .filter(|command| command.name.starts_with(&text))
+            .collect()
+    }
+
+    /// Commands the current provider and model reach. The `/` menu narrows
+    /// these by what is typed; the phone lists them whole.
+    fn available_slash_commands(&self) -> impl Iterator<Item = &'static SlashCommand> + '_ {
         let provider = self.selected_provider();
         SLASH_COMMANDS
             .iter()
             .filter(|command| crate::open_code::PROVIDER_ENABLED || command.name != "/connect")
-            .filter(|command| command.supports(provider))
+            .filter(move |command| command.supports(provider))
             .filter(|command| {
                 command.name != "/effort"
                     || self
                         .selected_model()
                         .is_some_and(|model| !model.efforts.is_empty())
             })
-            .filter(|command| command.name.starts_with(&text))
-            .collect()
     }
 
     /// Enabled skills listed under the commands, as Claude Code's `/` menu does.
@@ -15768,6 +15803,11 @@ impl AppState {
         if text.chars().any(char::is_whitespace) {
             return Vec::new();
         }
+        self.slash_menu_skills(query)
+    }
+
+    /// Enabled skills whose names start with `query`, as the `/` menu lists them.
+    fn slash_menu_skills(&self, query: &str) -> Vec<&SkillBinding> {
         let query = query.to_ascii_lowercase();
         let mut skills = self
             .skills
@@ -21844,6 +21884,47 @@ mod tests {
         assert_eq!(state.mobile_settings()["context"], json!({ "used": 240_512, "window": 1_000_000 }));
         state.context_window = Some(0);
         assert!(state.mobile_settings()["context"].is_null());
+    }
+
+    /// 폰은 `/` 메뉴를 직접 띄우므로, 지금 provider에서 쓰는 명령과 켜진 스킬 목록을 설정 묶음에 함께 받는다.
+    #[test]
+    fn mobile_settings_list_commands_and_enabled_skills() {
+        let mut state = test_state();
+        state.update_skills(&json!({
+            "data": [{
+                "cwd": "cwd",
+                "errors": [],
+                "skills": [
+                    { "name": "review", "path": "C:/skills/review/SKILL.md", "enabled": true, "scope": "user",
+                      "description": format!("Review\n  changes {}", "x".repeat(200)) },
+                    { "name": "off", "path": "C:/skills/off/SKILL.md", "description": "Off", "enabled": false, "scope": "user" }
+                ]
+            }]
+        }));
+        let settings = state.mobile_settings();
+        let commands = settings["commands"].as_array().unwrap();
+        let find = |name: &str| commands.iter().find(|command| command["name"] == name).cloned();
+        assert_eq!(find("/model").unwrap()["argument"], true);
+        assert_eq!(find("/compact").unwrap()["argument"], false);
+        assert!(!find("/compact").unwrap()["description"].as_str().unwrap().is_empty());
+        let skills = settings["skills"].as_array().unwrap();
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0]["name"], "review");
+        let description = skills[0]["description"].as_str().unwrap();
+        assert!(description.starts_with("Review changes x") && description.ends_with('…'));
+        assert_eq!(description.chars().count(), 161);
+    }
+
+    /// 터미널에 고르는 창이 열리면 폰에는 그 제목과 닫을 수 있는지만 알린다.
+    #[test]
+    fn mobile_question_names_a_terminal_only_picker() {
+        let mut state = test_state();
+        assert!(state.mobile_question().is_none());
+        state.run_command("/model");
+        let question = state.mobile_question().expect("모델 고르기 창");
+        assert_eq!(question["kind"], "terminal");
+        assert!(!question["title"].as_str().unwrap().is_empty());
+        assert_eq!(question["closable"], true);
     }
 
     #[test]

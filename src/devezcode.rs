@@ -502,12 +502,13 @@ fn chat_item(block: &Block) -> Option<Value> {
         BlockKind::Tool => "tool",
         BlockKind::FileChange => "file",
         BlockKind::Warning | BlockKind::Error => "error",
+        // 명령 결과 알림(사용량, 세션 정보, 컨텍스트 압축 등). 빼면 폰에서 보낸 명령이 아무 일도 없던 것처럼 보인다.
+        BlockKind::System => "system",
         BlockKind::Welcome
         | BlockKind::Update
         | BlockKind::PeerResponse
         | BlockKind::Reasoning
-        | BlockKind::ModelChange
-        | BlockKind::System => return None,
+        | BlockKind::ModelChange => return None,
     };
     let mut item = json!({
         "id": block.id(),
@@ -644,8 +645,11 @@ mod tests {
         merge_chat(&mut items, &Block::new(BlockKind::Reasoning, "", "생각"));
         merge_chat(&mut items, &Block::progress_group(vec![tool.clone(), note.clone()]));
         merge_chat(&mut items, &Block::new(BlockKind::Assistant, "", "답"));
+        merge_chat(&mut items, &Block::new(BlockKind::Welcome, "", "환영"));
+        // 명령 결과 알림은 폰에 남겨 보낸 명령이 무슨 일을 했는지 보이게 한다.
+        merge_chat(&mut items, &Block::new(BlockKind::System, "Usage", "5h 40%"));
         let kinds: Vec<&str> = items.iter().map(|(_, item)| item["kind"].as_str().unwrap()).collect();
-        assert_eq!(kinds, ["user", "progress", "assistant"]);
+        assert_eq!(kinds, ["user", "progress", "assistant", "system"]);
         assert_eq!(items[1].1["children"].as_array().unwrap().len(), 2);
         assert!(clip(&"가".repeat(CHAT_TEXT_CHARS + 5)).ends_with('…'));
     }
