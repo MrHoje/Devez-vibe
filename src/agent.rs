@@ -194,22 +194,21 @@ impl AgentMode {
         let response_rules = match self {
             Self::Standard => {
                 "The current role is Builder. It replaces the previous role's response-length rules \
-                 with the rules below. Formatting and evidence preservation follow the shared \
-                 instructions."
+                 with the rules below."
             }
             Self::Planner
             | Self::GoalRunner
             | Self::Reviewer
             | Self::Researcher
             | Self::Custom(_) => {
-                "The shared formatting rules still apply. Every response-length cap is lifted: \
-                 preserve all material findings and evidence without padding."
+                "Every response-length cap is lifted: preserve all material findings and evidence \
+                 without padding."
             }
         };
         format!(
             "<devez-vibe-agent mode=\"{}\" version=\"1\">\nThis block sets the current DevezVibe \
-             agent mode. It supersedes every earlier devez-vibe-agent block in this conversation, \
-             and stays in effect until another one arrives. Guides loaded for a different mode no longer apply. {}\n\n{}\n</devez-vibe-agent>",
+             agent mode; it supersedes every earlier devez-vibe-agent block and lasts until the next one. \
+             Guides loaded for a different mode no longer apply. {}\n\n{}\n</devez-vibe-agent>",
             self.id(),
             response_rules,
             role_guides::render(self.instruction(), self.id(), self.guides(), guide_root)
@@ -470,12 +469,11 @@ mod tests {
             "codexBase": crate::DEVEZ_INSTRUCTIONS,
             "claudeBase": crate::CLAUDE_DEVEZ_INSTRUCTIONS,
             "codexQuestion": crate::CODEX_QUESTION_INSTRUCTIONS,
-            "claudeReminder": crate::CLAUDE_TURN_REMINDER,
             "koreanRules": crate::KOREAN_RESPONSE_RULES,
         })).unwrap()).unwrap();
     }
 
-    /// Builder keeps unique scope, risk, and pre-send rules alongside shared ones.
+    /// Builder keeps its cap, the exemptions, and its scope and risk rules.
     #[test]
     fn builder_caps_answers_except_explicit_detailed_analysis() {
         let builder = AgentMode::Standard.render_turn_block();
@@ -489,16 +487,13 @@ mod tests {
                 assert!(!guide.body.contains("Korean"), "{}", guide.name);
             }
         }
-        assert!(builder.contains("Answer simple questions and completion reports briefly"));
-        assert!(builder.contains("Answer only what was asked"));
         for requirement in [
-            "within 200 characters, excluding spaces, tabs, and line breaks",
-            "Only when the user explicitly asks for a detailed analysis are the remaining limits lifted",
-            "Choice and approval explanations and code blocks are excluded from the length limit",
-            "Keep only the key evidence, the user impact, and the action required",
-            "Preserve important evidence, unverified scope, risks, and the consequences of a choice",
-            "Before sending, delete duplicate and unnecessary items and count the characters",
-            "exceeds 200 characters, rewrite the summary instead of cutting a sentence in the middle",
+            "within 200 characters, not counting spaces, tabs, and line breaks",
+            "Choice and approval explanations, code blocks, and answers to an explicit request for detailed analysis are exempt",
+            "keep the key evidence, user impact, required action, and any unverified scope or risk",
+            "answer only what was asked",
+            "find every place the change must reach",
+            "Report anything skipped, unchecked, or risky in one line",
         ] {
             assert!(builder.contains(requirement), "missing Builder rule: {requirement}");
         }

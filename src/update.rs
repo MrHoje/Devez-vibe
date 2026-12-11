@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "사소한 오류를 수정했습니다.",
+    "DevezVibe가 매 메시지에 붙이던 지침을 절반가량 줄여, 긴 대화에서 컨텍스트를 덜 쓰고 간단한 작업에는 작업 목록을 덜 만듭니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Minor bug fixes.",
+    "DevezVibe now adds about half as much instruction text to each message, so long conversations use less context and simple tasks create fewer task lists.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

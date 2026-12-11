@@ -2834,7 +2834,6 @@ fn prepare_codex_turn_context(params: &mut Value) {
     };
     context.remove("devez-vibe-rules");
     context.remove("claude-devez-vibe-rules");
-    context.remove("claude-devez-vibe-reminder");
     context.remove("devez-vibe-mode");
 }
 
@@ -2896,13 +2895,6 @@ fn combined_turn_instructions(params: &Value, runtime: RuntimeKind) -> Option<St
                 .and_then(Value::as_str)
         })
         .flatten();
-    let claude_reminder = (runtime == RuntimeKind::Claude)
-        .then(|| {
-            params
-                .pointer("/additionalContext/claude-devez-vibe-reminder/value")
-                .and_then(Value::as_str)
-        })
-        .flatten();
     // Every runtime needs the role; otherwise the status line would claim a
     // role the session is not in.
     let agent = params
@@ -2922,7 +2914,6 @@ fn combined_turn_instructions(params: &Value, runtime: RuntimeKind) -> Option<St
             .and_then(Value::as_str),
         knowledge,
         agent,
-        claude_reminder,
         language,
     ]
     .into_iter()
@@ -4145,8 +4136,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
             "additionalContext": {
                 "devez-vibe-rules": { "value": "codex rules", "kind": "application" },
                 "claude-devez-vibe-rules": { "value": "claude rules", "kind": "application" },
-                "devez-vibe-mode": { "value": "super vibe", "kind": "application" },
-                "claude-devez-vibe-reminder": { "value": "claude reminder", "kind": "application" }
+                "devez-vibe-mode": { "value": "super vibe", "kind": "application" }
             }
         });
         insert_handoff_context(&mut params, "history");
@@ -4154,7 +4144,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         // Ignore the legacy mode notice; preserve handoff and provider rules.
         assert_eq!(
             combined_turn_instructions(&params, RuntimeKind::Claude).as_deref(),
-            Some("history\n\nclaude reminder")
+            Some("history")
         );
         assert_eq!(
             combined_turn_instructions(&params, RuntimeKind::Codex).as_deref(),
@@ -4174,15 +4164,14 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
                 "devez-vibe-rules": { "value": "codex rules", "kind": "application" },
                 "claude-devez-vibe-rules": { "value": "claude rules", "kind": "application" },
                 "devez-vibe-mode": { "value": "super vibe", "kind": "application" },
-                "claude-devez-vibe-reminder": { "value": "claude reminder", "kind": "application" },
                 "devez-vibe-agent": { "value": "planner block", "kind": "application" }
             }
         });
 
-        // The role sits after the handoff slot and before the output reminder.
+        // The role sits after the handoff slot; the shared rules stay out of the turn.
         assert_eq!(
             combined_turn_instructions(&params, RuntimeKind::Claude).as_deref(),
-            Some("planner block\n\nclaude reminder")
+            Some("planner block")
         );
         assert_eq!(
             combined_turn_instructions(&params, RuntimeKind::Codex).as_deref(),
@@ -4222,9 +4211,9 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
                         "{} / {}", runtime.label(), role.id(),
                     );
                     if role == crate::agent::AgentMode::Standard {
-                        assert!(outgoing.contains("excluding spaces, tabs, and line breaks"));
-                        assert!(outgoing.contains("Only when the user explicitly asks for a detailed analysis"));
-                        assert!(outgoing.contains("Choice and approval explanations and code blocks are excluded"));
+                        assert!(outgoing.contains("not counting spaces, tabs, and line breaks"));
+                        assert!(outgoing.contains("an explicit request for detailed analysis"));
+                        assert!(outgoing.contains("Choice and approval explanations, code blocks"));
                         assert!(!outgoing.contains("선택·승인 설명과 코드 블록도 포함"));
                         assert!(!outgoing.contains("선택·승인 답변은 제한하지 않는다"));
                         assert!(!outgoing.contains("선택·승인은 분량 제한 없이"));
@@ -4329,7 +4318,6 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
             "additionalContext": {
                 "devez-vibe-rules": { "value": "full rules", "kind": "application" },
                 "claude-devez-vibe-rules": { "value": "claude full rules", "kind": "application" },
-                "claude-devez-vibe-reminder": { "value": "claude reminder", "kind": "application" },
                 "devez-vibe-mode": { "value": "mode", "kind": "application" }
             }
         });
@@ -4346,11 +4334,6 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         assert!(
             params
                 .pointer("/additionalContext/claude-devez-vibe-rules")
-                .is_none()
-        );
-        assert!(
-            params
-                .pointer("/additionalContext/claude-devez-vibe-reminder")
                 .is_none()
         );
         assert_eq!(

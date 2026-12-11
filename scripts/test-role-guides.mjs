@@ -257,7 +257,7 @@ async function sendTurn(c, provider, sessionId, model, role, block, prompt) {
   if (provider === "codex") {
     await c.rpc("turn/start", { threadId: sessionId, model, effort: "high", input: [{ type: "text", text: prompt }], additionalContext: { "devez-vibe-agent": { value: block, kind: "application" } }, collaborationMode: { mode: "default", settings: { model, reasoning_effort: "high", developer_instructions: fixtures.codexQuestion } } });
   } else {
-    await c.rpc("session/prompt", { sessionId, model, effort: "high", permissionMode: "auto", input: [{ type: "text", text: prompt }], handoffContext: block + "\n\n" + fixtures.claudeReminder, toolPolicy: fixtures.roles[role].toolPolicy });
+    await c.rpc("session/prompt", { sessionId, model, effort: "high", permissionMode: "auto", input: [{ type: "text", text: prompt }], handoffContext: block, toolPolicy: fixtures.roles[role].toolPolicy });
   }
 }
 
