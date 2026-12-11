@@ -10229,6 +10229,41 @@ impl AppState {
         )
     }
 
+    /// 휴대폰 대화 보기가 그릴 지금의 질문이나 승인. 답은 화면과 같은 숫자 키로 돌아온다.
+    /// MCP 양식처럼 버튼으로 옮기지 않은 대기는 터미널에서 답하라고만 알린다.
+    pub fn mobile_question(&self) -> Option<Value> {
+        match self.pending.as_ref()? {
+            PendingInteraction::UserInput { questions, current, selected, answers, .. } => {
+                let question = &questions[*current];
+                Some(json!({
+                    "kind": "question",
+                    "header": question.header,
+                    "text": question.question,
+                    "options": question.options.iter()
+                        .map(|option| json!({ "label": option.label, "description": option.description }))
+                        .collect::<Vec<_>>(),
+                    "multi": question.multi_select,
+                    "other": question.allow_other,
+                    "typing": user_input_text_focused(question, *selected),
+                    "chosen": answers.get(&question.id),
+                    "index": current,
+                    "count": questions.len(),
+                }))
+            }
+            PendingInteraction::Approval { title, detail, choices, selected, confirming, .. } => Some(json!({
+                "kind": "approval",
+                "text": title,
+                "detail": detail,
+                "options": choices.iter().map(|choice| json!({ "label": choice.label })).collect::<Vec<_>>(),
+                "confirming": confirming.then_some(*selected),
+            })),
+            PendingInteraction::McpForm(_)
+            | PendingInteraction::McpApproval(_)
+            | PendingInteraction::McpUrl { .. } => Some(json!({ "kind": "terminal" })),
+            _ => None,
+        }
+    }
+
     pub(crate) fn rex_activity(&self) -> RexActivity {
         match self.pending {
             Some(PendingInteraction::Approval { .. } | PendingInteraction::McpApproval(_)) => {

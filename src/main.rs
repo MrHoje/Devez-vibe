@@ -1674,9 +1674,17 @@ fn draw_conversations(
     renderer.remove_split_history_blocks(&btw_discarded);
     let main_committed = main.drain_committed();
     let btw_committed = btw.drain_committed();
+    let main_view = main.view();
+    devezcode::publish_chat(
+        &main_committed,
+        &main_discarded,
+        &main_view.live_blocks,
+        main.mobile_question(),
+        main.host_busy(),
+    );
     let result = renderer.render_split(
         &main_committed,
-        main.view(),
+        main_view,
         &btw_committed,
         btw.view(),
         focus,
@@ -7716,6 +7724,13 @@ fn draw(state: &mut AppState, renderer: &mut Renderer) -> Result<()> {
     renderer.remove_history_blocks(&discarded_prompt_ids)?;
     let committed = state.drain_committed();
     let view = state.view();
+    devezcode::publish_chat(
+        &committed,
+        &discarded_prompt_ids,
+        &view.live_blocks,
+        state.mobile_question(),
+        state.host_busy(),
+    );
     let view_elapsed = draw_started.elapsed();
     let live_blocks = view.live_blocks.len();
     let live_bytes = view

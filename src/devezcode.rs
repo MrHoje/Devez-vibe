@@ -10,14 +10,17 @@
 //! Outside DevezCode the variable is absent and every function here is a no-op:
 //! a plain `dvz` in a plain terminal writes nothing.
 
+use crate::renderer::{AssistantPhase, Block, BlockKind, LiveBlockView};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     env, fs,
     fs::OpenOptions,
     io::Write,
     path::PathBuf,
     process,
     sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 /// The vocabulary DevezCode's watchers expect. `busy` is read as "running or
@@ -37,6 +40,12 @@ const READY: &str = "ready";
 /// Korean prompt is never split mid-glyph.
 const SUMMARY_CHARS: usize = 200;
 
+/// 휴대폰 대화 보기에 넘기는 최근 블록 수와 블록 하나의 글자 수 상한.
+const CHAT_ITEMS: usize = 80;
+const CHAT_TEXT_CHARS: usize = 12_000;
+/// 흐르는 답만 바뀐 프레임은 이 간격으로만 쓴다. 확정된 블록과 질문은 바로 쓴다.
+const CHAT_LIVE_INTERVAL: Duration = Duration::from_millis(250);
+
 static REPORTER: Mutex<Option<Reporter>> = Mutex::new(None);
 
 struct Reporter {
@@ -49,6 +58,18 @@ struct Reporter {
     session: String,
     activity: Activity,
     waiting: bool,
+    chat: Chat,
+}
+
+/// 화면에 넘긴 블록은 상태에 남지 않으므로 휴대폰 대화 보기용으로 여기 모은다.
+#[derive(Default)]
+struct Chat {
+    items: Vec<(u64, Value)>,
+    live: Vec<Value>,
+    question: Option<Value>,
+    busy: bool,
+    dirty: bool,
+    written_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -112,6 +133,7 @@ pub fn init() {
         session: String::new(),
         activity: Activity::Idle,
         waiting: false,
+        chat: Chat::default(),
     };
     // A previous run that was killed mid-turn leaves `running` behind, and the
     // spinner would spin from the first frame of this one.
@@ -150,6 +172,18 @@ fn open_url_osc(url: &str) -> Option<String> {
 /// from every frame; cheap when nothing changed.
 pub fn sync(thread_id: &str, busy: bool, compacting: bool, loading: bool, waiting: bool) {
     with(|reporter| reporter.sync(thread_id, busy, compacting, loading, waiting));
+}
+
+/// 휴대폰 대화 보기가 읽는 최근 대화와 지금의 질문을 `chat/<room>.txt`에 JSON으로 쓴다.
+/// 화면을 그리기 전에 불러, DevezCode가 화면 변화를 보고 읽을 때 이미 새 내용이 있게 한다.
+pub fn publish_chat(
+    committed: &[Block],
+    discarded: &[u64],
+    live: &[LiveBlockView],
+    question: Option<Value>,
+    busy: bool,
+) {
+    with(|reporter| reporter.publish_chat(committed, discarded, live, question, busy));
 }
 
 /// Records the prompt that was just sent, which DevezCode shows in the session
@@ -313,6 +347,54 @@ impl Reporter {
         if self.waiting != waiting && self.write("waiting", if waiting { WAITING } else { READY }) {
             self.waiting = waiting;
         }
+        // 간격 때문에 미룬 흐르는 답을 틱에서 마저 쓴다.
+        self.flush_chat(false);
+    }
+
+    fn publish_chat(
+        &mut self,
+        committed: &[Block],
+        discarded: &[u64],
+        live: &[LiveBlockView],
+        question: Option<Value>,
+        busy: bool,
+    ) {
+        self.chat.items.retain(|(id, _)| !discarded.contains(id));
+        for block in committed {
+            merge_chat(&mut self.chat.items, block);
+        }
+        let overflow = self.chat.items.len().saturating_sub(CHAT_ITEMS);
+        self.chat.items.drain(..overflow);
+        let live: Vec<Value> = live.iter().filter_map(|live| chat_item(live.block)).collect();
+        let settled = !committed.is_empty()
+            || !discarded.is_empty()
+            || question != self.chat.question
+            || busy != self.chat.busy;
+        self.chat.dirty |= settled || live != self.chat.live;
+        self.chat.live = live;
+        self.chat.question = question;
+        self.chat.busy = busy;
+        self.flush_chat(settled);
+    }
+
+    fn flush_chat(&mut self, now: bool) {
+        if !self.chat.dirty
+            || (!now && self.chat.written_at.is_some_and(|at| at.elapsed() < CHAT_LIVE_INTERVAL))
+        {
+            return;
+        }
+        let items: Vec<&Value> = self.chat.items.iter().map(|(_, item)| item).collect();
+        let chat = json!({
+            "v": 1,
+            "busy": self.chat.busy,
+            "items": items,
+            "live": self.chat.live,
+            "question": self.chat.question,
+        });
+        if self.write("chat", &chat.to_string()) {
+            self.chat.dirty = false;
+            self.chat.written_at = Some(Instant::now());
+        }
     }
 
     fn write(&self, kind: &str, value: &str) -> bool {
@@ -337,6 +419,67 @@ impl Reporter {
             return false;
         }
         true
+    }
+}
+
+/// 렌더러의 기록 병합과 같은 규칙으로 넣는다. 같은 id는 바꾸고, 진행 묶음은 이미 넘긴
+/// 자식들의 첫 자리에 접어 넣는다.
+fn merge_chat(items: &mut Vec<(u64, Value)>, block: &Block) {
+    let Some(item) = chat_item(block) else {
+        return;
+    };
+    let ids: HashSet<u64> = std::iter::once(block.id())
+        .chain(block.children().iter().map(Block::id))
+        .collect();
+    match items.iter().position(|(id, _)| ids.contains(id)) {
+        Some(at) => {
+            items.retain(|(id, _)| !ids.contains(id));
+            items.insert(at.min(items.len()), (block.id(), item));
+        }
+        None => items.push((block.id(), item)),
+    }
+}
+
+/// 휴대폰 대화 보기가 그릴 블록 하나. 생각, 환영, 모델 바뀜 같은 화면 장식은 뺀다.
+fn chat_item(block: &Block) -> Option<Value> {
+    let kind = match block.kind {
+        BlockKind::User => "user",
+        BlockKind::Assistant => "assistant",
+        BlockKind::ProgressGroup => "progress",
+        BlockKind::Plan => "plan",
+        BlockKind::Tool => "tool",
+        BlockKind::FileChange => "file",
+        BlockKind::Warning | BlockKind::Error => "error",
+        BlockKind::Welcome
+        | BlockKind::Update
+        | BlockKind::PeerResponse
+        | BlockKind::Reasoning
+        | BlockKind::ModelChange
+        | BlockKind::System => return None,
+    };
+    let mut item = json!({
+        "id": block.id(),
+        "kind": kind,
+        "title": clip(&block.title),
+        "body": clip(&block.body),
+    });
+    if block.assistant_phase() == AssistantPhase::Commentary {
+        item["commentary"] = json!(true);
+    }
+    if let Some(duration) = block.response_duration() {
+        item["ms"] = json!(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+    }
+    let children: Vec<Value> = block.children().iter().filter_map(chat_item).collect();
+    if !children.is_empty() {
+        item["children"] = Value::Array(children);
+    }
+    Some(item)
+}
+
+fn clip(text: &str) -> String {
+    match text.char_indices().nth(CHAT_TEXT_CHARS) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
     }
 }
 
@@ -430,6 +573,23 @@ mod tests {
     }
 
     #[test]
+    fn chat_folds_progress_children_in_place_and_skips_decoration() {
+        let tool = Block::new(BlockKind::Tool, "Bash", "ls");
+        let note = Block::new(BlockKind::Assistant, "", "보는 중");
+        let mut items = Vec::new();
+        merge_chat(&mut items, &Block::new(BlockKind::User, "", "질문"));
+        merge_chat(&mut items, &tool);
+        merge_chat(&mut items, &note);
+        merge_chat(&mut items, &Block::new(BlockKind::Reasoning, "", "생각"));
+        merge_chat(&mut items, &Block::progress_group(vec![tool.clone(), note.clone()]));
+        merge_chat(&mut items, &Block::new(BlockKind::Assistant, "", "답"));
+        let kinds: Vec<&str> = items.iter().map(|(_, item)| item["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["user", "progress", "assistant"]);
+        assert_eq!(items[1].1["children"].as_array().unwrap().len(), 2);
+        assert!(clip(&"가".repeat(CHAT_TEXT_CHARS + 5)).ends_with('…'));
+    }
+
+    #[test]
     fn summary_takes_the_first_real_line() {
         assert_eq!(summarize("\n\n  빌드 고쳐줘  \n다음 줄"), "빌드 고쳐줘");
         assert_eq!(summarize("   "), "");
@@ -489,6 +649,7 @@ mod tests {
                     session: String::new(),
                     activity: Activity::Idle,
                     waiting: false,
+                    chat: Chat::default(),
                 };
                 assert!(reporter.write("busy", IDLE));
                 assert!(reporter.write("waiting", READY));
@@ -584,6 +745,37 @@ mod tests {
                 fs::remove_dir_all(base).unwrap();
             }
         }
+    }
+
+    /// 휴대폰은 질문의 선택지를 받아 그리고, 고른 줄의 번호 키로 답한다.
+    #[test]
+    fn mobile_question_lists_options_and_a_number_key_answers_it() {
+        use crate::state::{Action, AppState};
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let mut state = AppState::new(
+            "main-thread".into(),
+            "cwd".into(),
+            "account".into(),
+            Vec::new(),
+            "gpt-6-astra",
+            None,
+        );
+        assert_eq!(state.mobile_question(), None);
+        state.begin_server_request(json!(41), "item/tool/requestUserInput", &json!({
+            "questions": [{"id": "q", "header": "범위", "question": "어디까지 할까요?",
+                "options": [{"label": "나 안", "description": "파일"}, {"label": "다 안", "description": "직접"}]}]
+        }));
+        let question = state.mobile_question().expect("질문 대기");
+        assert_eq!(question["kind"], "question");
+        assert_eq!(question["header"], "범위");
+        assert_eq!(question["options"][1]["label"], "다 안");
+        assert_eq!(question["typing"], false);
+        match state.handle_key(KeyEvent::from(KeyCode::Char('2'))) {
+            Action::RpcResponse { result, .. } => assert!(result.to_string().contains("다 안")),
+            _ => panic!("번호 키가 답을 보내지 않음"),
+        }
+        assert_eq!(state.mobile_question(), None);
     }
 
     #[test]
@@ -711,6 +903,7 @@ mod tests {
             session: String::new(),
             activity: Activity::Idle,
             waiting: false,
+            chat: Chat::default(),
         };
         // A directory at each destination makes the atomic rename fail.
         for kind in ["sessions", "busy", "waiting"] {
@@ -765,6 +958,7 @@ mod tests {
             session: "main-thread".to_owned(),
             activity: Activity::Idle,
             waiting: false,
+            chat: Chat::default(),
         };
         assert!(reporter.write("busy", IDLE));
         let path = base.join("busy").join(format!("{room}.txt"));
