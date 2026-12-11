@@ -10249,6 +10249,11 @@ impl AppState {
             "vibe": self.vibe_mode.arg(),
             "agent": self.agent_mode.id(),
             "agents": agents,
+            // 폰 상태 줄도 터미널 상태 줄의 ctx와 같은 값을 쓴다. 창 크기를 모르면 null이라 폰이 숨긴다.
+            "context": self.context_window.filter(|window| *window > 0).map(|window| json!({
+                "used": self.context_tokens,
+                "window": window,
+            })),
         })
     }
 
@@ -21826,6 +21831,19 @@ mod tests {
         assert_eq!(state.editor.cursor(), 4);
         assert!(state.scroll_composer(None, -9));
         assert_eq!(state.editor.cursor(), 8);
+    }
+
+    /// 폰 상태 줄의 컨텍스트는 터미널 ctx와 같은 사용량·창 크기이고, 창 크기를 모르면 비운다.
+    #[test]
+    fn mobile_settings_carry_the_status_line_context() {
+        let mut state = test_state();
+        state.context_window = None;
+        assert!(state.mobile_settings()["context"].is_null());
+        state.context_tokens = 240_512;
+        state.context_window = Some(1_000_000);
+        assert_eq!(state.mobile_settings()["context"], json!({ "used": 240_512, "window": 1_000_000 }));
+        state.context_window = Some(0);
+        assert!(state.mobile_settings()["context"].is_null());
     }
 
     #[test]
