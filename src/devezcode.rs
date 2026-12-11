@@ -45,8 +45,9 @@ const CHAT_ITEMS: usize = 80;
 const CHAT_TEXT_CHARS: usize = 12_000;
 /// 흐르는 답만 바뀐 프레임은 이 간격으로만 쓴다. 확정된 블록과 질문은 바로 쓴다.
 const CHAT_LIVE_INTERVAL: Duration = Duration::from_millis(250);
-/// 휴대폰 설정 시트가 보낼 수 있는 명령. DevezCode가 넘긴 파일의 다른 줄은 버린다.
-const PHONE_COMMANDS: [&str; 6] = ["/provider", "/model", "/effort", "/ultracode", "/vibemode", "/agent"];
+/// 휴대폰이 보낼 수 있는 설정 명령과 백그라운드 작업 멈추기. DevezCode가 넘긴 파일의 다른 줄은 버린다.
+const PHONE_COMMANDS: [&str; 7] =
+    ["/provider", "/model", "/effort", "/ultracode", "/vibemode", "/agent", "/stop-task"];
 
 static REPORTER: Mutex<Option<Reporter>> = Mutex::new(None);
 
@@ -72,6 +73,8 @@ struct Chat {
     busy: bool,
     /// 설정 시트가 그릴 지금 설정과 고를 수 있는 값.
     settings: Value,
+    /// 하위 에이전트 목록과 백그라운드 명령. 경과 시간이 초마다 바뀌어 흐르는 답처럼 간격을 두고 쓴다.
+    subagents: Value,
     /// 설정 시트가 보내 아직 적용하지 않은 명령.
     commands: VecDeque<String>,
     dirty: bool,
@@ -191,10 +194,13 @@ pub fn publish_chat(
     live: &[LiveBlockView],
     question: Option<Value>,
     busy: bool,
-    // DevezCode 밖에서는 모델 목록을 매 프레임 만들지 않도록 필요할 때만 부른다.
+    // DevezCode 밖에서는 모델 목록과 하위 에이전트 목록을 매 프레임 만들지 않도록 필요할 때만 부른다.
     settings: impl FnOnce() -> Value,
+    subagents: impl FnOnce() -> Value,
 ) {
-    with(|reporter| reporter.publish_chat(committed, discarded, live, question, busy, settings()));
+    with(|reporter| {
+        reporter.publish_chat(committed, discarded, live, question, busy, settings(), subagents())
+    });
 }
 
 /// 휴대폰 설정 시트가 DevezCode를 거쳐 `command/<room>.txt`에 남긴 명령을 하나씩 꺼낸다.
@@ -382,6 +388,7 @@ impl Reporter {
         question: Option<Value>,
         busy: bool,
         settings: Value,
+        subagents: Value,
     ) {
         self.chat.items.retain(|(id, _)| !discarded.contains(id));
         for block in committed {
@@ -395,8 +402,9 @@ impl Reporter {
             || question != self.chat.question
             || busy != self.chat.busy
             || settings != self.chat.settings;
-        self.chat.dirty |= settled || live != self.chat.live;
+        self.chat.dirty |= settled || live != self.chat.live || subagents != self.chat.subagents;
         self.chat.live = live;
+        self.chat.subagents = subagents;
         self.chat.question = question;
         self.chat.busy = busy;
         self.chat.settings = settings;
@@ -433,6 +441,7 @@ impl Reporter {
             "live": self.chat.live,
             "question": self.chat.question,
             "settings": self.chat.settings,
+            "subagents": self.chat.subagents,
         });
         if self.write("chat", &chat.to_string()) {
             self.chat.dirty = false;

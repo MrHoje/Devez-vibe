@@ -1682,6 +1682,7 @@ fn draw_conversations(
         main.mobile_question(),
         main.host_busy(),
         || main.mobile_settings(),
+        || main.mobile_subagents(),
     );
     let result = renderer.render_split(
         &main_committed,
@@ -2499,7 +2500,7 @@ async fn event_loop(
                     && let Some(command) = devezcode::take_command()
                 {
                     action_focus = SplitFocus::Main;
-                    state.run_command(&command)
+                    state.run_phone_command(&command)
                 } else {
                     let main_tick = state.render_tick();
                     let btw_tick = btw_state.as_mut().map(AppState::render_tick);
@@ -7726,6 +7727,7 @@ fn draw(state: &mut AppState, renderer: &mut Renderer) -> Result<()> {
         state.mobile_question(),
         state.host_busy(),
         || state.mobile_settings(),
+        || state.mobile_subagents(),
     );
     let view_elapsed = draw_started.elapsed();
     let live_blocks = view.live_blocks.len();

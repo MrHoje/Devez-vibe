@@ -8362,32 +8362,7 @@ impl AppState {
                     display: pending.display.clone(),
                 })
                 .collect(),
-            subagents: self
-                .subagents
-                .iter()
-                // 순정처럼 백그라운드 명령은 줄 대신 상태 줄의 작업 수로 센다.
-                // 바쁨 판정은 숨긴 행까지 센다.
-                .filter(|running| listed_subagent(running))
-                .map(|running| self.subagent_row(running))
-                .chain(
-                    self.finished_subagents
-                        .iter()
-                        // 순정 Claude Code처럼 끝난 줄은 보고 있을 때만 남긴다. 다른 제공자도
-                        // 턴이 끝나 도는 에이전트가 없으면 바로 감춘다. 재실행 때 경과를
-                        // 이어 세도록 기록은 그대로 30초 둔다.
-                        .filter(|(row, _)| {
-                            !self.subagents.iter().any(|running| running.id == row.id)
-                                && (self.viewing_subagent.as_deref() == Some(row.id.as_str())
-                                    || (self.selected_provider() != ModelProvider::Claude
-                                        && (self.busy
-                                            || self.subagents.iter().any(listed_subagent))))
-                        })
-                        .map(|(row, _)| SubagentView {
-                            selected: self.viewing_subagent.as_deref() == Some(row.id.as_str()),
-                            ..row.clone()
-                        }),
-                )
-                .collect(),
+            subagents: self.listed_subagent_rows(),
             subagent_view: self.viewing_subagent.as_deref().map(|id| {
                 let (name, description) = self
                     .subagents
@@ -16993,6 +16968,91 @@ impl AppState {
             self.finished_subagents.retain(|(old, _)| old.id != row.id);
             self.finished_subagents.push((row, Instant::now()));
         }
+    }
+
+    /// 화면 하단과 휴대폰 목록에 보이는 하위 에이전트 줄.
+    fn listed_subagent_rows(&self) -> Vec<SubagentView> {
+        self.subagents
+            .iter()
+            // 순정처럼 백그라운드 명령은 줄 대신 상태 줄의 작업 수로 센다.
+            // 바쁨 판정은 숨긴 행까지 센다.
+            .filter(|running| listed_subagent(running))
+            .map(|running| self.subagent_row(running))
+            .chain(
+                self.finished_subagents
+                    .iter()
+                    // 순정 Claude Code처럼 끝난 줄은 보고 있을 때만 남긴다. 다른 제공자도
+                    // 턴이 끝나 도는 에이전트가 없으면 바로 감춘다. 재실행 때 경과를
+                    // 이어 세도록 기록은 그대로 30초 둔다.
+                    .filter(|(row, _)| {
+                        !self.subagents.iter().any(|running| running.id == row.id)
+                            && (self.viewing_subagent.as_deref() == Some(row.id.as_str())
+                                || (self.selected_provider() != ModelProvider::Claude
+                                    && (self.busy || self.subagents.iter().any(listed_subagent))))
+                    })
+                    .map(|(row, _)| SubagentView {
+                        selected: self.viewing_subagent.as_deref() == Some(row.id.as_str()),
+                        ..row.clone()
+                    }),
+            )
+            .collect()
+    }
+
+    /// 휴대폰 대화 보기의 하위 에이전트 목록과 백그라운드 명령. 멈추기는 작업 창처럼 Claude에서만 된다.
+    pub fn mobile_subagents(&self) -> Value {
+        let agents = self
+            .listed_subagent_rows()
+            .into_iter()
+            .map(|row| {
+                let mut item = json!({
+                    "id": row.id,
+                    "name": row.name,
+                    "description": row.description,
+                    "tool": row.tool,
+                    "secs": row.elapsed.as_secs(),
+                    "depth": row.depth,
+                    "finished": row.finished,
+                });
+                if let Some(workflow) = &row.workflow {
+                    item["workflow"] = json!({
+                        "name": workflow.name,
+                        "done": workflow.done(),
+                        "total": workflow.agents.len(),
+                    });
+                }
+                item
+            })
+            .collect::<Vec<_>>();
+        let tasks = self
+            .background_tasks()
+            .into_iter()
+            .map(|running| {
+                json!({
+                    "id": running.id,
+                    "name": running.name,
+                    "description": running.description,
+                    "secs": running.started_at.elapsed().as_secs(),
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({ "agents": agents, "tasks": tasks, "stoppable": self.tasks_stoppable() })
+    }
+
+    /// 휴대폰이 보낸 명령. 설정은 `/` 명령과 같고, `/stop-task ID`는 작업 창에서 x를 누른 것과 같다.
+    pub fn run_phone_command(&mut self, command: &str) -> Action {
+        let Some(id) = command.strip_prefix("/stop-task ") else {
+            return self.run_command(command);
+        };
+        let running = self.background_tasks().iter().any(|running| running.id == id);
+        let just_sent = self
+            .task_stop_sent
+            .as_ref()
+            .is_some_and(|(sent, at)| sent == id && at.elapsed() < TASK_STOP_SETTLE);
+        if !self.tasks_stoppable() || !running || just_sent {
+            return Action::None;
+        }
+        self.task_stop_sent = Some((id.to_owned(), Instant::now()));
+        Action::StopTask(id.to_owned())
     }
 
     /// 상태 줄의 작업 수와 작업 창이 세는 백그라운드 명령. 하위 에이전트가 띄운 것도 센다.
@@ -27126,6 +27186,32 @@ mod tests {
         assert_eq!(overlay.title, "Monitor details");
         assert_eq!(overlay.lines[2].text, "Script: tail log");
         assert_eq!(state.take_task_output_request().as_deref(), Some("watch"));
+    }
+
+    /// 휴대폰 목록은 하위 에이전트와 백그라운드 명령을 나눠 받고, `/stop-task`는 x처럼 그 명령만 멈춘다.
+    #[test]
+    fn phone_lists_subagents_and_stops_only_a_running_command() {
+        let mut state = claude_test_state();
+        state.handle_notification(
+            "turn/subagents/updated",
+            &json!({
+                "subagents": [
+                    { "id": "r", "name": "researcher", "description": "조사" },
+                    { "id": "b", "name": "Bash", "backgroundTask": true, "description": "cargo build" },
+                ]
+            }),
+        );
+        let list = state.mobile_subagents();
+        assert_eq!(list["agents"][0]["name"], "researcher");
+        assert_eq!(list["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(list["tasks"][0]["id"], "b");
+        assert_eq!(list["stoppable"], true);
+        assert!(matches!(state.run_phone_command("/stop-task r"), Action::None));
+        assert!(matches!(state.run_phone_command("/stop-task b"), Action::StopTask(id) if id == "b"));
+        assert!(
+            matches!(state.run_phone_command("/stop-task b"), Action::None),
+            "같은 명령을 곧바로 두 번 멈추지 않는다"
+        );
     }
 
     /// 답을 기다리는 창이 떠 있으면 작업 수를 눌러도 그 창을 덮지 않는다.
