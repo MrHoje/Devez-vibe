@@ -1681,6 +1681,7 @@ fn draw_conversations(
         &main_view.live_blocks,
         main.mobile_question(),
         main.host_busy(),
+        || main.mobile_settings(),
     );
     let result = renderer.render_split(
         &main_committed,
@@ -2492,31 +2493,40 @@ async fn event_loop(
                 // Keep the host in step even when only the spinner is painted.
                 // Always publish the main pane, regardless of BTW focus.
                 sync_host_state(state, renderer);
-                let main_tick = state.render_tick();
-                let btw_tick = btw_state.as_mut().map(AppState::render_tick);
-                let mut redraw = notification_redraw
-                    || main_tick.redraw
-                    || btw_tick.as_ref().is_some_and(|tick| tick.redraw);
-                animation_tick = !notification_redraw && btw_state.is_none() && main_tick.animation_only;
-                spinner_tick = !redraw && btw_state.is_none() && main_tick.spinner_only;
-                if renderer.poll_terminal() {
-                    redraw = true;
-                    animation_tick = false;
+                // 휴대폰 설정 시트의 명령은 컴포저를 거치지 않고 메인 대화에 바로 적용한다.
+                // 질문이나 선택 창이 열려 있으면 명령이 버려지므로 닫힐 때까지 꺼내지 않는다.
+                if !state.has_pending_interaction()
+                    && let Some(command) = devezcode::take_command()
+                {
+                    action_focus = SplitFocus::Main;
+                    state.run_command(&command)
+                } else {
+                    let main_tick = state.render_tick();
+                    let btw_tick = btw_state.as_mut().map(AppState::render_tick);
+                    let mut redraw = notification_redraw
+                        || main_tick.redraw
+                        || btw_tick.as_ref().is_some_and(|tick| tick.redraw);
+                    animation_tick = !notification_redraw && btw_state.is_none() && main_tick.animation_only;
+                    spinner_tick = !redraw && btw_state.is_none() && main_tick.spinner_only;
+                    if renderer.poll_terminal() {
+                        redraw = true;
+                        animation_tick = false;
+                    }
+                    // Ctrl+wheel font zoom changes the cell grid without always
+                    // sending a `Resize`, so the size is polled here as well.
+                    resize.observe(renderer.terminal_size());
+                    if resize.settled() {
+                        input_hub::query_graphics().await;
+                        renderer.relayout()?;
+                        redraw = true;
+                        animation_tick = false;
+                    } else if resize.pending() {
+                        // Nothing painted onto a grid that is still moving survives.
+                        redraw = false;
+                        spinner_tick = false;
+                    }
+                    Action::Tick(redraw)
                 }
-                // Ctrl+wheel font zoom changes the cell grid without always
-                // sending a `Resize`, so the size is polled here as well.
-                resize.observe(renderer.terminal_size());
-                if resize.settled() {
-                    input_hub::query_graphics().await;
-                    renderer.relayout()?;
-                    redraw = true;
-                    animation_tick = false;
-                } else if resize.pending() {
-                    // Nothing painted onto a grid that is still moving survives.
-                    redraw = false;
-                    spinner_tick = false;
-                }
-                Action::Tick(redraw)
             }
         };
 
@@ -7715,6 +7725,7 @@ fn draw(state: &mut AppState, renderer: &mut Renderer) -> Result<()> {
         &view.live_blocks,
         state.mobile_question(),
         state.host_busy(),
+        || state.mobile_settings(),
     );
     let view_elapsed = draw_started.elapsed();
     let live_blocks = view.live_blocks.len();

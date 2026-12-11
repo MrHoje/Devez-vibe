@@ -13,7 +13,7 @@
 use crate::renderer::{AssistantPhase, Block, BlockKind, LiveBlockView};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     env, fs,
     fs::OpenOptions,
     io::Write,
@@ -45,6 +45,8 @@ const CHAT_ITEMS: usize = 80;
 const CHAT_TEXT_CHARS: usize = 12_000;
 /// 흐르는 답만 바뀐 프레임은 이 간격으로만 쓴다. 확정된 블록과 질문은 바로 쓴다.
 const CHAT_LIVE_INTERVAL: Duration = Duration::from_millis(250);
+/// 휴대폰 설정 시트가 보낼 수 있는 명령. DevezCode가 넘긴 파일의 다른 줄은 버린다.
+const PHONE_COMMANDS: [&str; 6] = ["/provider", "/model", "/effort", "/ultracode", "/vibemode", "/agent"];
 
 static REPORTER: Mutex<Option<Reporter>> = Mutex::new(None);
 
@@ -68,6 +70,10 @@ struct Chat {
     live: Vec<Value>,
     question: Option<Value>,
     busy: bool,
+    /// 설정 시트가 그릴 지금 설정과 고를 수 있는 값.
+    settings: Value,
+    /// 설정 시트가 보내 아직 적용하지 않은 명령.
+    commands: VecDeque<String>,
     dirty: bool,
     written_at: Option<Instant>,
 }
@@ -125,6 +131,9 @@ pub fn init() {
     if !try_claim_owner(&base, &room, &owner_token) {
         return;
     }
+    // 이 방의 지난 실행이 남긴 대화와, 닿지 못한 설정 명령을 새 실행에 넘기지 않는다.
+    let _ = fs::remove_file(base.join("chat").join(format!("{room}.txt")));
+    let _ = fs::remove_file(command_path(&base, &room));
 
     let reporter = Reporter {
         base,
@@ -182,8 +191,17 @@ pub fn publish_chat(
     live: &[LiveBlockView],
     question: Option<Value>,
     busy: bool,
+    // DevezCode 밖에서는 모델 목록을 매 프레임 만들지 않도록 필요할 때만 부른다.
+    settings: impl FnOnce() -> Value,
 ) {
-    with(|reporter| reporter.publish_chat(committed, discarded, live, question, busy));
+    with(|reporter| reporter.publish_chat(committed, discarded, live, question, busy, settings()));
+}
+
+/// 휴대폰 설정 시트가 DevezCode를 거쳐 `command/<room>.txt`에 남긴 명령을 하나씩 꺼낸다.
+/// 컴포저에 글자로 치지 않으므로 PC에서 쓰던 입력과 섞이지 않는다.
+pub fn take_command() -> Option<String> {
+    let mut slot = REPORTER.lock().unwrap_or_else(PoisonError::into_inner);
+    slot.as_mut()?.take_command()
 }
 
 /// Records the prompt that was just sent, which DevezCode shows in the session
@@ -310,6 +328,11 @@ pub fn finish() {
         reporter.waiting = false;
         reporter.write("busy", IDLE);
         reporter.write("waiting", READY);
+        // 끝난 세션의 대화와 질문이 폰에 남아 답을 받지 않게 지운다.
+        if owns_room(&reporter.base, &reporter.room, &reporter.owner_token) {
+            let _ = fs::remove_file(reporter.base.join("chat").join(format!("{}.txt", reporter.room)));
+            let _ = fs::remove_file(command_path(&reporter.base, &reporter.room));
+        }
         release_owner(&reporter.base, &reporter.room, &reporter.owner_token);
     }
 }
@@ -358,6 +381,7 @@ impl Reporter {
         live: &[LiveBlockView],
         question: Option<Value>,
         busy: bool,
+        settings: Value,
     ) {
         self.chat.items.retain(|(id, _)| !discarded.contains(id));
         for block in committed {
@@ -369,12 +393,30 @@ impl Reporter {
         let settled = !committed.is_empty()
             || !discarded.is_empty()
             || question != self.chat.question
-            || busy != self.chat.busy;
+            || busy != self.chat.busy
+            || settings != self.chat.settings;
         self.chat.dirty |= settled || live != self.chat.live;
         self.chat.live = live;
         self.chat.question = question;
         self.chat.busy = busy;
+        self.chat.settings = settings;
         self.flush_chat(settled);
+    }
+
+    fn take_command(&mut self) -> Option<String> {
+        let path = command_path(&self.base, &self.room);
+        if self.chat.commands.is_empty() && path.exists() && owns_room(&self.base, &self.room, &self.owner_token) {
+            // 이름을 바꿔 가져가야 DevezCode가 그사이 덧붙인 줄을 함께 지우지 않는다.
+            let taken = path.with_extension("taking");
+            if fs::rename(&path, &taken).is_ok() {
+                let text = fs::read_to_string(&taken).unwrap_or_default();
+                let _ = fs::remove_file(&taken);
+                self.chat.commands.extend(
+                    text.lines().map(str::trim).filter(|line| phone_command(line)).map(str::to_owned),
+                );
+            }
+        }
+        self.chat.commands.pop_front()
     }
 
     fn flush_chat(&mut self, now: bool) {
@@ -390,6 +432,7 @@ impl Reporter {
             "items": items,
             "live": self.chat.live,
             "question": self.chat.question,
+            "settings": self.chat.settings,
         });
         if self.write("chat", &chat.to_string()) {
             self.chat.dirty = false;
@@ -517,6 +560,15 @@ fn tracking_agent_folder(agent: Option<&str>) -> Option<&'static str> {
 
 fn owner_path(base: &std::path::Path, room: &str) -> PathBuf {
     base.join("owners").join(format!("{room}.txt"))
+}
+
+fn command_path(base: &std::path::Path, room: &str) -> PathBuf {
+    base.join("command").join(format!("{room}.txt"))
+}
+
+fn phone_command(line: &str) -> bool {
+    !line.contains(char::is_control)
+        && line.split_whitespace().next().is_some_and(|name| PHONE_COMMANDS.contains(&name))
 }
 
 fn try_claim_owner(base: &std::path::Path, room: &str, token: &str) -> bool {
@@ -776,6 +828,66 @@ mod tests {
             _ => panic!("번호 키가 답을 보내지 않음"),
         }
         assert_eq!(state.mobile_question(), None);
+    }
+
+    /// 휴대폰 설정 시트의 명령 파일은 설정 명령만 한 줄씩 꺼내고, 가져간 파일은 지운다.
+    #[test]
+    fn phone_commands_are_taken_once_and_only_settings_pass() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = env::temp_dir().join(format!("devezvibe-command-{}-{nonce}", process::id()));
+        let room = "command-test";
+        assert!(try_claim_owner(&base, room, "root"));
+        let mut reporter = Reporter {
+            base: base.clone(),
+            room: room.into(),
+            owner_token: "root".into(),
+            session: String::new(),
+            activity: Activity::Idle,
+            waiting: false,
+            chat: Chat::default(),
+        };
+        assert_eq!(reporter.take_command(), None);
+        fs::create_dir_all(base.join("command")).unwrap();
+        fs::write(
+            command_path(&base, room),
+            "/model claude:claude-opus-5-5 xhigh\n/quit\n/agent\u{1b}]0;x\n/vibemode super\n",
+        )
+        .unwrap();
+        assert_eq!(
+            reporter.take_command().as_deref(),
+            Some("/model claude:claude-opus-5-5 xhigh")
+        );
+        assert!(!command_path(&base, room).exists());
+        assert_eq!(reporter.take_command().as_deref(), Some("/vibemode super"));
+        assert_eq!(reporter.take_command(), None);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// 설정 시트는 `/vibemode` 인자로 표시 방식을 바꾸고, 바뀐 값을 설정 묶음에서 다시 읽는다.
+    #[test]
+    fn mobile_settings_follow_a_vibemode_argument() {
+        use crate::state::{Action, AppState};
+
+        let mut state = AppState::new(
+            "main-thread".into(),
+            "cwd".into(),
+            "account".into(),
+            Vec::new(),
+            "gpt-6-astra",
+            None,
+        );
+        assert!(matches!(
+            state.run_command("/vibemode super"),
+            Action::PersistVibeDisplayModes { .. }
+        ));
+        let settings = state.mobile_settings();
+        assert_eq!(settings["vibe"], "super");
+        assert!(settings["agents"].as_array().unwrap().iter().any(|agent| agent["id"] == "builder"));
+        state.run_command("/vibemode loud");
+        assert_eq!(state.mobile_settings()["vibe"], "super");
     }
 
     #[test]

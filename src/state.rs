@@ -202,6 +202,21 @@ impl VibeMode {
         }
     }
 
+    /// `/vibemode` 인자와 휴대폰 설정 시트가 쓰는 이름.
+    const fn arg(self) -> &'static str {
+        match self {
+            Self::Normal => "off",
+            Self::Vibe => "on",
+            Self::SuperVibe => "super",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::PICKER_CHOICES
+            .into_iter()
+            .find(|mode| value.eq_ignore_ascii_case(mode.arg()))
+    }
+
     const fn picker_label(self) -> &'static str {
         match self {
             Self::Normal => "Off",
@@ -10229,6 +10244,39 @@ impl AppState {
         )
     }
 
+    /// 휴대폰 설정 시트가 그릴 지금 설정과 고를 수 있는 값. 시트는 이 값으로 `/model ID EFFORT` 같은 명령을 만든다.
+    pub fn mobile_settings(&self) -> Value {
+        let models = self
+            .current_provider_model_indices()
+            .into_iter()
+            .map(|index| {
+                let model = &self.models[index];
+                json!({ "id": model.model, "name": model.display_name })
+            })
+            .collect::<Vec<_>>();
+        let efforts = self
+            .selected_model()
+            .map(|model| model.efforts.iter().map(|effort| effort.id.as_str()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let agents = agent::choices()
+            .into_iter()
+            .map(|mode| json!({ "id": mode.id(), "name": mode.label() }))
+            .collect::<Vec<_>>();
+        json!({
+            "provider": self.selected_provider().label(),
+            "model": self.selected_model_name(),
+            "modelName": self.selected_model_display_name(),
+            "models": models,
+            "effort": self.selected_effort(),
+            "efforts": efforts,
+            "ultracode": self.ultracode_active(),
+            "ultracodeAvailable": self.ultracode_available(),
+            "vibe": self.vibe_mode.arg(),
+            "agent": self.agent_mode.id(),
+            "agents": agents,
+        })
+    }
+
     /// 휴대폰 대화 보기가 그릴 지금의 질문이나 승인. 답은 화면과 같은 숫자 키로 돌아온다.
     /// MCP 양식처럼 버튼으로 옮기지 않은 대기는 터미널에서 답하라고만 알린다.
     pub fn mobile_question(&self) -> Option<Value> {
@@ -12104,8 +12152,8 @@ impl AppState {
                     BlockKind::System,
                     "Commands",
                     tr(
-                        format!("/provider [claude|codex|opencode]  provider 선택\n/provider [claude|codex|opencode] MODEL  provider와 모델 선택\n/model [MODEL] [EFFORT]  현재 provider의 모델과 effort 선택\n{provider_help}{fast_help}/auto-knowledge [on|off]  지식 자동 기록 켜기·끄기\n{effort_help}/Response [All|Completed]  응답 압축 방식\n/shell [hide|collapse|expand]  Shell 표시 방식\n/diff [hide|collapse|expand]  Diff 표시 방식\n/vibemode  응답·Shell·Diff 표시 한 번에 설정\n/theme [minimal|soft|dark|gray|softpink|midnight]  화면 테마\n/language [korean|english]  화면 언어\n/skin  모델 색 스킨\n/agent [builder|planner|goal-runner|reviewer|researcher]  에이전트 역할 선택\n/statusline  하단 상태줄 항목 표시\n/side-panel  우측 사이드패널 열기·닫기\n{integration_help}/btw [MESSAGE]  임시 사이드 대화\n/compact  컨텍스트 압축\n/copy  마지막 답변 복사\n/worktree [NAME]  git 작업 트리에서 대화 이어 가기\n/resume [SESSION]  이전 세션 선택\n/continue  /resume 별칭\n{rename_help}/new  새 대화\n/clear  /new 별칭\n{login_help}/status  현재 설정\n/usage  사용 한도\n/quit  종료\n/exit  /quit 별칭\n\n$  Plugin·Skill·App 검색\n@  Plugin·Skill·파일·폴더 검색\nEsc 또는 Ctrl+C  실행 중단\nCtrl+Enter / Shift+Enter  줄바꿈\nTab  에이전트 역할 전환\nAlt+Enter  응답 중 프롬프트 대기열에 추가\nCtrl+Z / Ctrl+Y  입력 실행 취소·다시 실행\nCtrl+S  입력 초안 보관·되돌리기\nCtrl+R  프롬프트 이력 검색\nShift+Space 또는 Alt+W  작업 단계 접기/펴기\nAlt+P  우측 사이드패널 열기·닫기(폭은 패널 머리글의 [◀][▶])\nShift+Tab  Claude 권한 모드 전환"),
-                        format!("/provider [claude|codex|opencode]  Select a provider\n/provider [claude|codex|opencode] MODEL  Select a provider and model\n/model [MODEL] [EFFORT]  Select the current provider's model and effort\n{provider_help}{fast_help}/auto-knowledge [on|off]  Turn automatic knowledge recording on or off\n{effort_help}/Response [All|Completed]  Response compression\n/shell [hide|collapse|expand]  Shell display\n/diff [hide|collapse|expand]  Diff display\n/vibemode  Set response, shell, and diff display at once\n/theme [minimal|soft|dark|gray|softpink|midnight]  Screen theme\n/language [korean|english]  Screen language\n/skin  Model color skin\n/agent [builder|planner|goal-runner|reviewer|researcher]  Choose the agent role\n/statusline  Status line items\n/side-panel  Open or close the right side panel\n{integration_help}/btw [MESSAGE]  Ephemeral side conversation\n/compact  Compact the context\n/copy  Copy the last response\n/worktree [NAME]  Continue the conversation in a git worktree\n/resume [SESSION]  Pick an earlier session\n/continue  Alias for /resume\n{rename_help}/new  New conversation\n/clear  Alias for /new\n{login_help}/status  Current settings\n/usage  Usage limits\n/quit  Quit\n/exit  Alias for /quit\n\n$  Search plugins, skills, and apps\n@  Search plugins, skills, files, and folders\nEsc or Ctrl+C  Stop the run\nCtrl+Enter / Shift+Enter  New line\nTab  Switch the agent role\nAlt+Enter  Queue a prompt while a response runs\nCtrl+Z / Ctrl+Y  Undo or redo input\nCtrl+S  Stash or restore the input draft\nCtrl+R  Search prompt history\nShift+Space or Alt+W  Collapse or expand task steps\nAlt+P  Open or close the right side panel (resize with [◀][▶] in the panel header)\nShift+Tab  Switch the Claude permission mode"),
+                        format!("/provider [claude|codex|opencode]  provider 선택\n/provider [claude|codex|opencode] MODEL  provider와 모델 선택\n/model [MODEL] [EFFORT]  현재 provider의 모델과 effort 선택\n{provider_help}{fast_help}/auto-knowledge [on|off]  지식 자동 기록 켜기·끄기\n{effort_help}/Response [All|Completed]  응답 압축 방식\n/shell [hide|collapse|expand]  Shell 표시 방식\n/diff [hide|collapse|expand]  Diff 표시 방식\n/vibemode [off|on|super]  응답·Shell·Diff 표시 한 번에 설정\n/theme [minimal|soft|dark|gray|softpink|midnight]  화면 테마\n/language [korean|english]  화면 언어\n/skin  모델 색 스킨\n/agent [builder|planner|goal-runner|reviewer|researcher]  에이전트 역할 선택\n/statusline  하단 상태줄 항목 표시\n/side-panel  우측 사이드패널 열기·닫기\n{integration_help}/btw [MESSAGE]  임시 사이드 대화\n/compact  컨텍스트 압축\n/copy  마지막 답변 복사\n/worktree [NAME]  git 작업 트리에서 대화 이어 가기\n/resume [SESSION]  이전 세션 선택\n/continue  /resume 별칭\n{rename_help}/new  새 대화\n/clear  /new 별칭\n{login_help}/status  현재 설정\n/usage  사용 한도\n/quit  종료\n/exit  /quit 별칭\n\n$  Plugin·Skill·App 검색\n@  Plugin·Skill·파일·폴더 검색\nEsc 또는 Ctrl+C  실행 중단\nCtrl+Enter / Shift+Enter  줄바꿈\nTab  에이전트 역할 전환\nAlt+Enter  응답 중 프롬프트 대기열에 추가\nCtrl+Z / Ctrl+Y  입력 실행 취소·다시 실행\nCtrl+S  입력 초안 보관·되돌리기\nCtrl+R  프롬프트 이력 검색\nShift+Space 또는 Alt+W  작업 단계 접기/펴기\nAlt+P  우측 사이드패널 열기·닫기(폭은 패널 머리글의 [◀][▶])\nShift+Tab  Claude 권한 모드 전환"),
+                        format!("/provider [claude|codex|opencode]  Select a provider\n/provider [claude|codex|opencode] MODEL  Select a provider and model\n/model [MODEL] [EFFORT]  Select the current provider's model and effort\n{provider_help}{fast_help}/auto-knowledge [on|off]  Turn automatic knowledge recording on or off\n{effort_help}/Response [All|Completed]  Response compression\n/shell [hide|collapse|expand]  Shell display\n/diff [hide|collapse|expand]  Diff display\n/vibemode [off|on|super]  Set response, shell, and diff display at once\n/theme [minimal|soft|dark|gray|softpink|midnight]  Screen theme\n/language [korean|english]  Screen language\n/skin  Model color skin\n/agent [builder|planner|goal-runner|reviewer|researcher]  Choose the agent role\n/statusline  Status line items\n/side-panel  Open or close the right side panel\n{integration_help}/btw [MESSAGE]  Ephemeral side conversation\n/compact  Compact the context\n/copy  Copy the last response\n/worktree [NAME]  Continue the conversation in a git worktree\n/resume [SESSION]  Pick an earlier session\n/continue  Alias for /resume\n{rename_help}/new  New conversation\n/clear  Alias for /new\n{login_help}/status  Current settings\n/usage  Usage limits\n/quit  Quit\n/exit  Alias for /quit\n\n$  Search plugins, skills, and apps\n@  Search plugins, skills, files, and folders\nEsc or Ctrl+C  Stop the run\nCtrl+Enter / Shift+Enter  New line\nTab  Switch the agent role\nAlt+Enter  Queue a prompt while a response runs\nCtrl+Z / Ctrl+Y  Undo or redo input\nCtrl+S  Stash or restore the input draft\nCtrl+R  Search prompt history\nShift+Space or Alt+W  Collapse or expand task steps\nAlt+P  Open or close the right side panel (resize with [◀][▶] in the panel header)\nShift+Tab  Switch the Claude permission mode"),
                     ),
                 ));
                 Action::None
@@ -12424,9 +12472,25 @@ impl AppState {
                 Action::None
             }
             "/vibemode" => {
-                self.committed
-                    .push(Block::new(BlockKind::Error, "Usage", "/vibemode"));
-                Action::None
+                let Some(mode) = parts
+                    .get(1)
+                    .and_then(|arg| VibeMode::parse(arg))
+                    .filter(|_| parts.len() == 2)
+                else {
+                    self.committed.push(Block::new(
+                        BlockKind::Error,
+                        "Usage",
+                        "/vibemode [off|on|super]",
+                    ));
+                    return Action::None;
+                };
+                self.apply_vibe_mode(mode);
+                Action::PersistVibeDisplayModes {
+                    vibe: self.vibe_mode,
+                    response: self.response_length,
+                    shell: self.shell_display_mode,
+                    diff: self.diff_display_mode,
+                }
             }
             "/theme" if parts.len() == 1 => {
                 self.pending = Some(PendingInteraction::ThemePicker {
