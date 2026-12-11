@@ -294,7 +294,10 @@ impl Block {
 
     pub fn question_answers(answers: Vec<(String, String)>) -> Self {
         let body = answers.iter().map(|(question, answer)| {
-            format!("{}:\n  ↳ {answer}", question.trim_end_matches([':', '：', '?', '？']))
+            // 끝 줄바꿈이 남으면 ':'가 홀로 다음 줄에 떨어지고, 문장부호로 끝난 질문에 붙이면 '주세요.:'처럼 된다.
+            let stem = question.trim_end().trim_end_matches([':', '：', '?', '？']);
+            let colon = if stem.ends_with(['.', '!', '。', '！', '…']) { "" } else { ":" };
+            format!("{stem}{colon}\n  ↳ {answer}")
         }).collect::<Vec<_>>().join("\n\n");
         let mut block = Self::new(BlockKind::User, "Question answers", body);
         block.children = answers.into_iter().map(|(question, answer)| {
@@ -27747,6 +27750,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 질문 끝 줄바꿈은 지우고, 문장부호로 끝난 질문에는 ':'를 붙이지 않으며, 물음표는 전처럼 ':'로 바꾼다.
+    #[test]
+    fn question_answers_keep_the_colon_tidy() {
+        let block = Block::question_answers(vec![
+            ("아무 선택지나 골라 주세요.\n".into(), "선택지 B".into()),
+            ("어느 것인가요?".into(), "답".into()),
+            ("이름".into(), "값".into()),
+        ]);
+        assert_eq!(block.body, "아무 선택지나 골라 주세요.\n  ↳ 선택지 B\n\n어느 것인가요:\n  ↳ 답\n\n이름:\n  ↳ 값");
     }
 
     #[test]
