@@ -771,6 +771,7 @@ async fn await_thread(
             draw(state, renderer)?;
         }
         let paste_deadline = composer_paste.flush_deadline();
+        let wheel_deadline = renderer.wheel_deadline();
         let action = tokio::select! {
             thread_response = &mut thread => {
                 // The buffer ends with this wait, so text still being classified
@@ -949,6 +950,9 @@ async fn await_thread(
             }
             _ = wait_for_deadline(paste_deadline), if paste_deadline.is_some() => {
                 Action::Tick(flush_composer_paste(state, &mut composer_paste, Instant::now()))
+            }
+            _ = wait_for_deadline(wheel_deadline), if wheel_deadline.is_some() => {
+                Action::Tick(renderer.drain_wheel(Instant::now()))
             }
             _ = spinner_tick.tick() => Action::Tick(state.tick()),
         };
@@ -2010,6 +2014,7 @@ async fn event_loop(
         let mut selection_edited = false;
         let mut action_focus = split_focus;
         let paste_deadline = composer_paste.flush_deadline();
+        let wheel_deadline = renderer.wheel_deadline();
         let action = tokio::select! {
             terminal_event = input_hub::next_event() => {
                 let pill = task_pill_input(
@@ -2447,6 +2452,9 @@ async fn event_loop(
                 let input_state = focused_state_mut(state, &mut btw_state, split_focus);
                 Action::Tick(flush_composer_paste(input_state, &mut composer_paste, Instant::now()))
             }
+            _ = wait_for_deadline(wheel_deadline), if wheel_deadline.is_some() => {
+                Action::Tick(renderer.drain_wheel(Instant::now()))
+            }
             _ = wait_for_deadline(rex_composer_paint_at), if rex_composer_paint_at.is_some() => {
                 rex_composer_paint_at = None;
                 Action::Tick(true)
@@ -2845,7 +2853,7 @@ fn renderer_mouse_action(
             }
         }
         MouseRequest::Scroll(delta, column, row) => {
-            Action::Tick(renderer.scroll_at(column, row, delta))
+            Action::Tick(renderer.wheel_at(column, row, delta))
         }
         MouseRequest::SelectionStart(column, row) => {
             Action::Tick(renderer.begin_selection(column, row))

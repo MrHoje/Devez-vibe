@@ -934,6 +934,22 @@ impl TerminalProbe {
     }
 }
 
+/// A wheel gesture still gliding: the rows left to scroll, the cell it began
+/// over, and when the next share is due. Later notches of the same gesture keep
+/// scrolling that pane even if the pointer drifts, the way a desktop latches a
+/// scroll to the view it started on.
+struct WheelDrain {
+    column: u16,
+    row: u16,
+    rows: isize,
+    due: Instant,
+}
+
+/// A notch is three rows. Moved all at once they read as a jump; spread one
+/// screen refresh apart they read as motion, and the notch still lands within
+/// two refreshes of the first row.
+const WHEEL_FRAME: Duration = Duration::from_millis(16);
+
 pub struct Renderer {
     out: BufWriter<ScreenLog>,
     rex_activity: crate::rex_activity::Reporter,
@@ -993,6 +1009,8 @@ pub struct Renderer {
     /// Rows the transcript is held back from its newest end. Zero follows the
     /// live output. Fullscreen only: inline scrolling belongs to the terminal.
     scroll_back: usize,
+    /// Wheel rows not yet scrolled; see [`Renderer::wheel_at`].
+    wheel_drain: Option<WheelDrain>,
     /// The transcript already wrapped for `wrapped_width`. Fullscreen repaints
     /// the whole screen every keystroke, and re-wrapping the transcript each
     /// time would make typing cost O(transcript).
@@ -1877,6 +1895,7 @@ impl Renderer {
             split_btw_view_rows: 0,
             split_selection_focus: None,
             scroll_back: 0,
+            wheel_drain: None,
             wrapped: Vec::new(),
             fullscreen_display_lines: Vec::new(),
             reusable_display_prefix: 0,
@@ -2052,6 +2071,12 @@ impl Renderer {
     /// the clamp against the viewport height waits for `render`, which is the
     /// first place the live frame's height is known.
     pub fn scroll(&mut self, delta: isize) -> bool {
+        // A key scroll takes over from a wheel glide still in flight.
+        self.wheel_drain = None;
+        self.scroll_rows(delta)
+    }
+
+    fn scroll_rows(&mut self, delta: isize) -> bool {
         if self.mode != RenderMode::Fullscreen {
             return false;
         }
@@ -2145,7 +2170,7 @@ impl Renderer {
             return self.scroll_side_panel(row, delta);
         }
         if !self.split_active {
-            return self.scroll(delta);
+            return self.scroll_rows(delta);
         }
         let pane = if usize::from(row) < self.split_main_rows {
             SplitFocus::Main
@@ -2153,6 +2178,63 @@ impl Renderer {
             SplitFocus::Btw
         };
         self.scroll_split_pane(pane, delta)
+    }
+
+    /// Scrolls for one wheel notch. The first row moves at once, so the wheel
+    /// answers immediately; [`Renderer::drain_wheel`] moves the rest over the
+    /// next refreshes. A notch that lands while a glide in the same direction is
+    /// still running joins it and is painted with the next share, so a fast spin
+    /// costs one paint per refresh instead of one per notch and never trails
+    /// behind the wheel.
+    pub fn wheel_at(&mut self, column: u16, row: u16, delta: isize) -> bool {
+        if let Some(drain) = self.wheel_drain.as_mut()
+            && drain.rows.signum() == delta.signum()
+        {
+            drain.rows += delta;
+            return false;
+        }
+        let now = Instant::now();
+        self.wheel_drain = Some(WheelDrain { column, row, rows: delta, due: now });
+        self.drain_wheel(now)
+    }
+
+    /// When the next share of a wheel glide is due, if one is running.
+    pub fn wheel_deadline(&self) -> Option<Instant> {
+        self.wheel_drain.as_ref().map(|drain| drain.due)
+    }
+
+    /// Scrolls the share of the pending wheel rows that is due: a third of what
+    /// is left, at least one row. A single notch glides one row per refresh, and
+    /// a pile-up from a fast spin is caught up within a few refreshes. The glide
+    /// stops at either end of the content. Reports whether to repaint.
+    pub fn drain_wheel(&mut self, now: Instant) -> bool {
+        let Some(drain) = self.wheel_drain.take() else {
+            return false;
+        };
+        if now < drain.due {
+            self.wheel_drain = Some(drain);
+            return false;
+        }
+        let step = drain.rows.signum() * ((drain.rows.abs() + 2) / 3);
+        let before = self.scroll_offsets();
+        let repaint = self.scroll_at(drain.column, drain.row, step);
+        let rows = drain.rows - step;
+        if rows != 0 && self.scroll_offsets() != before {
+            self.wheel_drain = Some(WheelDrain { rows, due: now + WHEEL_FRAME, ..drain });
+        }
+        repaint
+    }
+
+    /// Every offset a wheel can move. A scroll also reports a repaint when it
+    /// only clears a selection, so this is what tells the glide it hit an end.
+    fn scroll_offsets(&self) -> [usize; 5] {
+        [
+            self.scroll_back,
+            self.split_main_scroll_back,
+            self.split_btw_scroll_back,
+            self.side_panel_scroll,
+            self.side_panel_diff_scroll,
+        ]
     }
 
     fn scroll_split_pane(&mut self, pane: SplitFocus, delta: isize) -> bool {
@@ -2170,6 +2252,9 @@ impl Renderer {
     /// Returns the fullscreen transcript to its newest position. Inline mode
     /// leaves scrolling to the terminal's own scrollback.
     pub fn scroll_to_bottom(&mut self) -> bool {
+        // Otherwise the rest of an upward glide would pull the view back off the
+        // newest end right after a send or a Ctrl+↓.
+        self.wheel_drain = None;
         if self.mode != RenderMode::Fullscreen {
             return false;
         }
@@ -2222,6 +2307,7 @@ impl Renderer {
     /// Places a previously sent prompt at the top of the fullscreen transcript,
     /// or as high as the remaining rows allow when it is near the newest end.
     pub fn scroll_to_prompt(&mut self, block_id: u64) -> bool {
+        self.wheel_drain = None;
         if self.mode != RenderMode::Fullscreen || self.last_transcript_rows == 0 {
             return false;
         }
@@ -2317,6 +2403,7 @@ impl Renderer {
         self.reusable_display_prefix = 0;
         self.wrapped_width = 0;
         self.scroll_back = 0;
+        self.wheel_drain = None;
         self.expanded_tools.clear();
         self.response_collapse = None;
         self.progress_group_rows.clear();
@@ -2344,6 +2431,9 @@ impl Renderer {
     }
 
     pub fn end_split(&mut self) {
+        // A glide begun over a pane that is going away must not carry on in
+        // the transcript that takes its place.
+        self.wheel_drain = None;
         self.split_history.clear();
         self.split_active = false;
         self.split_main_rows = 0;
@@ -3733,6 +3823,7 @@ impl Renderer {
         });
         if key.as_ref().map(|key| &key.0) != self.subagent_view_key.as_ref().map(|key| &key.0) {
             self.scroll_back = 0;
+            self.wheel_drain = None;
             self.history_view_rows_anchor = None;
             self.history_view_start_anchor = None;
             self.selection.clear();
@@ -24890,6 +24981,72 @@ mod tests {
 
         assert!(renderer.scroll(100));
         assert_eq!(renderer.scroll_back, 36);
+    }
+
+    #[test]
+    fn a_wheel_notch_moves_one_row_at_once_and_glides_the_rest() {
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.wrapped = text_rows(30, "t");
+
+        assert!(renderer.wheel_at(0, 0, 3));
+        assert_eq!(renderer.scroll_back, 1);
+        let due = renderer.wheel_deadline().expect("the notch keeps gliding");
+        assert!(!renderer.drain_wheel(due - Duration::from_millis(1)));
+        assert_eq!(renderer.scroll_back, 1);
+        assert!(renderer.drain_wheel(due));
+        assert_eq!(renderer.scroll_back, 2);
+        let due = renderer.wheel_deadline().expect("one row is left");
+        assert!(renderer.drain_wheel(due));
+        assert_eq!(renderer.scroll_back, 3);
+        assert_eq!(renderer.wheel_deadline(), None);
+    }
+
+    #[test]
+    fn wheel_notches_during_a_glide_join_it_and_a_reversal_starts_over() {
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.wrapped = text_rows(60, "t");
+
+        assert!(renderer.wheel_at(0, 0, 3));
+        // Joining notches wait for the next share instead of painting each.
+        assert!(!renderer.wheel_at(0, 0, 3));
+        assert!(!renderer.wheel_at(0, 0, 3));
+        assert_eq!(renderer.scroll_back, 1);
+        let due = renderer.wheel_deadline().unwrap();
+        assert!(renderer.drain_wheel(due));
+        // A third of the eight rows left, rounded up.
+        assert_eq!(renderer.scroll_back, 4);
+
+        assert!(renderer.wheel_at(0, 0, -3));
+        assert_eq!(renderer.scroll_back, 3);
+        while let Some(due) = renderer.wheel_deadline() {
+            renderer.drain_wheel(due);
+        }
+        assert_eq!(renderer.scroll_back, 1);
+    }
+
+    #[test]
+    fn a_wheel_glide_stops_at_the_end_and_yields_to_scroll_commands() {
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.wrapped = text_rows(2, "t");
+
+        assert!(renderer.wheel_at(0, 0, 3));
+        let due = renderer.wheel_deadline().unwrap();
+        assert!(renderer.drain_wheel(due));
+        let due = renderer.wheel_deadline().unwrap();
+        assert!(!renderer.drain_wheel(due));
+        assert_eq!(renderer.scroll_back, 2);
+        assert_eq!(renderer.wheel_deadline(), None);
+
+        renderer.wrapped = text_rows(30, "t");
+        assert!(renderer.wheel_at(0, 0, 3));
+        assert!(renderer.scroll_to_bottom());
+        assert_eq!(renderer.wheel_deadline(), None);
+        assert_eq!(renderer.scroll_back, 0);
+
+        assert!(renderer.wheel_at(0, 0, 3));
+        assert!(renderer.scroll(5));
+        assert_eq!(renderer.wheel_deadline(), None);
+        assert_eq!(renderer.scroll_back, 6);
     }
 
     /// 패널 위쪽과 변경 섹션은 한 벌의 줄로 합쳐지지만 각자의 오프셋에서
