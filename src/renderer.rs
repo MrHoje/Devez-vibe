@@ -6558,6 +6558,7 @@ enum Tone {
     EffortXHigh,
     EffortMax,
     EffortUltra,
+    EffortPersistent,
     StatusText,
     StatusSeparator,
     UserPrompt,
@@ -6596,6 +6597,7 @@ enum Tone {
     StatusEffortXHigh,
     StatusEffortMax,
     StatusEffortUltra,
+    StatusEffortPersistent,
     AgentStandard,
     AgentPlanner,
     AgentGoalRunner,
@@ -9198,6 +9200,7 @@ fn effort_step_label(effort: &str, selected: bool, compact: bool) -> String {
         "xhigh" => "XH",
         "max" => "MAX",
         "ultra" => "U",
+        "persistent" => "P",
         unknown => unknown,
     }
     .to_owned()
@@ -15042,6 +15045,7 @@ fn effort_tone(effort: &str) -> Option<Tone> {
         "xhigh" => Tone::EffortXHigh,
         "max" => Tone::EffortMax,
         "ultra" => Tone::EffortUltra,
+        "persistent" => Tone::EffortPersistent,
         _ => return None,
     })
 }
@@ -15589,6 +15593,7 @@ fn status_effort_tone(effort: &str) -> Option<Tone> {
         "xhigh" => Tone::StatusEffortXHigh,
         "max" => Tone::StatusEffortMax,
         "ultra" => Tone::StatusEffortUltra,
+        "persistent" => Tone::StatusEffortPersistent,
         _ => return None,
     })
 }
@@ -15615,6 +15620,7 @@ fn tone_rgb(tone: Tone) -> Option<Rgb> {
         Tone::EffortXHigh => palette.status.effort_xhigh,
         Tone::EffortMax => palette.status.effort_max,
         Tone::EffortUltra => palette.status.effort_ultra,
+        Tone::EffortPersistent => palette.status.effort_persistent,
         Tone::StatusText => palette.status.text,
         Tone::StatusSeparator => palette.status.separator,
         Tone::UserPrompt => palette.foreground,
@@ -15647,6 +15653,7 @@ fn tone_rgb(tone: Tone) -> Option<Rgb> {
         Tone::StatusEffortXHigh => palette.status.effort_xhigh,
         Tone::StatusEffortMax => palette.status.effort_max,
         Tone::StatusEffortUltra => palette.status.effort_ultra,
+        Tone::StatusEffortPersistent => palette.status.effort_persistent,
         // Each role owns a colour per theme (Builder sky blue, Planner green),
         // so every role keeps its weight on a light background as well as on
         // a dark one.
@@ -30036,6 +30043,30 @@ mod tests {
 
         assert_eq!(selected.text, "│ ULTRA │");
         assert_eq!(selected.tone, Tone::EffortUltra);
+    }
+
+    #[test]
+    fn codex_persistent_effort_gets_its_own_teal_and_a_compact_label() {
+        let mut slider = EffortSlider {
+            efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+                .map(ToOwned::to_owned)
+                .to_vec(),
+            selected: 2,
+            detail: None,
+            ultracode: None,
+        };
+        // 좁은 화면에서는 ultra의 U처럼 P로 줄인다.
+        assert!(painted(&effort_step_lines(&slider, 40)[1]).trim().ends_with("› U › P"));
+
+        slider.selected = 6;
+        let lines = effort_step_lines(&slider, 80);
+        let selected = lines[1].tail.iter().find(|span| span.bold).expect("selected effort");
+        assert_eq!(selected.text, "│ PERSISTENT │");
+        assert_eq!(selected.tone, Tone::EffortPersistent);
+        assert_eq!(status_effort_tone("persistent"), Some(Tone::StatusEffortPersistent));
+        let teal = theme::palette().status.effort_persistent;
+        assert_eq!(tone_rgb(Tone::EffortPersistent), Some(teal));
+        assert_eq!(tone_rgb(Tone::StatusEffortPersistent), Some(teal));
     }
 
     #[test]

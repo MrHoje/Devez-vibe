@@ -244,6 +244,11 @@ pub struct StatusLinePalette {
     /// The tier past `max`. Carries on the ramp's hue walk into magenta so it
     /// reads as "beyond max" rather than as a second red.
     pub effort_ultra: Rgb,
+    /// Codex's `persistent` tier (keeps working past the deliverable). Teal sits
+    /// off the low→ultra ramp so it never reads as one of its steps. Gray and Soft
+    /// Pink take a lighter teal because their dark `medium` green would match the
+    /// darker one in lightness.
+    pub effort_persistent: Rgb,
     /// The 5h window segment (`TIME`).
     pub five_hour: Rgb,
     /// The `week:` segment (`WEEK`).
@@ -297,6 +302,7 @@ pub const MINIMAL: ThemePalette = ThemePalette {
         effort_xhigh: Rgb(0x7C, 0x00, 0xD1),
         effort_max: Rgb(0xD1, 0x00, 0x00),
         effort_ultra: Rgb(0xC2, 0x00, 0x78),
+        effort_persistent: Rgb(0x0F, 0x76, 0x6E),
         five_hour: Rgb(0x00, 0x5E, 0xD1),
         weekly: Rgb(0x35, 0x00, 0xD1),
     },
@@ -367,6 +373,7 @@ pub const SOFT: ThemePalette = ThemePalette {
         effort_xhigh: Rgb(0x79, 0x00, 0xCC),
         effort_max: Rgb(0xCC, 0x00, 0x00),
         effort_ultra: Rgb(0xBD, 0x00, 0x74),
+        effort_persistent: Rgb(0x0F, 0x76, 0x6E),
         five_hour: Rgb(0x00, 0x5B, 0xCC),
         weekly: Rgb(0x33, 0x00, 0xCC),
     },
@@ -437,6 +444,7 @@ pub const DARK: ThemePalette = ThemePalette {
         effort_xhigh: Rgb(0x9A, 0x77, 0xDB),
         effort_max: Rgb(0xD7, 0x65, 0x64),
         effort_ultra: Rgb(0xDD, 0x7F, 0xB8),
+        effort_persistent: Rgb(0x4D, 0xB6, 0xAC),
         five_hour: Rgb(0x57, 0x91, 0xD7),
         weekly: Rgb(0x93, 0x7B, 0xD7),
     },
@@ -510,6 +518,7 @@ pub const GRAY: ThemePalette = ThemePalette {
         effort_xhigh: Rgb(0x65, 0x49, 0x7B),
         effort_max: Rgb(0xC2, 0x41, 0x3E),
         effort_ultra: Rgb(0xC2, 0x00, 0x78),
+        effort_persistent: Rgb(0x0D, 0x94, 0x88),
         five_hour: Rgb(0x32, 0x6A, 0xA5),
         weekly: Rgb(0x76, 0x55, 0x8F),
     },
@@ -582,6 +591,7 @@ pub const SOFT_PINK: ThemePalette = ThemePalette {
         effort_xhigh: Rgb(0x70, 0x46, 0x7E),
         effort_max: Rgb(0xC2, 0x41, 0x3E),
         effort_ultra: Rgb(0xBD, 0x00, 0x74),
+        effort_persistent: Rgb(0x0D, 0x94, 0x88),
         five_hour: Rgb(0x32, 0x6A, 0x9F),
         weekly: Rgb(0x84, 0x58, 0x8F),
     },
@@ -654,6 +664,7 @@ pub const MIDNIGHT: ThemePalette = ThemePalette {
         effort_xhigh: Rgb(0x9A, 0x77, 0xDB),
         effort_max: Rgb(0xD7, 0x65, 0x64),
         effort_ultra: Rgb(0xDD, 0x7F, 0xB8),
+        effort_persistent: Rgb(0x4D, 0xB6, 0xAC),
         five_hour: Rgb(0x57, 0x91, 0xD7),
         weekly: Rgb(0x93, 0x7B, 0xD7),
     },
@@ -1028,6 +1039,7 @@ mod tests {
                     ("eff: xhigh", status.effort_xhigh),
                     ("eff: max", status.effort_max),
                     ("eff: ultra", status.effort_ultra),
+                    ("eff: persistent", status.effort_persistent),
                 ],
             );
         }
@@ -1055,6 +1067,7 @@ mod tests {
                 ("eff: xhigh", status.effort_xhigh),
                 ("eff: max", status.effort_max),
                 ("eff: ultra", status.effort_ultra),
+                ("eff: persistent", status.effort_persistent),
                 ("5h", status.five_hour),
                 ("week", status.weekly),
             ];
