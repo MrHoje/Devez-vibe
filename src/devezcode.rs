@@ -19,7 +19,7 @@ use std::{
     io::Write,
     path::PathBuf,
     process,
-    sync::{Mutex, PoisonError},
+    sync::{Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -45,9 +45,11 @@ const CHAT_ITEMS: usize = 80;
 const CHAT_TEXT_CHARS: usize = 12_000;
 /// 흐르는 답만 바뀐 프레임은 이 간격으로만 쓴다. 확정된 블록과 질문은 바로 쓴다.
 const CHAT_LIVE_INTERVAL: Duration = Duration::from_millis(250);
-/// 휴대폰이 보낼 수 있는 설정 명령과 백그라운드 작업 멈추기. DevezCode가 넘긴 파일의 다른 줄은 버린다.
-const PHONE_COMMANDS: [&str; 7] =
-    ["/provider", "/model", "/effort", "/ultracode", "/vibemode", "/agent", "/stop-task"];
+/// 휴대폰이 보낼 수 있는 설정 명령과 백그라운드 작업 멈추기, DevezCode 스크롤 덮개가 화면을
+/// 넘겨줄 때의 스크롤 위치. DevezCode가 넘긴 파일의 다른 줄은 버린다.
+const PHONE_COMMANDS: [&str; 8] = [
+    "/provider", "/model", "/effort", "/ultracode", "/vibemode", "/agent", "/stop-task", "/scroll-row",
+];
 
 static REPORTER: Mutex<Option<Reporter>> = Mutex::new(None);
 
@@ -153,6 +155,15 @@ pub fn init() {
     reporter.write("waiting", READY);
     let mut slot = REPORTER.lock().unwrap_or_else(PoisonError::into_inner);
     *slot = Some(reporter);
+}
+
+/// DevezCode가 스크롤 덮개를 켠 방(`DEVEZCODE_SCROLL_ROWS=1`)에서만 대화 줄을 화면 흐름에
+/// 함께 실어 보낸다. 덮개를 모르는 호스트와 다른 터미널에는 보내지 않는다.
+pub fn scroll_rows_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        env::var_os("DEVEZCODE_SCROLL_ROWS").is_some_and(|value| value == "1") && room_id().is_some()
+    })
 }
 
 /// Returns the DevezCode room this process belongs to, when launched by the host.

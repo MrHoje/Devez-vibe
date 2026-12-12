@@ -2508,7 +2508,10 @@ async fn event_loop(
                     && let Some(command) = devezcode::take_command()
                 {
                     action_focus = SplitFocus::Main;
-                    state.run_phone_command(&command)
+                    match scroll_row_command(renderer, &command) {
+                        Some(redraw) => Action::Tick(redraw),
+                        None => state.run_phone_command(&command),
+                    }
                 } else {
                     let main_tick = state.render_tick();
                     let btw_tick = btw_state.as_mut().map(AppState::render_tick);
@@ -2687,6 +2690,18 @@ async fn event_loop(
         }
     }
     Ok(())
+}
+
+/// DevezCode's scroll overlay hands the view back with `/scroll-row N` (row N on
+/// top), `/scroll-row end` (the newest end) and asks for every row again with
+/// `/scroll-row sync`. Returns whether to repaint, or `None` for other commands.
+fn scroll_row_command(renderer: &mut Renderer, command: &str) -> Option<bool> {
+    let target = command.strip_prefix("/scroll-row ")?;
+    Some(match target.trim() {
+        "end" => renderer.scroll_to_bottom(),
+        "sync" => renderer.resend_rows(),
+        row => row.parse().is_ok_and(|row| renderer.scroll_to_row(row)),
+    })
 }
 
 const WHEEL_ROWS: isize = 3;
@@ -11710,6 +11725,17 @@ b");
 
         assert_eq!(click(&mut renderer, 3).as_deref(), Some("https://example.com"));
         assert_eq!(click(&mut renderer, 40), None);
+    }
+
+    #[test]
+    fn scroll_row_commands_hand_the_view_back_and_leave_the_rest_alone() {
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        assert_eq!(scroll_row_command(&mut renderer, "/scroll-row 12"), Some(true));
+        // Already at the newest end, so nothing moves and nothing repaints.
+        assert_eq!(scroll_row_command(&mut renderer, "/scroll-row end"), Some(false));
+        assert_eq!(scroll_row_command(&mut renderer, "/scroll-row sync"), Some(true));
+        assert_eq!(scroll_row_command(&mut renderer, "/scroll-row up"), Some(false));
+        assert_eq!(scroll_row_command(&mut renderer, "/model claude"), None);
     }
 
 }

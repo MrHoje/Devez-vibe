@@ -950,6 +950,27 @@ struct WheelDrain {
 /// two refreshes of the first row.
 const WHEEL_FRAME: Duration = Duration::from_millis(16);
 
+/// What DevezCode's scroll overlay already holds of the fullscreen transcript.
+/// A frame only sends the rows that changed since, so a streaming answer costs a
+/// row or two per frame instead of the whole history.
+#[derive(Default)]
+struct RowsExport {
+    generation: u64,
+    total_width: usize,
+    main_width: usize,
+    /// Display row index of `rows[0]`.
+    base: usize,
+    rows: Vec<PaintLine>,
+    /// Viewport start, viewport height and the screen row the transcript starts on.
+    geometry: (usize, usize, usize),
+    /// The overlay was told to stand down (split view); the next frame resends all.
+    off: bool,
+}
+
+/// shortcut: the overlay reaches back this many rows only, raise it if reading
+/// further back through the overlay is asked for (the TUI still scrolls it all).
+const ROWS_EXPORT_MAX: usize = 2000;
+
 pub struct Renderer {
     out: BufWriter<ScreenLog>,
     rex_activity: crate::rex_activity::Reporter,
@@ -1011,6 +1032,8 @@ pub struct Renderer {
     scroll_back: usize,
     /// Wheel rows not yet scrolled; see [`Renderer::wheel_at`].
     wheel_drain: Option<WheelDrain>,
+    /// Transcript rows already sent to DevezCode's scroll overlay.
+    rows_export: Option<RowsExport>,
     /// The transcript already wrapped for `wrapped_width`. Fullscreen repaints
     /// the whole screen every keystroke, and re-wrapping the transcript each
     /// time would make typing cost O(transcript).
@@ -1896,6 +1919,7 @@ impl Renderer {
             split_selection_focus: None,
             scroll_back: 0,
             wheel_drain: None,
+            rows_export: None,
             wrapped: Vec::new(),
             fullscreen_display_lines: Vec::new(),
             reusable_display_prefix: 0,
@@ -2235,6 +2259,101 @@ impl Renderer {
             self.side_panel_scroll,
             self.side_panel_diff_scroll,
         ]
+    }
+
+    /// Puts transcript row `row` at the top of the view. DevezCode's scroll
+    /// overlay asks for this when it hands the screen back, so the terminal
+    /// shows the rows the overlay was showing. Taken on the next render, the
+    /// first place the viewport height is known.
+    pub fn scroll_to_row(&mut self, row: usize) -> bool {
+        if self.mode != RenderMode::Fullscreen || self.split_active {
+            return false;
+        }
+        self.wheel_drain = None;
+        self.history_view_rows_anchor = None;
+        self.history_view_start_anchor = Some(row);
+        self.clear_selection();
+        true
+    }
+
+    /// Makes the next frame send every transcript row to the scroll overlay
+    /// again, for an overlay that lost its copy (a reloaded page).
+    pub fn resend_rows(&mut self) -> bool {
+        self.rows_export = None;
+        true
+    }
+
+    /// The transcript rows DevezCode's scroll overlay is missing after this
+    /// frame, as one OSC 777 `devez-rows-v1` message, or `None` when it already
+    /// holds them all. Each row is the cells this frame paints for it, without
+    /// selection or hover.
+    fn rows_export_message(
+        &mut self,
+        total_width: usize,
+        view_rows: usize,
+        start: usize,
+        top: usize,
+    ) -> Option<String> {
+        let main_width = self.side_panel.map_or(total_width, |layout| layout.main_width);
+        let background_width = self.side_panel.map(|layout| layout.main_width);
+        let lines = &self.fullscreen_display_lines;
+        let export = self.rows_export.get_or_insert_with(RowsExport::default);
+        let base = lines.len().saturating_sub(ROWS_EXPORT_MAX);
+        let fresh = export.off || export.total_width != total_width || export.main_width != main_width;
+        if fresh {
+            *export = RowsExport {
+                generation: export.generation + 1,
+                total_width,
+                main_width,
+                base,
+                ..RowsExport::default()
+            };
+        } else if base >= export.base {
+            let dropped = (base - export.base).min(export.rows.len());
+            export.rows.drain(..dropped);
+            export.base = base;
+        } else {
+            // The transcript shrank below what was sent, as after a clear.
+            export.rows.clear();
+            export.base = base;
+        }
+        let from = base
+            + lines[base..]
+                .iter()
+                .zip(&export.rows)
+                .take_while(|(line, sent)| line == sent)
+                .count();
+        let geometry = (start, view_rows, top);
+        if !fresh
+            && from == lines.len()
+            && export.rows.len() == lines.len() - base
+            && geometry == export.geometry
+        {
+            return None;
+        }
+        let rows: Vec<serde_json::Value> = lines[from..]
+            .iter()
+            .map(|line| export_row(line, total_width, main_width, background_width))
+            .collect();
+        export.rows.truncate(from - base);
+        export.rows.extend_from_slice(&lines[from..]);
+        export.geometry = geometry;
+        let message = serde_json::json!({
+            "v": 1, "g": export.generation, "b": base, "n": lines.len(), "f": from,
+            "s": start, "h": view_rows, "y": top, "w": main_width, "r": rows,
+        });
+        Some(format!("\x1b]777;devez-rows-v1;{}\x07", ascii_json(&message)))
+    }
+
+    /// Tells the overlay to stand down while split view owns the screen. The
+    /// first full frame after it resends every row.
+    fn rows_export_off(&mut self) -> Option<String> {
+        let export = self.rows_export.get_or_insert_with(RowsExport::default);
+        if export.off {
+            return None;
+        }
+        export.off = true;
+        Some("\x1b]777;devez-rows-v1;{\"v\":1,\"off\":1}\x07".to_owned())
     }
 
     fn scroll_split_pane(&mut self, pane: SplitFocus, delta: isize) -> bool {
@@ -4012,6 +4131,11 @@ impl Renderer {
         self.last_width = width;
         self.last_total_width = width;
         self.last_height = height as u16;
+        if crate::devezcode::scroll_rows_enabled()
+            && let Some(message) = self.rows_export_off()
+        {
+            queue!(self.out, Print(message))?;
+        }
         self.out.flush()?;
         Ok(())
     }
@@ -4601,6 +4725,12 @@ impl Renderer {
             plan_geometry_changed,
             stream_fade,
         )?;
+        if crate::devezcode::scroll_rows_enabled()
+            && let Some(message) =
+                self.rows_export_message(usize::from(total_width), view_rows, start, plan_rows)
+        {
+            queue!(self.out, Print(message))?;
+        }
         self.previous_lines = screen;
         self.cursor_line = cursor_line;
         self.cursor_col = frame.cursor_col;
@@ -5377,6 +5507,88 @@ fn paint_text_into_frame(
         frame.write(*column, row, unit, style);
         *column = end;
     }
+}
+
+/// One transcript row as DevezCode's scroll overlay draws it: runs of
+/// `[column, text, foreground, background, flags]`. An ASCII run carries a
+/// string, one character per cell. Any other glyph run carries one entry per
+/// cell, `""` where a wide glyph continues, so the overlay can pin every glyph to
+/// its column whatever width its font gives it. Colours are 0xRRGGBB, or null for
+/// the terminal's own; flags are 1 bold, 2 italic, 4 underline, 8 strike. Blank
+/// cells in the terminal's own colours are left out.
+fn export_row(
+    line: &PaintLine,
+    total_width: usize,
+    main_width: usize,
+    background_width: Option<usize>,
+) -> serde_json::Value {
+    use serde_json::Value;
+    let mut frame = CellFrame::new(total_width, 1);
+    paint_line_into_frame(&mut frame, 0, line, None, None, background_width);
+    let end = main_width.min(total_width);
+    let ascii = |cell: &Cell| !cell.continuation && cell.glyph.len() == 1 && cell.glyph.is_ascii();
+    let colour = |rgb: Option<Rgb>| {
+        rgb.map_or(Value::Null, |Rgb(r, g, b)| {
+            Value::from(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b))
+        })
+    };
+    let mut runs = Vec::new();
+    let mut column = 0;
+    while column < end {
+        let start = column;
+        let style = frame.cell(column, 0).style;
+        let text = if ascii(frame.cell(column, 0)) {
+            let mut text = String::new();
+            while column < end && ascii(frame.cell(column, 0)) && frame.cell(column, 0).style == style {
+                text.push_str(&frame.cell(column, 0).glyph);
+                column += 1;
+            }
+            if style == CellStyle::plain() && text.bytes().all(|byte| byte == b' ') {
+                continue;
+            }
+            Value::String(text)
+        } else {
+            let mut cells = Vec::new();
+            while column < end {
+                let cell = frame.cell(column, 0);
+                if cell.style != style || (column > start && ascii(cell)) {
+                    break;
+                }
+                cells.push(Value::String(if cell.continuation { String::new() } else { cell.glyph.clone() }));
+                column += 1;
+            }
+            Value::Array(cells)
+        };
+        let flags = u8::from(style.bold)
+            | u8::from(style.italic) << 1
+            | u8::from(style.underlined) << 2
+            | u8::from(style.crossed_out) << 3;
+        runs.push(Value::Array(vec![
+            Value::from(start),
+            text,
+            colour(style.foreground),
+            colour(style.background),
+            Value::from(flags),
+        ]));
+    }
+    Value::Array(runs)
+}
+
+/// JSON with every non-ASCII character escaped, so the message crosses ConPTY
+/// and the host's byte handling as plain ASCII.
+fn ascii_json(value: &serde_json::Value) -> String {
+    let text = value.to_string();
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            escaped.push(ch);
+        } else {
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                escaped.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    escaped
 }
 
 fn paint_line_into_frame(
@@ -25047,6 +25259,79 @@ mod tests {
         assert!(renderer.scroll(5));
         assert_eq!(renderer.wheel_deadline(), None);
         assert_eq!(renderer.scroll_back, 6);
+    }
+
+    fn rows_message(message: Option<String>) -> serde_json::Value {
+        let message = message.expect("a rows message");
+        let json = message
+            .strip_prefix("\x1b]777;devez-rows-v1;")
+            .and_then(|rest| rest.strip_suffix('\x07'))
+            .expect("framed as OSC 777");
+        assert!(json.is_ascii());
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn rows_export_sends_only_what_the_overlay_is_missing() {
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.fullscreen_display_lines = text_rows(5, "t");
+
+        let first = rows_message(renderer.rows_export_message(40, 3, 2, 1));
+        assert_eq!((first["g"].as_u64(), first["f"].as_u64(), first["n"].as_u64()), (Some(1), Some(0), Some(5)));
+        assert_eq!((first["s"].as_u64(), first["h"].as_u64(), first["y"].as_u64()), (Some(2), Some(3), Some(1)));
+        assert_eq!(first["r"].as_array().map(Vec::len), Some(5));
+        assert_eq!(renderer.rows_export_message(40, 3, 2, 1), None);
+
+        renderer.fullscreen_display_lines[4] = PaintLine::plain("streamed");
+        renderer.fullscreen_display_lines.push(PaintLine::plain("more"));
+        let streamed = rows_message(renderer.rows_export_message(40, 3, 3, 1));
+        assert_eq!((streamed["f"].as_u64(), streamed["n"].as_u64()), (Some(4), Some(6)));
+        assert_eq!(streamed["r"].as_array().map(Vec::len), Some(2));
+
+        let moved = rows_message(renderer.rows_export_message(40, 3, 1, 1));
+        assert_eq!((moved["f"].as_u64(), moved["s"].as_u64()), (Some(6), Some(1)));
+        assert_eq!(moved["r"].as_array().map(Vec::len), Some(0));
+
+        // A new width rewraps everything, so the overlay starts over.
+        let rewrapped = rows_message(renderer.rows_export_message(60, 3, 1, 1));
+        assert_eq!((rewrapped["g"].as_u64(), rewrapped["f"].as_u64()), (Some(2), Some(0)));
+
+        // Split view stands the overlay down once; coming back resends all.
+        assert!(renderer.rows_export_off().is_some());
+        assert!(renderer.rows_export_off().is_none());
+        let back = rows_message(renderer.rows_export_message(60, 3, 1, 1));
+        assert_eq!((back["g"].as_u64(), back["f"].as_u64()), (Some(3), Some(0)));
+
+        renderer.fullscreen_display_lines.truncate(2);
+        let cleared = rows_message(renderer.rows_export_message(60, 3, 0, 1));
+        assert_eq!((cleared["f"].as_u64(), cleared["n"].as_u64()), (Some(2), Some(2)));
+    }
+
+    #[test]
+    fn exported_rows_pin_wide_glyphs_to_their_cells_and_skip_blank_ones() {
+        let row = export_row(&PaintLine::plain("ab 가c"), 20, 20, None);
+        let runs = row.as_array().unwrap();
+        let columns: Vec<u64> = runs.iter().map(|run| run[0].as_u64().unwrap()).collect();
+        assert_eq!(columns, [0, 3, 5]);
+        assert_eq!(runs[0][1], "ab ");
+        assert_eq!(runs[1][1], serde_json::json!(["가", ""]));
+        assert_eq!(runs[2][1], "c");
+        let text = serde_json::json!({ "t": "가😀" });
+        let escaped = ascii_json(&text);
+        assert!(escaped.is_ascii());
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&escaped).unwrap(), text);
+    }
+
+    #[test]
+    fn scroll_to_row_takes_effect_on_the_next_frame_and_cancels_a_glide() {
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.wrapped = text_rows(30, "t");
+        assert!(renderer.wheel_at(0, 0, 3));
+        assert!(renderer.scroll_to_row(7));
+        assert_eq!(renderer.wheel_deadline(), None);
+        assert_eq!(renderer.history_view_start_anchor, Some(7));
+        assert!(renderer.resend_rows());
+        assert!(renderer.rows_export.is_none());
     }
 
     /// 패널 위쪽과 변경 섹션은 한 벌의 줄로 합쳐지지만 각자의 오프셋에서
