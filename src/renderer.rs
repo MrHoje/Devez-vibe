@@ -961,8 +961,9 @@ struct RowsExport {
     /// Display row index of `rows[0]`.
     base: usize,
     rows: Vec<PaintLine>,
-    /// Viewport start, viewport height and the screen row the transcript starts on.
-    geometry: (usize, usize, usize),
+    /// Viewport start, viewport height, the screen row the transcript starts on
+    /// and the screen row of the scroll-to-bottom control.
+    geometry: (usize, usize, usize, Option<usize>),
     /// The overlay was told to stand down (split view); the next frame resends all.
     off: bool,
 }
@@ -2295,13 +2296,16 @@ impl Renderer {
     /// The transcript rows DevezCode's scroll overlay is missing after this
     /// frame, as one OSC 777 `devez-rows-v1` message, or `None` when it already
     /// holds them all. Each row is the cells this frame paints for it, without
-    /// selection or hover.
+    /// selection or hover. `control` is the scroll-to-bottom control and the
+    /// screen row it floats on: the overlay scrolls above the bottom while the
+    /// TUI still sits there and paints none, so it draws this one itself.
     fn rows_export_message(
         &mut self,
         total_width: usize,
         view_rows: usize,
         start: usize,
         top: usize,
+        control: Option<&(usize, PaintLine)>,
     ) -> Option<String> {
         let main_width = self.side_panel.map_or(total_width, |layout| layout.main_width);
         let background_width = self.side_panel.map(|layout| layout.main_width);
@@ -2332,7 +2336,7 @@ impl Renderer {
                 .zip(&export.rows)
                 .take_while(|(line, sent)| line == sent)
                 .count();
-        let geometry = (start, view_rows, top);
+        let geometry = (start, view_rows, top, control.map(|(row, _)| *row));
         if !fresh
             && from == lines.len()
             && export.rows.len() == lines.len() - base
@@ -2344,12 +2348,15 @@ impl Renderer {
             .iter()
             .map(|line| export_row(line, total_width, main_width, background_width))
             .collect();
+        let control = control.map_or(serde_json::Value::Null, |(row, line)| {
+            serde_json::json!([row, export_control(line, total_width, main_width)])
+        });
         export.rows.truncate(from - base);
         export.rows.extend_from_slice(&lines[from..]);
         export.geometry = geometry;
         let message = serde_json::json!({
             "v": 1, "g": export.generation, "b": base, "n": lines.len(), "f": from,
-            "s": start, "h": view_rows, "y": top, "w": main_width, "r": rows,
+            "s": start, "h": view_rows, "y": top, "w": main_width, "r": rows, "c": control,
         });
         Some(format!("\x1b]777;devez-rows-v1;{}\x07", ascii_json(&message)))
     }
@@ -2484,22 +2491,7 @@ impl Renderer {
         if self.mode != RenderMode::Fullscreen || self.scroll_back == 0 {
             return None;
         }
-        let text = " Scroll to bottom (Ctrl+↓) ";
-        let start = usize::from(width).saturating_sub(UnicodeWidthStr::width(text)) / 2;
-        Some(PaintLine {
-            prefix: " ".repeat(start),
-            prefix_tone: Tone::Plain,
-            text: text.to_owned(),
-            tone: Tone::ScrollToBottom,
-            bold: false,
-            tool_heading: None,
-            pick: Some(PickRegions::span(
-                start,
-                start + UnicodeWidthStr::width(text),
-                Pick::ScrollToBottom,
-            )),
-            tail: Vec::new(),
-        })
+        Some(scroll_to_bottom_line(width))
     }
 
     /// Rows currently visible in the transcript viewport.
@@ -4734,11 +4726,18 @@ impl Renderer {
             plan_geometry_changed,
             stream_fade,
         )?;
-        if crate::devezcode::scroll_rows_enabled()
-            && let Some(message) =
-                self.rows_export_message(usize::from(total_width), view_rows, start, plan_rows)
-        {
-            queue!(self.out, Print(message))?;
+        if crate::devezcode::scroll_rows_enabled() {
+            let control = scroll_to_bottom_overlay_row(view_rows, frame.composer_index)
+                .map(|row| (plan_rows + row, scroll_to_bottom_line(width)));
+            if let Some(message) = self.rows_export_message(
+                usize::from(total_width),
+                view_rows,
+                start,
+                plan_rows,
+                control.as_ref(),
+            ) {
+                queue!(self.out, Print(message))?;
+            }
         }
         self.previous_lines = screen;
         self.cursor_line = cursor_line;
@@ -5531,10 +5530,22 @@ fn export_row(
     main_width: usize,
     background_width: Option<usize>,
 ) -> serde_json::Value {
-    use serde_json::Value;
     let mut frame = CellFrame::new(total_width, 1);
     paint_line_into_frame(&mut frame, 0, line, None, None, background_width);
-    let end = main_width.min(total_width);
+    frame_runs(&frame, main_width.min(total_width))
+}
+
+/// The scroll-to-bottom control as it paints over its row, unhovered: runs
+/// for the button's cells only, so the overlay covers just those.
+fn export_control(line: &PaintLine, total_width: usize, main_width: usize) -> serde_json::Value {
+    let mut frame = CellFrame::new(total_width, 1);
+    paint_scroll_to_bottom_into_frame(&mut frame, 0, line, false);
+    frame_runs(&frame, main_width.min(total_width))
+}
+
+/// Runs for the first `end` cells of a one-row frame, leaving out blank plain cells.
+fn frame_runs(frame: &CellFrame, end: usize) -> serde_json::Value {
+    use serde_json::Value;
     let ascii = |cell: &Cell| !cell.continuation && cell.glyph.len() == 1 && cell.glyph.is_ascii();
     let colour = |rgb: Option<Rgb>| {
         rgb.map_or(Value::Null, |Rgb(r, g, b)| {
@@ -6765,6 +6776,26 @@ fn transcript_start_with_plan(
 /// cells rather than claiming a transcript row of its own.
 fn scroll_to_bottom_overlay_row(view_rows: usize, composer_index: Option<usize>) -> Option<usize> {
     composer_index.map(|index| view_rows + index.saturating_sub(3))
+}
+
+/// The scroll-to-bottom button, centred on a row `width` cells wide.
+fn scroll_to_bottom_line(width: u16) -> PaintLine {
+    let text = " Scroll to bottom (Ctrl+↓) ";
+    let start = usize::from(width).saturating_sub(UnicodeWidthStr::width(text)) / 2;
+    PaintLine {
+        prefix: " ".repeat(start),
+        prefix_tone: Tone::Plain,
+        text: text.to_owned(),
+        tone: Tone::ScrollToBottom,
+        bold: false,
+        tool_heading: None,
+        pick: Some(PickRegions::span(
+            start,
+            start + UnicodeWidthStr::width(text),
+            Pick::ScrollToBottom,
+        )),
+        tail: Vec::new(),
+    }
 }
 
 fn move_to_row(out: &mut impl Write, current_row: &mut usize, target_row: usize) -> Result<()> {
@@ -25299,35 +25330,69 @@ mod tests {
         let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
         renderer.fullscreen_display_lines = text_rows(5, "t");
 
-        let first = rows_message(renderer.rows_export_message(40, 3, 2, 1));
+        let first = rows_message(renderer.rows_export_message(40, 3, 2, 1, None));
         assert_eq!((first["g"].as_u64(), first["f"].as_u64(), first["n"].as_u64()), (Some(1), Some(0), Some(5)));
         assert_eq!((first["s"].as_u64(), first["h"].as_u64(), first["y"].as_u64()), (Some(2), Some(3), Some(1)));
         assert_eq!(first["r"].as_array().map(Vec::len), Some(5));
-        assert_eq!(renderer.rows_export_message(40, 3, 2, 1), None);
+        assert_eq!(renderer.rows_export_message(40, 3, 2, 1, None), None);
 
         renderer.fullscreen_display_lines[4] = PaintLine::plain("streamed");
         renderer.fullscreen_display_lines.push(PaintLine::plain("more"));
-        let streamed = rows_message(renderer.rows_export_message(40, 3, 3, 1));
+        let streamed = rows_message(renderer.rows_export_message(40, 3, 3, 1, None));
         assert_eq!((streamed["f"].as_u64(), streamed["n"].as_u64()), (Some(4), Some(6)));
         assert_eq!(streamed["r"].as_array().map(Vec::len), Some(2));
 
-        let moved = rows_message(renderer.rows_export_message(40, 3, 1, 1));
+        let moved = rows_message(renderer.rows_export_message(40, 3, 1, 1, None));
         assert_eq!((moved["f"].as_u64(), moved["s"].as_u64()), (Some(6), Some(1)));
         assert_eq!(moved["r"].as_array().map(Vec::len), Some(0));
 
         // A new width rewraps everything, so the overlay starts over.
-        let rewrapped = rows_message(renderer.rows_export_message(60, 3, 1, 1));
+        let rewrapped = rows_message(renderer.rows_export_message(60, 3, 1, 1, None));
         assert_eq!((rewrapped["g"].as_u64(), rewrapped["f"].as_u64()), (Some(2), Some(0)));
 
         // Split view stands the overlay down once; coming back resends all.
         assert!(renderer.rows_export_off().is_some());
         assert!(renderer.rows_export_off().is_none());
-        let back = rows_message(renderer.rows_export_message(60, 3, 1, 1));
+        let back = rows_message(renderer.rows_export_message(60, 3, 1, 1, None));
         assert_eq!((back["g"].as_u64(), back["f"].as_u64()), (Some(3), Some(0)));
 
         renderer.fullscreen_display_lines.truncate(2);
-        let cleared = rows_message(renderer.rows_export_message(60, 3, 0, 1));
+        let cleared = rows_message(renderer.rows_export_message(60, 3, 0, 1, None));
         assert_eq!((cleared["f"].as_u64(), cleared["n"].as_u64()), (Some(2), Some(2)));
+    }
+
+    #[test]
+    fn rows_export_carries_the_scroll_to_bottom_control_and_its_row() {
+        theme::set_current(ThemeKind::Dark);
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.fullscreen_display_lines = text_rows(5, "t");
+        let text = " Scroll to bottom (Ctrl+↓) ";
+        let start = (40 - UnicodeWidthStr::width(text)) / 2;
+        let control = (7, scroll_to_bottom_line(40));
+
+        // The overlay draws the button itself, so it gets the row and the painted cells.
+        let first = rows_message(renderer.rows_export_message(40, 3, 2, 1, Some(&control)));
+        assert_eq!(first["c"][0].as_u64(), Some(7));
+        let runs = first["c"][1].as_array().expect("control runs");
+        assert_eq!(runs[0][0].as_u64(), Some(start as u64));
+        let painted: String = runs
+            .iter()
+            .map(|run| match &run[1] {
+                serde_json::Value::String(text) => text.clone(),
+                cells => cells.as_array().unwrap().iter().filter_map(|cell| cell.as_str()).collect(),
+            })
+            .collect();
+        assert_eq!(painted, text);
+        let Rgb(r, g, b) = scroll_to_bottom_background(false);
+        let background = u64::from(r) << 16 | u64::from(g) << 8 | u64::from(b);
+        assert!(runs.iter().all(|run| run[3].as_u64() == Some(background)));
+        assert_eq!(renderer.rows_export_message(40, 3, 2, 1, Some(&control)), None);
+
+        // A taller composer moves the button alone, which still needs a message.
+        let moved = rows_message(renderer.rows_export_message(40, 3, 2, 1, Some(&(6, scroll_to_bottom_line(40)))));
+        assert_eq!((moved["f"].as_u64(), moved["c"][0].as_u64()), (Some(5), Some(6)));
+        let gone = rows_message(renderer.rows_export_message(40, 3, 2, 1, None));
+        assert!(gone["c"].is_null());
     }
 
     #[test]
