@@ -1032,6 +1032,11 @@ pub struct Renderer {
     scroll_back: usize,
     /// Wheel rows not yet scrolled; see [`Renderer::wheel_at`].
     wheel_drain: Option<WheelDrain>,
+    /// Whether a notch glides at all. Off inside DevezCode: its phone view
+    /// shifts its own picture by a whole notch per wheel report, so a glide
+    /// moves that picture twice and triples the frames the phone snapshots,
+    /// which catches half-painted ones. The desktop there has the scroll overlay.
+    wheel_glide: bool,
     /// Transcript rows already sent to DevezCode's scroll overlay.
     rows_export: Option<RowsExport>,
     /// The transcript already wrapped for `wrapped_width`. Fullscreen repaints
@@ -1919,6 +1924,7 @@ impl Renderer {
             split_selection_focus: None,
             scroll_back: 0,
             wheel_drain: None,
+            wheel_glide: !crate::devezcode::hosted(),
             rows_export: None,
             wrapped: Vec::new(),
             fullscreen_display_lines: Vec::new(),
@@ -2211,6 +2217,9 @@ impl Renderer {
     /// costs one paint per refresh instead of one per notch and never trails
     /// behind the wheel.
     pub fn wheel_at(&mut self, column: u16, row: u16, delta: isize) -> bool {
+        if !self.wheel_glide {
+            return self.scroll_at(column, row, delta);
+        }
         if let Some(drain) = self.wheel_drain.as_mut()
             && drain.rows.signum() == delta.signum()
         {
@@ -25198,6 +25207,7 @@ mod tests {
     #[test]
     fn a_wheel_notch_moves_one_row_at_once_and_glides_the_rest() {
         let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.wheel_glide = true;
         renderer.wrapped = text_rows(30, "t");
 
         assert!(renderer.wheel_at(0, 0, 3));
@@ -25216,6 +25226,7 @@ mod tests {
     #[test]
     fn wheel_notches_during_a_glide_join_it_and_a_reversal_starts_over() {
         let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.wheel_glide = true;
         renderer.wrapped = text_rows(60, "t");
 
         assert!(renderer.wheel_at(0, 0, 3));
@@ -25239,6 +25250,7 @@ mod tests {
     #[test]
     fn a_wheel_glide_stops_at_the_end_and_yields_to_scroll_commands() {
         let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.wheel_glide = true;
         renderer.wrapped = text_rows(2, "t");
 
         assert!(renderer.wheel_at(0, 0, 3));
@@ -25259,6 +25271,17 @@ mod tests {
         assert!(renderer.scroll(5));
         assert_eq!(renderer.wheel_deadline(), None);
         assert_eq!(renderer.scroll_back, 6);
+    }
+
+    #[test]
+    fn without_the_glide_a_wheel_notch_scrolls_all_its_rows_at_once() {
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.wheel_glide = false;
+        renderer.wrapped = text_rows(30, "t");
+
+        assert!(renderer.wheel_at(0, 0, 3));
+        assert_eq!(renderer.scroll_back, 3);
+        assert_eq!(renderer.wheel_deadline(), None);
     }
 
     fn rows_message(message: Option<String>) -> serde_json::Value {
@@ -25325,6 +25348,7 @@ mod tests {
     #[test]
     fn scroll_to_row_takes_effect_on_the_next_frame_and_cancels_a_glide() {
         let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.wheel_glide = true;
         renderer.wrapped = text_rows(30, "t");
         assert!(renderer.wheel_at(0, 0, 3));
         assert!(renderer.scroll_to_row(7));

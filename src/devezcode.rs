@@ -157,6 +157,12 @@ pub fn init() {
     *slot = Some(reporter);
 }
 
+/// DevezCode가 띄운 방인지. 한 번만 읽어 휠마다 환경을 다시 보지 않는다.
+pub fn hosted() -> bool {
+    static HOSTED: OnceLock<bool> = OnceLock::new();
+    *HOSTED.get_or_init(|| room_id().is_some())
+}
+
 /// DevezCode가 스크롤 덮개를 켠 방(`DEVEZCODE_SCROLL_ROWS=1`)에서만 대화 줄을 화면 흐름에
 /// 함께 실어 보낸다. 덮개를 모르는 호스트와 다른 터미널에는 보내지 않는다.
 pub fn scroll_rows_enabled() -> bool {
