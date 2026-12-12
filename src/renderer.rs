@@ -8718,7 +8718,9 @@ fn suggestion_lines(suggestions: &[SuggestionView], width: u16) -> Vec<PaintLine
     );
     let first_visible = window.start;
     let visible = &suggestions[window];
-    let completion_name_width = suggestions
+    // 이름 칸은 지금 보이는 줄 가운데 가장 긴 이름에 맞춘다. 화면 밖 긴 스킬 이름 하나가
+    // 보이는 줄의 설명을 모두 밀어내 가리지 않게 한다.
+    let completion_name_width = visible
         .iter()
         .filter_map(|suggestion| {
             suggestion.category.as_deref().map(|category| {
@@ -8728,7 +8730,7 @@ fn suggestion_lines(suggestions: &[SuggestionView], width: u16) -> Vec<PaintLine
         .max()
         .unwrap_or_default()
         .min(inner_width.saturating_sub(13 + SUGGESTION_RIGHT_INSET));
-    let command_name_width = suggestions
+    let command_name_width = visible
         .iter()
         .filter(|suggestion| suggestion.category.is_none())
         .map(|suggestion| UnicodeWidthStr::width(suggestion.command.as_str()))
@@ -27038,6 +27040,38 @@ mod tests {
     }
 
     #[test]
+    fn command_dock_sizes_the_name_column_from_the_rows_on_screen() {
+        let row = |command: &str, selected: bool| SuggestionView {
+            command: command.to_owned(),
+            description: "Shown description".to_owned(),
+            selected,
+            category: None,
+            panel_title: "Commands",
+            hint: None,
+        };
+        let mut suggestions: Vec<_> = (0..SUGGESTION_ROWS)
+            .map(|index| row(&format!("/cmd{index}"), index == 0))
+            .collect();
+        suggestions.push(row("/an-unusually-long-skill-name", false));
+
+        let lines = suggestion_lines(&suggestions, 80);
+        let first = painted(&lines[2]);
+        let description = first.find("Shown description").expect("visible description");
+        let baseline = UnicodeWidthStr::width(&first[..description]);
+        // 화면 밖 긴 이름은 이름 칸을 넓히지 않고, 보이는 이름은 기본 칸 너비 안에 든다.
+        assert!(!lines.iter().any(|line| painted(line).contains("an-unusually-long")));
+        assert!(baseline <= 4 + COMMAND_COLUMN_WIDTH + 2 + 1);
+
+        // 긴 이름이 보이는 창으로 오면 그때만 이름 칸이 넓어진다.
+        suggestions[0].selected = false;
+        suggestions.last_mut().unwrap().selected = true;
+        let lines = suggestion_lines(&suggestions, 80);
+        let first = painted(&lines[2]);
+        let widened = first.find("Shown description").expect("visible description");
+        assert!(UnicodeWidthStr::width(&first[..widened]) > baseline);
+    }
+
+    #[test]
     fn completion_dock_aligns_and_tints_names_separately_from_descriptions() {
         let suggestions = vec![
             SuggestionView {
@@ -27080,8 +27114,10 @@ mod tests {
         assert!(long_name_row.ends_with("… │"));
     }
 
+    /// 이름 칸은 화면에 보이는 줄에만 맞춘다. 화면 밖 긴 이름이 설명을 가리지 않고,
+    /// 그 이름이 스크롤로 보이게 되면 그때 칸이 넓어진다.
     #[test]
-    fn completion_description_column_stays_fixed_while_the_list_scrolls() {
+    fn completion_name_column_follows_the_rows_on_screen() {
         let mut suggestions = (0..7)
             .map(|index| SuggestionView {
                 command: if index == 6 {
@@ -27111,7 +27147,7 @@ mod tests {
                 .expect("overlapping completion row")
         };
 
-        assert_eq!(description_column(&first), description_column(&scrolled));
+        assert!(description_column(&first) < description_column(&scrolled));
     }
 
     /// A suggestion row answers to a click the way Enter on it would, anywhere
