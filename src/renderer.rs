@@ -1039,6 +1039,9 @@ pub struct Renderer {
     /// moves that picture twice and triples the frames the phone snapshots,
     /// which catches half-painted ones. The desktop there has the scroll overlay.
     wheel_glide: bool,
+    /// This room sends its transcript rows to DevezCode's scroll overlay. The
+    /// room's environment decides it; tests turn it on directly.
+    scroll_rows_export: bool,
     /// Transcript rows already sent to DevezCode's scroll overlay.
     rows_export: Option<RowsExport>,
     /// The transcript already wrapped for `wrapped_width`. Fullscreen repaints
@@ -1927,6 +1930,7 @@ impl Renderer {
             scroll_back: 0,
             wheel_drain: None,
             wheel_glide: !crate::devezcode::hosted(),
+            scroll_rows_export: crate::devezcode::scroll_rows_enabled(),
             rows_export: None,
             wrapped: Vec::new(),
             fullscreen_display_lines: Vec::new(),
@@ -4138,7 +4142,7 @@ impl Renderer {
         self.last_width = width;
         self.last_total_width = width;
         self.last_height = height as u16;
-        if crate::devezcode::scroll_rows_enabled()
+        if self.scroll_rows_export
             && let Some(message) = self.rows_export_off()
         {
             queue!(self.out, Print(message))?;
@@ -4541,12 +4545,13 @@ impl Renderer {
         let anchored_view_rows = self.history_view_rows_anchor;
         let live_rows_after_absorb = frame.lines.len().saturating_sub(1);
         // Scrolled above the bottom the dock keeps its spacer, so the scroll
-        // overlay is told about this row whether it is absorbed or not.
+        // overlay is told about the dock as it stands before lending that row.
+        let scrolled_dock = (frame.lines.len(), frame.composer_index);
         let spacer_absorbable = display_wrapped
             .last()
             .is_some_and(paint_line_is_visually_blank)
             && frame.leading_spacer_absorbable();
-        let spacer_absorbed = spacer_absorbable
+        if spacer_absorbable
             && trailing_transcript_spacer_will_be_visible(
                 content_rows,
                 live_rows_after_absorb,
@@ -4555,7 +4560,9 @@ impl Renderer {
                 self.scroll_back,
                 self.history_view_start_anchor,
             )
-            && frame.absorb_leading_spacer();
+        {
+            frame.absorb_leading_spacer();
+        }
         let panel_content = self
             .side_panel
             .map(|layout| {
@@ -4734,21 +4741,32 @@ impl Renderer {
             plan_geometry_changed,
             stream_fade,
         )?;
-        if crate::devezcode::scroll_rows_enabled() {
+        if self.scroll_rows_export {
             // The overlay scrolls while the TUI stays at the bottom, so it gets
             // the rows and button row of the view it hands back to.
-            let (scrolled_rows, control_row) =
-                scrolled_view_geometry(view_rows, frame.composer_index, spacer_absorbed);
+            let (scrolled_rows, control_row) = scrolled_view_geometry(
+                content_rows,
+                scrolled_dock.0,
+                scrolled_dock.1,
+                self.fullscreen_display_lines.len(),
+            );
             let control = control_row.map(|row| (plan_rows + row, scroll_to_bottom_line(width)));
-            // At the bottom this frame shows whether the spacer went to the
-            // transcript; above it, a blank last row will lend it once back.
-            let bottom_extra = if self.scroll_back == 0 { spacer_absorbed } else { spacer_absorbable };
+            // Rows the bottom view shows below those: at the bottom this view's
+            // own extra row (none while a held height keeps it short), above it
+            // the spacer a blank last row takes back once at the bottom.
+            let bottom_extra = if scrolled_rows == 0 {
+                0
+            } else if self.scroll_back == 0 {
+                view_rows.saturating_sub(scrolled_rows).min(1)
+            } else {
+                usize::from(spacer_absorbable)
+            };
             if let Some(message) = self.rows_export_message(
                 usize::from(total_width),
                 view_rows,
                 start,
                 plan_rows,
-                (scrolled_rows, usize::from(bottom_extra)),
+                (scrolled_rows, bottom_extra),
                 control.as_ref(),
             ) {
                 queue!(self.out, Print(message))?;
@@ -6795,16 +6813,21 @@ fn scroll_to_bottom_overlay_row(view_rows: usize, composer_index: Option<usize>)
 
 /// The transcript height and scroll-to-bottom row of the view above the
 /// bottom. At the bottom a blank last transcript row can stand in for the
-/// dock's spacer; scrolled back the dock takes that spacer back, so the view is
-/// a row shorter and the button floats on the spacer, not on the activity row.
+/// dock's spacer; scrolled back the dock takes that spacer back, and
+/// `scroll_to_row` drops a held viewport height, so the view comes from the
+/// dock before it lent that row. With no transcript rows left there is
+/// nothing for the scroll overlay to show, so there is no button either.
 fn scrolled_view_geometry(
-    view_rows: usize,
+    content_rows: usize,
+    dock_rows: usize,
     composer_index: Option<usize>,
-    spacer_absorbed: bool,
+    transcript_len: usize,
 ) -> (usize, Option<usize>) {
-    let absorbed = usize::from(spacer_absorbed);
-    let rows = view_rows.saturating_sub(absorbed);
-    (rows, scroll_to_bottom_overlay_row(rows, composer_index.map(|index| index + absorbed)))
+    let rows = split_rows(content_rows, dock_rows, transcript_len).0;
+    let control = (rows > 0)
+        .then(|| scroll_to_bottom_overlay_row(rows, composer_index))
+        .flatten();
+    (rows, control)
 }
 
 /// The scroll-to-bottom button, centred on a row `width` cells wide.
@@ -25817,49 +25840,309 @@ mod tests {
         assert!(renderer.scroll_to_bottom_control(80).is_none());
     }
 
-    #[test]
-    fn scrolled_view_geometry_matches_the_view_after_scrolling_back() {
-        // At the bottom an answer's blank last row stands in for the dock's
-        // spacer. Above the bottom the dock takes it back: that is the view the
-        // scroll overlay shows before it hands the TUI the row it stopped on.
-        let dock = |lines: Vec<PaintLine>| Frame {
-            cursor_line: lines.len() - 1,
-            cursor_col: 0,
-            show_cursor: true,
-            dock_index: 0,
-            question_panel_rows: 0,
-            composer_index: Some(lines.len() - 1),
-            composer_layout: None,
-            inline_input_rows: None,
-            activity_index: None,
-            lines,
-        };
-        let working = PaintLine::plain("Working");
-        let composer = PaintLine::plain("composer");
-        let queued = PaintLine::plain("queued prompt");
-        for lines in [
-            vec![PaintLine::blank(), working.clone(), composer.clone()],
-            vec![PaintLine::blank(), queued, PaintLine::blank(), working.clone(), composer.clone()],
-        ] {
-            let scrolled = dock(lines.clone());
-            let mut bottom = dock(lines);
-            assert!(bottom.absorb_leading_spacer());
-            let bottom_rows = split_rows(24, bottom.lines.len(), 100).0;
-            let scrolled_rows = split_rows(24, scrolled.lines.len(), 100).0;
-            let native = scroll_to_bottom_overlay_row(scrolled_rows, scrolled.composer_index);
-            assert_eq!(scrolled_view_geometry(bottom_rows, bottom.composer_index, true), (scrolled_rows, native));
-            assert_eq!(scrolled_view_geometry(scrolled_rows, scrolled.composer_index, false), (scrolled_rows, native));
-        }
+    // DevezCode's scroll overlay scrolls while the TUI stays at the bottom, then
+    // hands it a row with `scroll_to_row`. What the bottom frame exported (the
+    // view above the bottom, its button row, where the bottom view starts) must
+    // be the view the TUI draws once it is handed that row.
+    struct OverlayCase {
+        name: String,
+        activity: Option<&'static str>,
+        queued: usize,
+        suggestions: usize,
+        composer: &'static str,
+        controls: bool,
+        plan: bool,
+        height: u16,
+        transcript: Vec<PaintLine>,
+    }
 
-        // With only the spacer above Working the bottom view would float the
-        // button on Working; the scrolled view floats it on the spacer above.
-        let mut bottom = dock(vec![PaintLine::blank(), working, composer]);
-        assert!(bottom.absorb_leading_spacer());
-        let bottom_rows = split_rows(24, bottom.lines.len(), 100).0;
-        assert_eq!(scroll_to_bottom_overlay_row(bottom_rows, bottom.composer_index), Some(bottom_rows));
+    fn overlay_transcript(count: usize, blank_every: usize, last: PaintLine) -> Vec<PaintLine> {
+        let mut rows: Vec<PaintLine> = (0..count)
+            .map(|i| {
+                if blank_every > 0 && i % blank_every == blank_every - 1 {
+                    PaintLine::blank()
+                } else {
+                    PaintLine::plain(format!("t{i}"))
+                }
+            })
+            .collect();
+        rows.push(last);
+        rows
+    }
+
+    /// Renders the case and returns what goes to the overlay: start, view rows,
+    /// transcript top, rows above the bottom, extra bottom rows, button row.
+    fn render_overlay_case(
+        renderer: &mut Renderer,
+        case: &OverlayCase,
+        editor: &Editor,
+    ) -> (usize, usize, usize, usize, usize, Option<usize>) {
+        let queued: Vec<String> = (0..case.queued).map(|i| format!("queued {i}")).collect();
+        let suggestions: Vec<SuggestionView> = (0..case.suggestions)
+            .map(|i| SuggestionView {
+                command: format!("/cmd{i}"),
+                description: "d".into(),
+                selected: i == 0,
+                category: None,
+                panel_title: "Commands",
+                hint: None,
+            })
+            .collect();
+        let frame = normal_frame_with_expansion(
+            Vec::new(),
+            editor,
+            &[],
+            "",
+            &[],
+            &queued,
+            &[],
+            &[],
+            false,
+            &[],
+            "",
+            None,
+            &suggestions,
+            case.activity,
+            None,
+            0.5,
+            0.5,
+            StatusArea {
+                fallback: String::new(),
+                line: None,
+                diff_reference_lines: None,
+                side_panel_open: false,
+                composer_notice: None,
+                composer_mode: case
+                    .controls
+                    .then(|| test_mode("Full Access", ModeAccent::Danger, false)),
+            },
+            80,
+        );
+        let plan = PlanSummary {
+            explanation: None,
+            steps: (1..=3)
+                .map(|i| PlanStep {
+                    id: None,
+                    text: format!("Task {i}"),
+                    status: PlanStepStatus::Pending,
+                    started_at: None,
+                    elapsed: None,
+                })
+                .collect(),
+            expanded: true,
+            started_at: Instant::now(),
+            elapsed: None,
+        };
+        // The case's transcript stands in for wrapped history at this width.
+        renderer.wrapped_width = 80;
+        renderer.reusable_display_prefix = 0;
+        renderer
+            .render_fullscreen(
+                &[],
+                frame,
+                80,
+                80,
+                case.height,
+                case.plan.then_some(&plan),
+                false,
+                0.0,
+                false,
+                None,
+                AgentMode::Standard,
+                false,
+                &[],
+                "",
+                false,
+                false,
+                &[],
+                None,
+                false,
+                &[],
+                0,
+                Vec::new(),
+                HashMap::new(),
+            )
+            .unwrap();
+        renderer.rows_export.as_ref().expect("rows export").geometry
+    }
+
+    fn painted_button_row(renderer: &Renderer) -> Option<usize> {
+        renderer.previous_lines.iter().position(|line| {
+            line.pick
+                .as_ref()
+                .is_some_and(|picks| picks.0.iter().any(|(_, _, pick)| *pick == Pick::ScrollToBottom))
+        })
+    }
+
+    /// Checks the case and returns how many hand-backs it compared.
+    fn check_overlay_case(case: &OverlayCase, failures: &mut Vec<String>) -> usize {
+        let mut editor = Editor::default();
+        editor.set_text(case.composer.to_owned());
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.scroll_rows_export = true;
+        renderer.wrapped = case.transcript.clone();
+        let (start, _, top, rows, extra, control) = render_overlay_case(&mut renderer, case, &editor);
+        assert_eq!(renderer.fullscreen_display_lines.len(), case.transcript.len(), "{}", case.name);
+        if rows == 0 {
+            // A dock that fills the screen leaves the overlay nothing to show.
+            if control.is_some() || extra != 0 {
+                failures.push(format!("{}: no view, yet control {control:?} extra {extra}", case.name));
+            }
+            return 0;
+        }
+        let len = renderer.fullscreen_display_lines.len();
+        let Some(bottom) = len.checked_sub(rows + extra).filter(|bottom| *bottom > 0) else {
+            return 0;
+        };
+        let mut compared = 0;
+        let mut log = format!("{}: n={len} s={start} y={top} k={rows} e={extra} c={control:?}", case.name);
+        let mut bad = start != bottom;
+        for back in [1, 2, 3, 5, 9] {
+            let Some(mut row) = bottom.checked_sub(back) else {
+                continue;
+            };
+            // The overlay steps past a plan's blank separators the way the TUI does.
+            while top > 0
+                && row < bottom
+                && export_row(&renderer.fullscreen_display_lines[row], 80, 80, None)
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+            {
+                row += 1;
+            }
+            if row >= bottom {
+                continue;
+            }
+            renderer.scroll_to_row(row);
+            let handed = render_overlay_case(&mut renderer, case, &editor);
+            let button = painted_button_row(&renderer);
+            compared += 1;
+            if handed != (row, rows, top, rows, extra, control) || button != control {
+                bad = true;
+                log.push_str(&format!(" | row {row}: {handed:?} button={button:?}"));
+            }
+            renderer.scroll_to_bottom();
+            render_overlay_case(&mut renderer, case, &editor);
+        }
+        // Reaching the bottom start hands the TUI its bottom.
+        renderer.scroll_to_row(bottom);
+        let (end, ..) = render_overlay_case(&mut renderer, case, &editor);
+        if renderer.scroll_back != 0 || end != bottom {
+            bad = true;
+            log.push_str(&format!(" | end: s={end} back={}", renderer.scroll_back));
+        }
+        if bad {
+            failures.push(log);
+        }
+        compared
+    }
+
+    #[test]
+    fn scroll_overlay_hands_back_to_the_view_its_bottom_frame_described() {
+        let mut failures = Vec::new();
+        let mut compared = 0;
+        for activity in [Some("Working.. (4s)"), None] {
+            for controls in [false, true] {
+                for queued in [0, 2] {
+                    for suggestions in [0, 3] {
+                        for composer in ["", "a\nb\nc\nd"] {
+                            for plan in [false, true] {
+                                for last in [PaintLine::blank(), PaintLine::plain("last")] {
+                                    for height in [24, 12] {
+                                        let case = OverlayCase {
+                                            name: format!(
+                                                "activity={} controls={controls} queued={queued} suggestions={suggestions} composer={} plan={plan} blank={} height={height}",
+                                                activity.is_some(),
+                                                composer.lines().count(),
+                                                last == PaintLine::blank()
+                                            ),
+                                            activity,
+                                            queued,
+                                            suggestions,
+                                            composer,
+                                            controls,
+                                            plan,
+                                            height,
+                                            transcript: overlay_transcript(60, if plan { 4 } else { 0 }, last.clone()),
+                                        };
+                                        compared += check_overlay_case(&case, &mut failures);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Short answers, and docks as tall as the screen or taller.
+        for len in 1..30 {
+            let case = OverlayCase {
+                name: format!("short len={len}"),
+                activity: Some("Working.. (4s)"),
+                queued: 0,
+                suggestions: 0,
+                composer: "",
+                controls: false,
+                plan: false,
+                height: 24,
+                transcript: overlay_transcript(len, 0, PaintLine::blank()),
+            };
+            compared += check_overlay_case(&case, &mut failures);
+        }
+        for height in 4..=10 {
+            let case = OverlayCase {
+                name: format!("tall dock height={height}"),
+                activity: Some("Working.. (4s)"),
+                queued: 1,
+                suggestions: 0,
+                composer: "a\nb\nc",
+                controls: false,
+                plan: false,
+                height,
+                transcript: overlay_transcript(60, 0, PaintLine::blank()),
+            };
+            compared += check_overlay_case(&case, &mut failures);
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        // Every case with room to scroll compared several hand-backs.
+        assert!(compared > 500, "only {compared} hand-backs compared");
+    }
+
+    #[test]
+    fn scroll_overlay_describes_the_unheld_view_while_a_folding_answer_holds_its_height() {
+        // A folding answer holds the previous transcript height for a moment;
+        // handing the TUI a row drops that hold, so the overlay is told the
+        // view without it.
+        let case = OverlayCase {
+            name: "held".into(),
+            activity: Some("Working.. (4s)"),
+            queued: 0,
+            suggestions: 0,
+            composer: "",
+            controls: false,
+            plan: false,
+            height: 24,
+            transcript: overlay_transcript(60, 0, PaintLine::plain("streaming tail")),
+        };
+        let editor = Editor::default();
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.scroll_rows_export = true;
+        renderer.wrapped = case.transcript.clone();
+        render_overlay_case(&mut renderer, &case, &editor);
+        let held = renderer.last_transcript_rows;
+        renderer.wrapped.push(PaintLine::blank());
+        renderer.history_view_rows_anchor = Some(held);
+        let geometry = render_overlay_case(&mut renderer, &case, &editor);
+        let (start, view_rows, _, rows, extra, control) = geometry;
+        let len = renderer.fullscreen_display_lines.len();
+        assert_eq!(view_rows, held, "the held height still applies at the bottom: {geometry:?} n={len}");
+        let bottom = len - rows - extra;
+        assert_eq!(start, bottom, "the overlay ends where the bottom view starts: {geometry:?} n={len}");
+        renderer.scroll_to_row(bottom - 2);
+        let (handed_start, handed_rows, ..) = render_overlay_case(&mut renderer, &case, &editor);
         assert_eq!(
-            scrolled_view_geometry(bottom_rows, bottom.composer_index, true),
-            (bottom_rows - 1, Some(bottom_rows - 1))
+            (handed_start, handed_rows, painted_button_row(&renderer)),
+            (bottom - 2, rows, control)
         );
     }
 
