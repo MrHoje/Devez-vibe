@@ -72,6 +72,8 @@ Codex 0.x.y 기준으로 호환성 업데이트해
 - **반영 불필요**: UI가 사용하지 않는 새 기능이 추가됐거나 기존 동작이 호환됨.
 - **주의 필요**: app-server 스키마는 바뀌지 않았지만 Codex CLI의 사용자 경험·명령 의미가
   달라져 DevezCLI의 Codex 정렬 목표에 영향을 줌.
+- 0.175.0부터 `codex exec` 같은 하위 명령의 `-c`/`--config`는 legacy 키만 받고 목록 밖 키는 실행 전에 거절한다. `app-server`는 이 검사를 하지 않는다. `codex exec`에 새 `-c` 키를 넣기 전에 그 버전의 `codex-rs/utils/cli/src/legacy_fields.rs`에 있는지 확인한다.
+- 0.176.0부터 `request_user_input`은 `message_user` 네임스페이스로 옮겨져 도구 검색이나 Code Mode `exec`로만 실린다. 그대로 두면 모델이 바로 보이는 `request_user_input_async`를 써서 질문 RPC 대기가 사라지므로, app-server 실행에 `features.code_mode.direct_only_tool_namespaces=['message_user']`를 넘긴다(`apply_question_tool_direct_override`, 사용자 설정에 같은 키가 있으면 존중). 이 키는 0.147.0부터 있다. 질문 도구 노출이 바뀌는 버전에서는 도구 이름을 지정하는 `live_codex_question_astra`로 RPC 경로를 실제로 확인한다.
 
 ## 다음 프롬프트 제안
 
@@ -83,6 +85,17 @@ Codex 0.x.y 기준으로 호환성 업데이트해
 - 버전 동기화 때 `thread/sample`이 그대로인지, `thread/prediction/request`가 구현됐는지 확인하고, 정식 API가 동작하면 그쪽으로 바꾼다.
 
 ## 확인 기록
+
+### 2026-12-13 Codex 0.177.4 기준 갱신 — 질문 도구 노출 복구, 단가 추가
+
+- 0.174.0→0.177.4 스키마는 `thread/environment/attach`, `thread/metadata/list`, `fs/createUniqueDirectory` 요청, `thread/sample/textDelta` 알림(`thread/sample`의 선택 `stream`), `Turn.clientTurnId`, 스레드 시작과 재개, 분기의 선택 `useSearchMcp`, 지출 한도 `unit`, 요금제 `hc_consumption`, `law`, `finserv` 추가와 `thread/turns/list` 응답 항목의 `ThreadTurnsListTurn` 전환이다. 새 항목은 기존 `Turn` 필드를 모두 갖고 `metadata`만 더해 재개 기록 읽기는 그대로다. 제안 요청은 `stream` 없이 보내 delta 알림이 오지 않는다. 새 요금제는 `plan_label`의 기본 변환(`Hc_consumption` 등)으로 보이며 공식 표시명은 확인하지 않았다.
+- 0.175.0(#65357)부터 하위 명령의 `-c`는 legacy 키만 받는다. `app-server`는 검사를 건너뛰고, 제목 생성 `codex exec`의 `model_reasoning_effort`는 legacy 목록에 있다. 실제 0.177.4에서 DevezVibe와 같은 `-c` 인자로 app-server 초기화와 모델 목록이 경고 없이 정상이었고, exec는 허용 키를 통과시키고 미허용 키만 거절했다.
+- 승인 검토 기본값은 0.175.0(#65236)에서 자격 있는 OpenAI 세션에 자동 검토로 바뀌었다가 0.176.0(#66480)에서 사용자 승인으로 돌아왔다. 0.174.0과 같아 낮춘 권한 모드의 승인 카드 흐름은 그대로다. 스키마의 `ApprovalsReviewer` 주석은 0.175.0 문구로 남아 있다.
+- 실제 모델 목록은 9개(기본 `gpt-6.2-sol`)이고, 0.177.3 번들 카탈로그의 기본인 새 `gpt-6.3-astra`가 생겼다. 이 모델에는 추론 수준 `persistent`가 있으며, 표시명과 색상, Astra 계열 색상과 별칭은 이미 있다. 단가 표에 없어 2026-12-13 OpenAI 요금표 기준 $8/$40, 캐시 읽기 0.05배로 추가했다.
+- `thread/prediction/request`는 0.177.4에서도 `-32601 not implemented yet`을 돌려준다. 같은 실제 턴 뒤 `thread/sample`은 DevezVibe와 같은 형식으로 제안 문장을 돌려줘 제안 방식은 그대로 둔다. 시험 스레드는 `thread/delete`로 지웠다.
+- 0.176.0의 `codex exec --json` 이벤트 추가는 제목 생성이 `--json`을 쓰지 않아 해당 없다.
+- `live_codex_question_astra`가 0.177.4에서 실패했다. Astra가 기본 질문 RPC 대신 `delivery: async` 질문을 보냈기 때문이다. DevezVibe 질문 지침으로 도구 이름을 지정한 같은 요청에서 0.174.0은 Astra, Sol, Luna 모두 RPC를 썼고, 0.177.4는 6.3 Astra까지 네 모델 모두 비동기 질문을 썼다. 원인은 0.176.0(#65952)의 `request_user_input` 지연 로딩이다. 위 판단 기준의 직접 노출 설정을 넘기자 네 모델 모두 RPC로 돌아왔다. 도구 이름 없이 자연어로만 질문을 요청하면 0.174.0에서도 Sol, Luna는 평문 질문, Astra는 비동기 질문이어서 그 부분은 이번 변화가 아니다.
+- 검증: Rust 전체 1,780개 통과와 27개 기본 제외, 실제 `live_codex_steer_cuts_the_answer_in_order`와 수정 뒤 `live_codex_question_astra`(90초 무응답 대기, 직접 입력, 답변 후 실행, 취소, 새 작업 재개) 통과. 설치된 Codex도 0.177.4로 올렸다. 사용자 설정에 `direct_only_tool_namespaces`가 있는 환경과 Sol, Luna의 전체 질문 시험은 실행하지 않았다.
 
 ### 2026-12-05 Codex 0.174.0 기준 갱신 — 코드 변경 없음, 1.11.53
 

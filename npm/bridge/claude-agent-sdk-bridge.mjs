@@ -830,6 +830,10 @@ function makeOptions(params, sessionId, resume, currentId = () => sessionId) {
       outputStyle: "default",
       enabledPlugins: styleShippingPlugins(),
     },
+    // SDK 0.3.346 warns once per process when a newer installed CLI is used and
+    // this is unset. Keep the command-line form the bridge has always used; the
+    // settings above hold no secrets.
+    settingsDelivery: "argv",
     skills: "all",
     tools: { type: "preset", preset: "claude_code" },
     // Task tools left the default surface in SDK 0.3.233. Listing them here
@@ -841,6 +845,10 @@ function makeOptions(params, sessionId, resume, currentId = () => sessionId) {
     // DevezVibe keeps per-task controls available through Claude's TaskStop
     // tool, so a turn interrupt must not tear down independent background work.
     perTaskStopAffordance: true,
+    // Since Claude Code 2.1.339 the terminal asks, instead of refusing, when auto
+    // mode's safety check can't run. Every canUseTool call here reaches a person
+    // through a host card, which is the condition this option requires.
+    askWhenAutoModeCannotCheck: true,
     // 순정처럼 하위 에이전트 줄의 설명을 약 30초마다 진행 요약으로 바꾼다.
     agentProgressSummaries: true,
     // 턴이 끝나면 다음 프롬프트 제안을 받아 빈 입력창에 흐리게 보여준다.
@@ -1098,14 +1106,16 @@ async function requestToolPermission(toolName, input, permission, sessionId) {
   const suggestions = Array.isArray(permission.suggestions)
     ? permission.suggestions.filter((suggestion) => suggestion?.type !== "setMode")
     : permission.suggestions;
-  const persistentApprovalLabel = permission.suppressAlwaysAllowRule
-    ? "" : permissionSuggestionLabel(suggestions);
+  // A call auto mode could not check may be allowed only once: Claude Code drops
+  // any permission update sent with it, so the card must not offer one.
+  const oneCallOnly = Boolean(permission.suppressAlwaysAllowRule || permission.autoModeUnchecked);
+  const persistentApprovalLabel = oneCallOnly ? "" : permissionSuggestionLabel(suggestions);
   const common = {
     claudePermission: true,
     title: permission.title || permission.displayName,
     persistentApprovalLabel,
     defaultToNo: Boolean(permission.defaultToNo),
-    suppressAlwaysAllowRule: Boolean(permission.suppressAlwaysAllowRule),
+    suppressAlwaysAllowRule: oneCallOnly,
   };
 
   let method = "item/permissions/requestApproval";
@@ -1141,7 +1151,7 @@ async function requestToolPermission(toolName, input, permission, sessionId) {
   return {
     behavior: "allow",
     updatedInput: input,
-    ...(!permission.suppressAlwaysAllowRule
+    ...(!oneCallOnly
       && (response?.decision === "acceptForSession" || response?.scope === "session")
       ? { updatedPermissions: suggestions }
       : {}),
@@ -5477,6 +5487,26 @@ async function runGuardedPermissionSelfTest() {
     cardReply.resolve({ permissions: {}, scope: "turn" });
     if ((await declined).behavior !== "deny") {
       throw new Error("Claude declined permission card self-test failed");
+    }
+    // A call auto mode could not check is approved for this call only.
+    const options = makeOptions({}, "00000000-0000-4000-8000-000000000003");
+    if (options.askWhenAutoModeCannotCheck !== true || options.settingsDelivery !== "argv") {
+      throw new Error("Claude auto mode unchecked option self-test failed");
+    }
+    const unchecked = requestToolPermission("Bash", { command: "npm test" }, {
+      autoModeUnchecked: true,
+      suggestions: [{ destination: "projectSettings", rules: [{ toolName: "Bash" }] }],
+    });
+    const uncheckedCard = captured[2];
+    if (uncheckedCard.params.suppressAlwaysAllowRule !== true || uncheckedCard.params.persistentApprovalLabel) {
+      throw new Error("Claude auto mode unchecked card self-test failed");
+    }
+    const uncheckedReply = pendingHostRequests.get(uncheckedCard.id);
+    pendingHostRequests.delete(uncheckedCard.id);
+    uncheckedReply.resolve({ decision: "acceptForSession" });
+    const uncheckedResult = await unchecked;
+    if (uncheckedResult.behavior !== "allow" || "updatedPermissions" in uncheckedResult) {
+      throw new Error("Claude auto mode unchecked response self-test failed");
     }
   } finally {
     process.stdout.write = originalWrite;

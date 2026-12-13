@@ -211,6 +211,7 @@ impl AppServer {
         command
             .arg("-c")
             .arg("features.default_mode_request_user_input=true");
+        apply_question_tool_direct_override(&mut command);
         apply_instant_interrupt_override(&mut command);
         apply_unstable_features_warning_override(&mut command);
         apply_devezcode_room_override(&mut command, devezcode_room);
@@ -939,6 +940,18 @@ fn apply_instant_interrupt_override(command: &mut Command) {
     command.arg("-c").arg(INSTANT_INTERRUPT_OVERRIDE);
 }
 
+/// Codex 0.176 moved `request_user_input` into the `message_user` namespace and
+/// loads it only through tool search, while the async question tool stays in
+/// view, so models stopped calling the question RPC the host waits on and asked
+/// with async questions instead. Exposing the namespace directly brings back the
+/// 0.174 tool surface. A config that lists its own direct namespaces wins.
+fn apply_question_tool_direct_override(command: &mut Command) {
+    if codex_config_declares(&[QUESTION_TOOL_DIRECT_KEY, "features.code_mode.direct_only_tool_namespaces"]) {
+        return;
+    }
+    command.arg("-c").arg(QUESTION_TOOL_DIRECT_OVERRIDE);
+}
+
 /// Codex 0.152 turned the planning tool into an opt-in, so a launch that never
 /// asks for it is served no `update_plan` at all and the plan card Devez Vibe
 /// draws from those calls would stay empty. Ask for it on this invocation; a
@@ -1107,6 +1120,8 @@ const MCP_2026_FEATURE_KEY: &str = "mcp_2026_07_28";
 const MCP_2026_PROTOCOL_OVERRIDE: &str = "features.mcp_2026_07_28=true";
 const INSTANT_INTERRUPT_KEY: &str = "instant_interrupt";
 const INSTANT_INTERRUPT_OVERRIDE: &str = "features.instant_interrupt=true";
+const QUESTION_TOOL_DIRECT_KEY: &str = "direct_only_tool_namespaces";
+const QUESTION_TOOL_DIRECT_OVERRIDE: &str = "features.code_mode.direct_only_tool_namespaces=['message_user']";
 const UPDATE_PLAN_TOOL_OVERRIDE: &str = "tools.update_plan.enabled=true";
 const UNSTABLE_WARNING_KEY: &str = "suppress_unstable_features_warning";
 const UNSTABLE_WARNING_OVERRIDE: &str = "suppress_unstable_features_warning=true";
@@ -2434,6 +2449,29 @@ mod tests {
             .collect::<Vec<_>>();
         // The real Codex home decides, so only assert the pair stays together.
         if let Some(index) = args.iter().position(|arg| arg == INSTANT_INTERRUPT_OVERRIDE) {
+            assert_eq!(args.get(index - 1).map(String::as_str), Some("-c"));
+        } else {
+            assert!(codex_config_declares(&keys));
+        }
+    }
+
+    #[test]
+    fn the_question_tool_namespace_stays_direct_unless_the_config_lists_its_own() {
+        let keys = [QUESTION_TOOL_DIRECT_KEY, "features.code_mode.direct_only_tool_namespaces"];
+        assert!(!config_declares("[features]\ncode_mode = true\n", &keys));
+        assert!(config_declares("[features.code_mode]\ndirect_only_tool_namespaces = [\"apps\"]\n", &keys));
+        assert!(config_declares("features.code_mode.direct_only_tool_namespaces = []\n", &keys));
+        assert!(!config_declares("[features.code_mode]\n# direct_only_tool_namespaces = []\n", &keys));
+
+        let mut command = codex_command(Path::new("codex"));
+        apply_question_tool_direct_override(&mut command);
+        let args = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        // The real Codex home decides, so only assert the pair stays together.
+        if let Some(index) = args.iter().position(|arg| arg == QUESTION_TOOL_DIRECT_OVERRIDE) {
             assert_eq!(args.get(index - 1).map(String::as_str), Some("-c"));
         } else {
             assert!(codex_config_declares(&keys));

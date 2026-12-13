@@ -23,12 +23,16 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "사소한 오류를 수정했습니다.",
+    "Codex 0.176부터 선택 질문이 작업을 중단시키던 문제를 고쳐, 답하면 하던 작업이 그대로 이어집니다.",
+    "Claude 자동 모드가 안전 검사를 하지 못한 작업은 거절하지 않고 그 작업만 승인할지 묻습니다.",
+    "Claude Code 2.1.346을 적용하고 Codex 0.177.4 호환을 확인했습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Minor bug fixes.",
+    "Fixed choice questions on Codex 0.176 and later stopping the work; after you answer, the task now carries on.",
+    "When Claude's auto mode can't safety-check an action, it now asks you to approve that one action instead of refusing it.",
+    "Applied Claude Code 2.1.346 and confirmed compatibility with Codex 0.177.4.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

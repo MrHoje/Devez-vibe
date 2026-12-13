@@ -1184,12 +1184,12 @@ mod tests {
             package
                 .pointer("/dependencies/@anthropic-ai~1claude-agent-sdk")
                 .and_then(Value::as_str),
-            Some("0.3.337")
+            Some("0.3.346")
         );
         assert_eq!(
             lock.pointer("/packages//dependencies/@anthropic-ai~1claude-agent-sdk")
                 .and_then(Value::as_str),
-            Some("0.3.337")
+            Some("0.3.346")
         );
         assert!(bridge.contains(
             "const CLAUDE_TASK_TOOLS = [\"TaskCreate\", \"TaskGet\", \"TaskUpdate\", \"TaskList\"]"
@@ -1198,6 +1198,9 @@ mod tests {
         assert!(bridge.contains("perTaskStopAffordance: true"));
         // 2.1.337부터 자동 모드 검사 불가가 SDK 실행 오류로 끝나므로 기존 거절 동작을 유지한다.
         assert!(bridge.contains("CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR: \"1\""));
+        // 2.1.339 순정처럼 검사하지 못한 작업은 거절 대신 묻고, SDK 0.3.346의 설정 전달 경고를 막는다.
+        assert!(bridge.contains("askWhenAutoModeCannotCheck: true"));
+        assert!(bridge.contains("settingsDelivery: \"argv\""));
         // A read-only role turn is enforced by a PreToolUse hook that reads the
         // policy the host sends with each prompt, whatever the permission mode.
         assert!(bridge.contains("PreToolUse: [{ onFailure: \"block\", hooks: [(input) => toolPolicyHook(currentId(), input)] }]"));

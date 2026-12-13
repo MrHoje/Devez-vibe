@@ -136,7 +136,25 @@ TUI를 띄우지 않고 실제 에이전트 동작을 확인할 때는 브리지
 - 행이 하나라도 남아 있으면 `host_children_busy`로 DevezCode 방 상태가 running이다. 그동안 DevezCode는 완료 카드·유휴 세션 자동 정지·외부 터미널 열기를 미루고 세션을 닫을 때 확인 창을 띄우며, dvz는 역할 전환을 막는다. 끝나지 않는 Monitor나 개발 서버 같은 백그라운드 명령도 같은 취급이며, 사용자가 멈출 때까지 남기는 것을 맞다고 정했다(2026-10-12).
 - 유휴 상태의 행 스피너는 DevezCode에서만 부분 갱신으로 돈다. 외부 터미널은 한글 조합 미리보기를 스스로 그려 커서를 숨겼다 켤 때마다 지울 수 있어(실화면 미확인), 유휴 줄은 경과 초가 바뀔 때만 다시 그린다. 오버레이·측면 패널 계획·인라인 모드·BTW처럼 부분 갱신이 안 되는 화면에서는 `TickResult.spinner_only`가 매 tick 전체 다시 그리기로 넘어가는 것을 막는다.
 
+## 자동 모드 검사 불가 승인
+
+- Claude Code 2.1.339부터 순정 대화형 화면은 자동 모드의 안전 검사를 할 수 없을 때 거절하지 않고 사용자에게 묻는다. SDK는 `askWhenAutoModeCannotCheck: true`일 때만 같은 동작을 하며, 그 호출을 `canUseTool`에 `autoModeUnchecked: true`로 넘긴다. 브리지의 권한 요청은 모두 호스트 카드로 사람에게 가므로 이 옵션을 켠다. 검사가 실패하거나 시간 초과된 호출, 자동 모드 거부 규칙에 걸린 호출은 여전히 거절된다.
+- 이 승인은 그 호출에만 적용되고, 함께 보낸 권한 갱신은 CLI가 버린다. 브리지는 `suppressAlwaysAllowRule`과 같게 영구 허용 선택지를 숨기고 `updatedPermissions`를 보내지 않는다. 카드 제목과 이유는 CLI가 보내는 문구(번들 문자열 "Auto mode couldn't check this action, so it needs your approval" 등)를 그대로 쓴다.
+- 거절로 끝나는 검사 불가 호출이 실행 전체를 오류로 끝내지 않도록 `CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1`은 유지한다.
+- SDK 0.3.346은 권한 요청에 `nonBlocking`(턴이 끝난 뒤 자동 모드가 막은 호출처럼 CLI가 답을 기다리지 않는 요청)도 넘기지만 공개 `CanUseTool` 타입에는 없다. 브리지는 일반 카드로 보여 주며, 실제로 오는 조건은 확인하지 않았다.
+
 ## 확인 기록
+
+### 2026-12-13 SDK 0.3.346(Claude Code 2.1.346) 상향 — 미배포
+
+- 0.3.337→0.3.346 `sdk.d.ts` 차이: `settingsDelivery`(`argv`/`initialize`), `askWhenAutoModeCannotCheck`와 권한 요청의 `autoModeUnchecked`, 거절 사유 `nobody_to_ask`, `TerminalReason`의 `five_hour_line_reached`, 훅 입력 `model`과 `context_window`, `update_settings`의 `projectConfig`, 초기화 응답 `resumes_deferred_tool`과 `settings_applied` 추가와 주석 변경이다. `sdk-tools.d.ts`는 `ClaudeDesign` 도구 제거와 Bash, Monitor 입력 `allowed_domains`, Read 출력 `notText` 추가다. 브리지는 제거된 도구, 종료 사유, 새 결과 필드를 해석하지 않는다.
+- `settingsDelivery`를 정하지 않고 `pathToClaudeCodeExecutable`로 인라인 `settings`를 넘기면 프로세스마다 `CLAUDE_SDK_SETTINGS_ARGV_DEPRECATED` 경고가 한 번 난다(`sdk.mjs` 조건 확인). 브리지는 설치본이 번들보다 새로울 때 이 경로를 쓰고, 호스트는 연결 종료 안내에 브리지 stderr 마지막 20줄을 붙인다. 경고가 그 자리를 차지하지 않도록 기존 방식 그대로 `argv`를 명시했다. 넘기는 설정은 `outputStyle`, `enabledPlugins`뿐이다. 보조 조회 옵션에는 인라인 설정이 없다.
+- 위 "자동 모드 검사 불가 승인" 절대로 `askWhenAutoModeCannotCheck`를 켜고 그 카드를 이번 호출 한정으로 바꿨다. 브리지 자체 검사와 Rust 계약 시험에 두 옵션을 추가했다.
+- 2.1.339에 자동 모드 내장 안전 검사 종료 경고가 생겼다. 번들 문자열(`auto_mode_check_end_warning`)로만 확인했고 SDK 세션에 어떤 메시지로 오는지는 재현하지 않았다. 브리지는 `informational` 경고를 이미 화면 경고로 넘긴다.
+- 2.1.341부터 `claude -p`는 다른 계정이나 API 키로 시작한 세션을 이어가기 전에 멈춘다(단계적 적용). 보안 기능이라 `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`나 `--allow-account-switch`로 우회하지 않았다. DevezVibe에서 그런 세션을 재개할 때의 화면은 확인하지 않았다.
+- 2.1.345부터 안전장치가 암호 해독으로 판단한 메시지는 Fable 5.2에서 5.1로, Opus 5.5에서 Opus 5로 자동 전환된다. 두 모델 모두 단가 표에 있다. 2.1.338~2.1.346에 Anthropic API 신모델과 목록 단가 변경은 없고, 브리지로 조회한 실제 모델 목록 12개는 예비 목록과 맞는다.
+- 설치된 `claude`도 2.1.346으로 올려 번들과 같아졌으므로 지금은 번들 CLI를 쓴다. 이 저장소의 `npm/node_modules`는 0.3.332로 남아 있어 이번에 다시 설치했다.
+- 검증: 브리지 자체 검사, Rust 전체 1,780개 통과와 27개 기본 제외, 실제 `live_claude_auto_permission_mode`와 `live_claude_released_session_restores_saved_turn` 통과. 실제 자동 모드 검사 불가 카드, 설치본이 번들보다 새로울 때의 경로, 다른 계정 세션 재개는 확인하지 않았다.
 
 ### 2026-12-05 SDK 0.3.337(Claude Code 2.1.337) 상향 — 1.11.53
 
