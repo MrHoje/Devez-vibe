@@ -2316,9 +2316,33 @@ impl Renderer {
         scrolled: (usize, usize),
         control: Option<&(usize, PaintLine)>,
     ) -> Option<String> {
+        let lines = std::mem::take(&mut self.fullscreen_display_lines);
+        let message = self.rows_export_lines(
+            &lines,
+            total_width,
+            view_rows,
+            start,
+            top,
+            scrolled,
+            control,
+        );
+        self.fullscreen_display_lines = lines;
+        message
+    }
+
+    /// `rows_export_message` for the given rows standing in for the transcript.
+    fn rows_export_lines(
+        &mut self,
+        lines: &[PaintLine],
+        total_width: usize,
+        view_rows: usize,
+        start: usize,
+        top: usize,
+        scrolled: (usize, usize),
+        control: Option<&(usize, PaintLine)>,
+    ) -> Option<String> {
         let main_width = self.side_panel.map_or(total_width, |layout| layout.main_width);
         let background_width = self.side_panel.map(|layout| layout.main_width);
-        let lines = &self.fullscreen_display_lines;
         let export = self.rows_export.get_or_insert_with(RowsExport::default);
         let base = lines.len().saturating_sub(ROWS_EXPORT_MAX);
         let fresh = export.off || export.total_width != total_width || export.main_width != main_width;
@@ -4679,6 +4703,13 @@ impl Renderer {
             .inline_input_rows
             .take()
             .map(|rows| plan_rows + view_rows + rows.start..plan_rows + view_rows + rows.end);
+        // An empty transcript leaves the welcome card in the frame; the overlay
+        // gets its rows as the transcript, as it will once the card is committed.
+        let welcome_export = (self.scroll_rows_export
+            && display_wrapped.is_empty()
+            && self.subagent_view_lines.is_none())
+        .then(|| frame.lines[..frame.welcome_rows.min(frame.lines.len())].to_vec())
+        .filter(|rows| !rows.is_empty());
         let (mut screen, cursor_line) = compose_screen(
             &display_wrapped,
             frame.lines,
@@ -4761,14 +4792,28 @@ impl Renderer {
             } else {
                 usize::from(spacer_absorbable)
             };
-            if let Some(message) = self.rows_export_message(
-                usize::from(total_width),
-                view_rows,
-                start,
-                plan_rows,
-                (scrolled_rows, bottom_extra),
-                control.as_ref(),
-            ) {
+            let message = match welcome_export {
+                // The card is the whole conversation area: all of it in view,
+                // nothing above or below it to scroll to.
+                Some(welcome) => self.rows_export_lines(
+                    &welcome,
+                    usize::from(total_width),
+                    welcome.len(),
+                    0,
+                    plan_rows,
+                    (welcome.len(), 0),
+                    None,
+                ),
+                None => self.rows_export_message(
+                    usize::from(total_width),
+                    view_rows,
+                    start,
+                    plan_rows,
+                    (scrolled_rows, bottom_extra),
+                    control.as_ref(),
+                ),
+            };
+            if let Some(message) = message {
                 queue!(self.out, Print(message))?;
             }
         }
@@ -6888,6 +6933,12 @@ struct Frame {
     /// an IME preedit update never hides the cursor to repaint the row whole.
     inline_input_rows: Option<Range<usize>>,
     activity_index: Option<usize>,
+    /// The leading rows that are the welcome card, without the blank under it.
+    /// The card stays in the frame until the first action commits it to the
+    /// transcript, and until then the rows export sends these rows as the
+    /// transcript: the same rows and geometry it sends once the card is
+    /// committed, where the blank is the dock's spacer or the picker's gap.
+    welcome_rows: usize,
 }
 
 impl Frame {
@@ -8489,8 +8540,10 @@ fn normal_frame_with_expansion(
     width: u16,
 ) -> Frame {
     let mut lines = Vec::new();
+    let mut welcome_rows = 0;
     if let Some(welcome) = welcome {
         lines.extend(welcome_lines(welcome, width, true));
+        welcome_rows = lines.len();
         lines.push(PaintLine::blank());
     }
     lines.extend(live_lines);
@@ -8500,6 +8553,7 @@ fn normal_frame_with_expansion(
         while lines.last() == Some(&PaintLine::blank()) {
             lines.pop();
         }
+        welcome_rows = welcome_rows.min(lines.len());
         lines.extend(steer_preview_lines(steered_prompts, width));
     }
 
@@ -8678,6 +8732,7 @@ fn normal_frame_with_expansion(
         composer_layout: (!composer_hidden).then_some(composer_layout),
         inline_input_rows: None,
         activity_index,
+        welcome_rows,
     }
 }
 
@@ -9649,8 +9704,10 @@ fn overlay_frame_with_expansion(
     // welcome card stays where it was instead of blinking out for as long as
     // `/model`, `/effort` or `/resume` is open. On a short terminal `fit_frame`
     // trims it from the top, the same way it does under the normal frame.
+    let mut welcome_rows = 0;
     if let Some(welcome) = welcome {
         lines.extend(welcome_lines(welcome, width, true));
+        welcome_rows = lines.len();
         lines.push(PaintLine::blank());
     }
     lines.extend(live_lines);
@@ -10216,6 +10273,7 @@ fn overlay_frame_with_expansion(
         composer_layout: None,
         inline_input_rows,
         activity_index: None,
+        welcome_rows,
     }
 }
 
@@ -10236,6 +10294,7 @@ fn fit_frame(frame: &mut Frame, target_rows: usize) {
     if frame.lines.len() > target_rows {
         let dropped = frame.lines.len() - target_rows;
         frame.lines.drain(0..dropped);
+        frame.welcome_rows = frame.welcome_rows.saturating_sub(dropped);
         frame.cursor_line = frame.cursor_line.saturating_sub(dropped);
         frame.dock_index = frame.dock_index.saturating_sub(dropped);
         frame.composer_index = frame
@@ -16384,6 +16443,7 @@ mod tests {
             composer_layout: None,
             inline_input_rows: None,
             activity_index: Some(3),
+            welcome_rows: 0,
         };
 
         compact_split_activity_spacer(&mut frame);
@@ -17895,6 +17955,7 @@ mod tests {
             composer_layout: None,
             inline_input_rows: None,
             activity_index: None,
+            welcome_rows: 0,
         };
 
         fit_frame(&mut frame, 6);
@@ -17923,6 +17984,7 @@ mod tests {
             composer_layout: None,
             inline_input_rows: None,
             activity_index: Some(1),
+            welcome_rows: 0,
         };
 
         fit_frame(&mut frame, 6);
@@ -17946,6 +18008,7 @@ mod tests {
             composer_layout: None,
             inline_input_rows: None,
             activity_index: None,
+            welcome_rows: 0,
         };
 
         fit_frame(&mut frame, 3);
@@ -23697,6 +23760,7 @@ mod tests {
             composer_layout: None,
             inline_input_rows: None,
             activity_index: Some(3),
+            welcome_rows: 0,
         };
         let streaming_row = screen_row(&older, streaming);
 
@@ -23718,6 +23782,7 @@ mod tests {
             composer_layout: None,
             inline_input_rows: None,
             activity_index: Some(2),
+            welcome_rows: 0,
         };
         let shifted_row = screen_row(&completed_transcript, completed_frame());
         assert_eq!(shifted_row + 1, streaming_row);
@@ -25250,6 +25315,7 @@ mod tests {
             composer_layout: None,
             inline_input_rows: None,
             activity_index: None,
+            welcome_rows: 0,
         };
         let (view_rows, live_rows) = split_rows(10, frame.lines.len(), 0);
         fit_frame(&mut frame, live_rows);
@@ -25379,6 +25445,103 @@ mod tests {
             .expect("framed as OSC 777");
         assert!(json.is_ascii());
         serde_json::from_str(json).unwrap()
+    }
+
+    fn render_welcome_screen(renderer: &mut Renderer, welcome: Option<WelcomeView>, height: u16) {
+        let editor = Editor::default();
+        let frame = normal_frame_with_expansion(
+            Vec::new(),
+            &editor,
+            &[],
+            "",
+            &[],
+            &[],
+            &[],
+            &[],
+            false,
+            &[],
+            "",
+            welcome,
+            &[],
+            None,
+            None,
+            0.5,
+            0.5,
+            StatusArea {
+                fallback: String::new(),
+                line: None,
+                diff_reference_lines: None,
+                side_panel_open: false,
+                composer_notice: None,
+                composer_mode: None,
+            },
+            70,
+        );
+        renderer.wrapped_width = 70;
+        renderer.reusable_display_prefix = 0;
+        renderer
+            .render_fullscreen(
+                &[],
+                frame,
+                70,
+                70,
+                height,
+                None,
+                false,
+                0.0,
+                false,
+                None,
+                AgentMode::Standard,
+                false,
+                &[],
+                "",
+                false,
+                false,
+                &[],
+                None,
+                false,
+                &[],
+                0,
+                Vec::new(),
+                HashMap::new(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn rows_export_sends_the_welcome_card_as_the_transcript_it_becomes() {
+        // A new session has no transcript yet and draws the welcome card in the
+        // frame. DevezCode folds blank rows around the phone keyboard from the
+        // exported transcript area, so the card goes out as the transcript rows
+        // the first action commits it to, with the geometry sent after that.
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.scroll_rows_export = true;
+        render_welcome_screen(&mut renderer, Some(test_welcome()), 42);
+        let card = welcome_lines(test_welcome(), 70, true).len();
+        let export = renderer.rows_export.as_ref().expect("rows export");
+        assert_eq!(export.geometry, (0, card, 0, card, 0, None));
+        assert_eq!((export.base, export.rows.len()), (0, card));
+        let sent = export.rows.clone();
+
+        // Committed, the same rows are the transcript with the same geometry.
+        // Only the scroll-to-bottom row is added, which the overlay reads only
+        // while it can scroll (n > k).
+        renderer.wrapped = sent.clone();
+        render_welcome_screen(&mut renderer, None, 42);
+        let export = renderer.rows_export.as_ref().expect("rows export");
+        let (start, rows, top, kept, extra, _) = export.geometry;
+        assert_eq!((start, rows, top, kept, extra), (0, card, 0, card, 0));
+        assert!(export.rows == sent);
+
+        // A short terminal trims the card from the top; only what is on screen goes.
+        let mut short = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        short.scroll_rows_export = true;
+        render_welcome_screen(&mut short, Some(test_welcome()), 8);
+        let export = short.rows_export.as_ref().expect("rows export");
+        let (_, rows, top, kept, extra, control) = export.geometry;
+        assert!(rows < card && rows == export.rows.len() && kept == rows);
+        assert_eq!((top, extra, control), (0, 0, None));
+        assert!(sent.ends_with(&export.rows));
     }
 
     #[test]
