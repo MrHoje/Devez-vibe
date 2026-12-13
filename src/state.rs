@@ -3796,6 +3796,32 @@ fn is_safeguard_block(message: &str) -> bool {
     message.contains("safeguards flagged") || message.contains("(refusal)")
 }
 
+/// A CLI that crashes on every start must not loop forever.
+const CLAUDE_CRASH_RESTART_LIMIT: u8 = 3;
+
+/// Windows reports a crashed process with an exit code at or above 0xC0000000
+/// (0xC0000005 access violation, 0xC0000374 heap corruption). Unlike a config or
+/// auth failure, starting the CLI again usually works. Same test as the bridge's
+/// `isClaudeCliCrash`.
+fn is_claude_cli_crash(message: &str) -> bool {
+    message
+        .split_once("process exited with code ")
+        .and_then(|(_, rest)| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+        .is_some_and(|code| code >= 0xC000_0000)
+}
+
+fn claude_crash_restart_prompt() -> &'static str {
+    tr(
+        "Claude Code가 비정상 종료되어 다시 시작했습니다. 중단된 작업을 이어서 진행하세요.",
+        "Claude Code exited unexpectedly and was restarted. Continue the interrupted work.",
+    )
+}
+
 /// Whether OpenAI's safety system blocked a Codex request. The blocked turn
 /// stays in the history and gets every later request blocked too.
 fn is_codex_safety_block(error: &Value) -> bool {
@@ -4082,6 +4108,9 @@ pub struct AppState {
     pub turn_id: Option<String>,
     last_non_retry_error: Option<(String, String)>,
     claude_usage_limit_reset: Option<i64>,
+    /// Restarts in a row after the Claude CLI crashed mid-turn. A turn that
+    /// finishes, or a prompt the user sends, clears it.
+    claude_crash_restarts: u8,
     /// Set when the user interrupts after `turn/start` answers but before the
     /// app-server has announced that the turn is active.
     pending_interrupt: bool,
@@ -4521,6 +4550,7 @@ impl AppState {
             turn_id: None,
             last_non_retry_error: None,
             claude_usage_limit_reset: None,
+            claude_crash_restarts: 0,
             pending_interrupt: false,
             early_steers: Vec::new(),
             turn_interrupted: false,
@@ -4899,6 +4929,34 @@ impl AppState {
 
     fn is_handoff_prompt(&self, text: &str) -> bool {
         self.handoff_prompt.as_deref() == Some(text)
+    }
+
+    /// The bridge drops a session whose CLI crashed, and the next prompt resumes it
+    /// from the transcript. Queuing that prompt here picks the work back up without
+    /// the user.
+    fn queue_claude_crash_restart(&mut self) {
+        if self.claude_crash_restarts >= CLAUDE_CRASH_RESTART_LIMIT {
+            self.push_notice(
+                BlockKind::Warning,
+                "Auto restart stopped",
+                tr(
+                    format!("Claude Code가 연속 {CLAUDE_CRASH_RESTART_LIMIT}번 비정상 종료되어 자동 재시작을 멈췄습니다. 메시지를 보내면 이어서 진행합니다."),
+                    format!("Claude Code exited unexpectedly {CLAUDE_CRASH_RESTART_LIMIT} times in a row, so automatic restart stopped. Send a message to continue."),
+                ),
+            );
+            return;
+        }
+        self.claude_crash_restarts += 1;
+        let attempt = self.claude_crash_restarts;
+        self.push_notice(
+            BlockKind::Warning,
+            "Restarting Claude Code",
+            tr(
+                format!("Claude Code가 비정상 종료되어 다시 시작하고 작업을 이어갑니다 ({attempt}/{CLAUDE_CRASH_RESTART_LIMIT})."),
+                format!("Claude Code exited unexpectedly. Restarting and continuing the work ({attempt}/{CLAUDE_CRASH_RESTART_LIMIT})."),
+            ),
+        );
+        self.queued_prompts.push_front(claude_crash_restart_prompt().into());
     }
 
     fn cycle_agent_mode(&mut self) -> Action {
@@ -11265,6 +11323,16 @@ impl AppState {
                         self.open_safeguard_block();
                     }
                 }
+                if successful {
+                    self.claude_crash_restarts = 0;
+                } else if !self.turn_interrupted
+                    && turn_error
+                        .and_then(|error| error.get("message"))
+                        .and_then(Value::as_str)
+                        .is_some_and(is_claude_cli_crash)
+                {
+                    self.queue_claude_crash_restart();
+                }
                 self.flush_orphaned_active();
                 if successful {
                     self.collapse_completed_response();
@@ -12013,6 +12081,10 @@ impl AppState {
             // The handoff follow-up starting its turn has been delivered.
             if self.is_handoff_prompt(&text) {
                 self.handoff_prompt = None;
+            }
+            // A prompt of the user's own gives a crashing CLI a fresh set of restarts.
+            if text != claude_crash_restart_prompt() {
+                self.claude_crash_restarts = 0;
             }
         }
         let started_at = Instant::now();
@@ -30517,6 +30589,47 @@ mod tests {
             "claude:opus",
             Some("high"),
         )
+    }
+
+    #[test]
+    fn a_crashed_claude_cli_continues_the_work_a_limited_number_of_times() {
+        assert!(is_claude_cli_crash("Claude Code process exited with code 3221225477"));
+        assert!(!is_claude_cli_crash("Claude Code process exited with code 1"));
+        assert!(!is_claude_cli_crash("Claude 연결이 종료되었습니다."));
+
+        let crash = json!({"turn": {"status": "failed", "error": {
+            "message": "Claude Code process exited with code 3221225477"
+        }}});
+        let mut state = claude_test_state();
+        let crash_turn = |state: &mut AppState, id: &str| {
+            state.set_turn_started(id.to_owned());
+            state.handle_notification("turn/completed", &crash);
+            state.take_queued_prompt()
+        };
+        for attempt in 1..=CLAUDE_CRASH_RESTART_LIMIT {
+            let queued = crash_turn(&mut state, &format!("crash-{attempt}")).expect("restart queued");
+            assert_eq!(queued.text, claude_crash_restart_prompt());
+            assert!(matches!(state.start_queued_prompt(queued), Action::Submit(_)));
+        }
+        assert!(crash_turn(&mut state, "crash-last").is_none(), "restarts past the limit");
+
+        // The user's own prompt, or a finished turn, gives a fresh set of restarts.
+        assert!(matches!(state.submit_text("다시".into(), "다시".into()), Action::Submit(_)));
+        assert!(crash_turn(&mut state, "after-user").is_some());
+        state.set_turn_started("done".into());
+        state.handle_notification("turn/completed", &json!({"turn": {"status": "completed"}}));
+        assert_eq!(state.claude_crash_restarts, 0);
+
+        // Other failures and an interrupted turn are left to the user.
+        state.set_turn_started("plain-failure".into());
+        state.handle_notification("turn/completed", &json!({"turn": {"status": "failed", "error": {
+            "message": "Claude Code process exited with code 1"
+        }}}));
+        assert!(state.take_queued_prompt().is_none());
+        state.set_turn_started("interrupted".into());
+        state.turn_interrupted = true;
+        state.handle_notification("turn/completed", &crash);
+        assert!(state.queued_prompts.is_empty());
     }
 
     #[test]
