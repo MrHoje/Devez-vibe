@@ -961,9 +961,10 @@ struct RowsExport {
     /// Display row index of `rows[0]`.
     base: usize,
     rows: Vec<PaintLine>,
-    /// Viewport start, viewport height, the screen row the transcript starts on
+    /// Viewport start, viewport height, the screen row the transcript starts on,
+    /// the viewport height and extra bottom rows of `scrolled_view_geometry`
     /// and the screen row of the scroll-to-bottom control.
-    geometry: (usize, usize, usize, Option<usize>),
+    geometry: (usize, usize, usize, usize, usize, Option<usize>),
     /// The overlay was told to stand down (split view); the next frame resends all.
     off: bool,
 }
@@ -2299,12 +2300,16 @@ impl Renderer {
     /// selection or hover. `control` is the scroll-to-bottom control and the
     /// screen row it floats on: the overlay scrolls above the bottom while the
     /// TUI still sits there and paints none, so it draws this one itself.
+    /// `scrolled` is the viewport height above the bottom (`k`) and the rows the
+    /// bottom view adds below it (`e`): the overlay shows `k` rows while it is
+    /// above the bottom and ends where the bottom view starts, `n - k - e`.
     fn rows_export_message(
         &mut self,
         total_width: usize,
         view_rows: usize,
         start: usize,
         top: usize,
+        scrolled: (usize, usize),
         control: Option<&(usize, PaintLine)>,
     ) -> Option<String> {
         let main_width = self.side_panel.map_or(total_width, |layout| layout.main_width);
@@ -2336,7 +2341,7 @@ impl Renderer {
                 .zip(&export.rows)
                 .take_while(|(line, sent)| line == sent)
                 .count();
-        let geometry = (start, view_rows, top, control.map(|(row, _)| *row));
+        let geometry = (start, view_rows, top, scrolled.0, scrolled.1, control.map(|(row, _)| *row));
         if !fresh
             && from == lines.len()
             && export.rows.len() == lines.len() - base
@@ -2357,6 +2362,7 @@ impl Renderer {
         let message = serde_json::json!({
             "v": 1, "g": export.generation, "b": base, "n": lines.len(), "f": from,
             "s": start, "h": view_rows, "y": top, "w": main_width, "r": rows, "c": control,
+            "k": scrolled.0, "e": scrolled.1,
         });
         Some(format!("\x1b]777;devez-rows-v1;{}\x07", ascii_json(&message)))
     }
@@ -4534,9 +4540,13 @@ impl Renderer {
         }
         let anchored_view_rows = self.history_view_rows_anchor;
         let live_rows_after_absorb = frame.lines.len().saturating_sub(1);
-        if display_wrapped
+        // Scrolled above the bottom the dock keeps its spacer, so the scroll
+        // overlay is told about this row whether it is absorbed or not.
+        let spacer_absorbable = display_wrapped
             .last()
             .is_some_and(paint_line_is_visually_blank)
+            && frame.leading_spacer_absorbable();
+        let spacer_absorbed = spacer_absorbable
             && trailing_transcript_spacer_will_be_visible(
                 content_rows,
                 live_rows_after_absorb,
@@ -4545,9 +4555,7 @@ impl Renderer {
                 self.scroll_back,
                 self.history_view_start_anchor,
             )
-        {
-            frame.absorb_leading_spacer();
-        }
+            && frame.absorb_leading_spacer();
         let panel_content = self
             .side_panel
             .map(|layout| {
@@ -4727,13 +4735,20 @@ impl Renderer {
             stream_fade,
         )?;
         if crate::devezcode::scroll_rows_enabled() {
-            let control = scroll_to_bottom_overlay_row(view_rows, frame.composer_index)
-                .map(|row| (plan_rows + row, scroll_to_bottom_line(width)));
+            // The overlay scrolls while the TUI stays at the bottom, so it gets
+            // the rows and button row of the view it hands back to.
+            let (scrolled_rows, control_row) =
+                scrolled_view_geometry(view_rows, frame.composer_index, spacer_absorbed);
+            let control = control_row.map(|row| (plan_rows + row, scroll_to_bottom_line(width)));
+            // At the bottom this frame shows whether the spacer went to the
+            // transcript; above it, a blank last row will lend it once back.
+            let bottom_extra = if self.scroll_back == 0 { spacer_absorbed } else { spacer_absorbable };
             if let Some(message) = self.rows_export_message(
                 usize::from(total_width),
                 view_rows,
                 start,
                 plan_rows,
+                (scrolled_rows, usize::from(bottom_extra)),
                 control.as_ref(),
             ) {
                 queue!(self.out, Print(message))?;
@@ -6778,6 +6793,20 @@ fn scroll_to_bottom_overlay_row(view_rows: usize, composer_index: Option<usize>)
     composer_index.map(|index| view_rows + index.saturating_sub(3))
 }
 
+/// The transcript height and scroll-to-bottom row of the view above the
+/// bottom. At the bottom a blank last transcript row can stand in for the
+/// dock's spacer; scrolled back the dock takes that spacer back, so the view is
+/// a row shorter and the button floats on the spacer, not on the activity row.
+fn scrolled_view_geometry(
+    view_rows: usize,
+    composer_index: Option<usize>,
+    spacer_absorbed: bool,
+) -> (usize, Option<usize>) {
+    let absorbed = usize::from(spacer_absorbed);
+    let rows = view_rows.saturating_sub(absorbed);
+    (rows, scroll_to_bottom_overlay_row(rows, composer_index.map(|index| index + absorbed)))
+}
+
 /// The scroll-to-bottom button, centred on a row `width` cells wide.
 fn scroll_to_bottom_line(width: u16) -> PaintLine {
     let text = " Scroll to bottom (Ctrl+↓) ";
@@ -6842,8 +6871,12 @@ impl Frame {
     /// A committed transcript block already ends in its own separator. When the
     /// pinned frame starts with another spacer, remove that duplicate and shift
     /// every frame-local address with it so the completed answer stays put.
+    fn leading_spacer_absorbable(&self) -> bool {
+        self.dock_index == 0 && self.lines.first() == Some(&PaintLine::blank())
+    }
+
     fn absorb_leading_spacer(&mut self) -> bool {
-        if self.dock_index != 0 || self.lines.first() != Some(&PaintLine::blank()) {
+        if !self.leading_spacer_absorbable() {
             return false;
         }
         self.lines.remove(0);
@@ -25330,34 +25363,34 @@ mod tests {
         let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
         renderer.fullscreen_display_lines = text_rows(5, "t");
 
-        let first = rows_message(renderer.rows_export_message(40, 3, 2, 1, None));
+        let first = rows_message(renderer.rows_export_message(40, 3, 2, 1, (3, 0), None));
         assert_eq!((first["g"].as_u64(), first["f"].as_u64(), first["n"].as_u64()), (Some(1), Some(0), Some(5)));
         assert_eq!((first["s"].as_u64(), first["h"].as_u64(), first["y"].as_u64()), (Some(2), Some(3), Some(1)));
         assert_eq!(first["r"].as_array().map(Vec::len), Some(5));
-        assert_eq!(renderer.rows_export_message(40, 3, 2, 1, None), None);
+        assert_eq!(renderer.rows_export_message(40, 3, 2, 1, (3, 0), None), None);
 
         renderer.fullscreen_display_lines[4] = PaintLine::plain("streamed");
         renderer.fullscreen_display_lines.push(PaintLine::plain("more"));
-        let streamed = rows_message(renderer.rows_export_message(40, 3, 3, 1, None));
+        let streamed = rows_message(renderer.rows_export_message(40, 3, 3, 1, (3, 0), None));
         assert_eq!((streamed["f"].as_u64(), streamed["n"].as_u64()), (Some(4), Some(6)));
         assert_eq!(streamed["r"].as_array().map(Vec::len), Some(2));
 
-        let moved = rows_message(renderer.rows_export_message(40, 3, 1, 1, None));
+        let moved = rows_message(renderer.rows_export_message(40, 3, 1, 1, (3, 0), None));
         assert_eq!((moved["f"].as_u64(), moved["s"].as_u64()), (Some(6), Some(1)));
         assert_eq!(moved["r"].as_array().map(Vec::len), Some(0));
 
         // A new width rewraps everything, so the overlay starts over.
-        let rewrapped = rows_message(renderer.rows_export_message(60, 3, 1, 1, None));
+        let rewrapped = rows_message(renderer.rows_export_message(60, 3, 1, 1, (3, 0), None));
         assert_eq!((rewrapped["g"].as_u64(), rewrapped["f"].as_u64()), (Some(2), Some(0)));
 
         // Split view stands the overlay down once; coming back resends all.
         assert!(renderer.rows_export_off().is_some());
         assert!(renderer.rows_export_off().is_none());
-        let back = rows_message(renderer.rows_export_message(60, 3, 1, 1, None));
+        let back = rows_message(renderer.rows_export_message(60, 3, 1, 1, (3, 0), None));
         assert_eq!((back["g"].as_u64(), back["f"].as_u64()), (Some(3), Some(0)));
 
         renderer.fullscreen_display_lines.truncate(2);
-        let cleared = rows_message(renderer.rows_export_message(60, 3, 0, 1, None));
+        let cleared = rows_message(renderer.rows_export_message(60, 3, 0, 1, (3, 0), None));
         assert_eq!((cleared["f"].as_u64(), cleared["n"].as_u64()), (Some(2), Some(2)));
     }
 
@@ -25371,7 +25404,7 @@ mod tests {
         let control = (7, scroll_to_bottom_line(40));
 
         // The overlay draws the button itself, so it gets the row and the painted cells.
-        let first = rows_message(renderer.rows_export_message(40, 3, 2, 1, Some(&control)));
+        let first = rows_message(renderer.rows_export_message(40, 3, 2, 1, (3, 0), Some(&control)));
         assert_eq!(first["c"][0].as_u64(), Some(7));
         let runs = first["c"][1].as_array().expect("control runs");
         assert_eq!(runs[0][0].as_u64(), Some(start as u64));
@@ -25386,12 +25419,17 @@ mod tests {
         let Rgb(r, g, b) = scroll_to_bottom_background(false);
         let background = u64::from(r) << 16 | u64::from(g) << 8 | u64::from(b);
         assert!(runs.iter().all(|run| run[3].as_u64() == Some(background)));
-        assert_eq!(renderer.rows_export_message(40, 3, 2, 1, Some(&control)), None);
+        assert_eq!(renderer.rows_export_message(40, 3, 2, 1, (3, 0), Some(&control)), None);
+        assert_eq!((first["k"].as_u64(), first["e"].as_u64()), (Some(3), Some(0)));
+
+        // The view above the bottom changing alone also needs a message.
+        let absorbed = rows_message(renderer.rows_export_message(40, 3, 2, 1, (2, 1), Some(&control)));
+        assert_eq!((absorbed["k"].as_u64(), absorbed["e"].as_u64()), (Some(2), Some(1)));
 
         // A taller composer moves the button alone, which still needs a message.
-        let moved = rows_message(renderer.rows_export_message(40, 3, 2, 1, Some(&(6, scroll_to_bottom_line(40)))));
+        let moved = rows_message(renderer.rows_export_message(40, 3, 2, 1, (3, 0), Some(&(6, scroll_to_bottom_line(40)))));
         assert_eq!((moved["f"].as_u64(), moved["c"][0].as_u64()), (Some(5), Some(6)));
-        let gone = rows_message(renderer.rows_export_message(40, 3, 2, 1, None));
+        let gone = rows_message(renderer.rows_export_message(40, 3, 2, 1, (3, 0), None));
         assert!(gone["c"].is_null());
     }
 
@@ -25777,6 +25815,52 @@ mod tests {
 
         renderer.scroll_to_bottom();
         assert!(renderer.scroll_to_bottom_control(80).is_none());
+    }
+
+    #[test]
+    fn scrolled_view_geometry_matches_the_view_after_scrolling_back() {
+        // At the bottom an answer's blank last row stands in for the dock's
+        // spacer. Above the bottom the dock takes it back: that is the view the
+        // scroll overlay shows before it hands the TUI the row it stopped on.
+        let dock = |lines: Vec<PaintLine>| Frame {
+            cursor_line: lines.len() - 1,
+            cursor_col: 0,
+            show_cursor: true,
+            dock_index: 0,
+            question_panel_rows: 0,
+            composer_index: Some(lines.len() - 1),
+            composer_layout: None,
+            inline_input_rows: None,
+            activity_index: None,
+            lines,
+        };
+        let working = PaintLine::plain("Working");
+        let composer = PaintLine::plain("composer");
+        let queued = PaintLine::plain("queued prompt");
+        for lines in [
+            vec![PaintLine::blank(), working.clone(), composer.clone()],
+            vec![PaintLine::blank(), queued, PaintLine::blank(), working.clone(), composer.clone()],
+        ] {
+            let scrolled = dock(lines.clone());
+            let mut bottom = dock(lines);
+            assert!(bottom.absorb_leading_spacer());
+            let bottom_rows = split_rows(24, bottom.lines.len(), 100).0;
+            let scrolled_rows = split_rows(24, scrolled.lines.len(), 100).0;
+            let native = scroll_to_bottom_overlay_row(scrolled_rows, scrolled.composer_index);
+            assert_eq!(scrolled_view_geometry(bottom_rows, bottom.composer_index, true), (scrolled_rows, native));
+            assert_eq!(scrolled_view_geometry(scrolled_rows, scrolled.composer_index, false), (scrolled_rows, native));
+        }
+
+        // With only the spacer above Working the bottom view would float the
+        // button on Working; the scrolled view floats it on the spacer above.
+        let mut bottom = dock(vec![PaintLine::blank(), working, composer]);
+        assert!(bottom.absorb_leading_spacer());
+        let bottom_rows = split_rows(24, bottom.lines.len(), 100).0;
+        assert_eq!(scroll_to_bottom_overlay_row(bottom_rows, bottom.composer_index), Some(bottom_rows));
+        assert_eq!(
+            scrolled_view_geometry(bottom_rows, bottom.composer_index, true),
+            (bottom_rows - 1, Some(bottom_rows - 1))
+        );
     }
 
     #[test]
