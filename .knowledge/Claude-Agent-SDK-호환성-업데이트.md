@@ -143,6 +143,15 @@ TUI를 띄우지 않고 실제 에이전트 동작을 확인할 때는 브리지
 - 거절로 끝나는 검사 불가 호출이 실행 전체를 오류로 끝내지 않도록 `CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1`은 유지한다.
 - SDK 0.3.346은 권한 요청에 `nonBlocking`(턴이 끝난 뒤 자동 모드가 막은 호출처럼 CLI가 답을 기다리지 않는 요청)도 넘기지만 공개 `CanUseTool` 타입에는 없다. 브리지는 일반 카드로 보여 주며, 실제로 오는 조건은 확인하지 않았다.
 
+## advisor 설정
+
+- 호스트의 `/advisor` 선택은 Devez Vibe `settings.toml`의 `claude_advisor`에 별칭(`fable`, `opus`, `sonnet`)이나 빈 값(끔)으로 저장한다. 값이 없으면 브리지에 보내지 않아 Claude Code 자신의 `advisorModel` 설정이 그대로 적용된다. 백엔드는 이 값을 프롬프트마다 읽어 `session/prompt`의 `advisorModel`로 보내고, 브리지는 값이 바뀐 프롬프트에서만 `applyFlagSettings({ advisorModel })`를 부른다.
+- 시작 옵션 `settings.advisorModel`(argv `--settings`)로 넣은 값은 나중에 `applyFlagSettings({ advisorModel: null })`로 지워지지 않았다. 덮어쓰기 층에 넣은 값은 `null`, `""`, `"off"` 모두 advisor를 끈다. 그래서 브리지는 시작 옵션을 쓰지 않고 덮어쓰기 층만 쓰며, 끔은 사용자 설정의 값까지 누르도록 `""`로 보낸다. 사용자 `settings.json`에 값이 있을 때 `""`가 그 값을 누르는지는 확인하지 못했다. 인증 정보가 없는 설정 폴더로 돌린 점검에서는 어떤 값도 붙지 않아 판단할 수 없었고, 플래그 층이 사용자 설정보다 우선한다는 설명에 기대 정했다.
+- 실제로 붙는 advisor는 `getSettings().applied.advisor`(공개 타입에 없는 내부 필드)로 알 수 있고, 붙지 않으면 `null`이다. 2026-12-14 Claude Code 2.1.346 점검에서 Sonnet 5.5에 Opus, Opus 5.5에 Fable, Fable 5.2에 Fable은 붙었고, Opus에 Sonnet, Fable에 Opus는 `null`이었다. 모델 값 `opus[1m]`, `claude-opus-5`, `default`에도 Fable이 붙었다.
+- CLI는 붙일 수 없는 advisor를 조용히 버린다. 브리지는 모델과 advisor 조합이 바뀐 첫 프롬프트에서 한 번 `applied.advisor`를 읽고, `null`이면 `claude/advisor/unavailable`을 보낸다. 호스트는 경고만 띄우고 저장한 선택은 그대로 둔다.
+- 점검할 때는 `prompt`에 끝나지 않는 async generator를 넣어 `query()`를 띄우고 `getSettings()`의 `applied`만 읽는다. 프롬프트를 보내지 않으므로 토큰을 쓰지 않는다.
+- CLI 내부 문자열 기준으로 advisor는 공개 별칭(opus, sonnet, fable)이나 순위가 있는 모델만 받고, 순위가 없는 모델 id는 `CLAUDE_CODE_ENABLE_EXPERIMENTAL_ADVISOR_TOOL=1`이 필요하다. `CLAUDE_CODE_DISABLE_ADVISOR_TOOL`로 끌 수 있다. 순정 CLI의 `/advisor`는 대화 도중 advisor 모델을 바꾸면 `/clear`나 `/compact` 전까지 이미 선언한 도구를 유지하고, 켜고 끄기는 바로 반영한다고 안내한다.
+
 ## 확인 기록
 
 ### 2026-12-13 SDK 0.3.346(Claude Code 2.1.346) 상향 — 미배포

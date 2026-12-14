@@ -462,13 +462,13 @@ impl SlashCommand {
                 provider != ModelProvider::OpenCode
             }
             "/fast" => provider != ModelProvider::Claude,
-            "/ultracode" | "/api" => provider == ModelProvider::Claude,
+            "/ultracode" | "/api" | "/advisor" => provider == ModelProvider::Claude,
             _ => true,
         }
     }
 }
 
-const SLASH_COMMANDS: [SlashCommand; 39] = [
+const SLASH_COMMANDS: [SlashCommand; 40] = [
     SlashCommand {
         name: "/provider",
         korean: "Claude·Codex provider 전환 또는 OpenCode 연결",
@@ -522,6 +522,12 @@ const SLASH_COMMANDS: [SlashCommand; 39] = [
         korean: "모든 작업에 동적 워크플로우 쓰기 켜기·끄기",
         english: "Toggle dynamic workflows on every task",
         takes_argument: false,
+    },
+    SlashCommand {
+        name: "/advisor",
+        korean: "Claude advisor 모델 고르기 또는 끄기",
+        english: "Pick Claude's advisor model or turn it off",
+        takes_argument: true,
     },
     SlashCommand {
         name: "/theme",
@@ -1929,6 +1935,7 @@ enum DisplaySetting {
     PromptSuggestions,
     Language,
     ClaudeApi,
+    Advisor,
 }
 
 impl DisplaySetting {
@@ -1941,6 +1948,7 @@ impl DisplaySetting {
             Self::PromptSuggestions => "Prompt Suggestions",
             Self::Language => "Language",
             Self::ClaudeApi => "API Serving",
+            Self::Advisor => "Advisor",
         }
     }
 
@@ -1950,6 +1958,9 @@ impl DisplaySetting {
             Self::Shell | Self::Diff => &["Hide", "Collapse", "Expand"],
             Self::AutoKnowledge | Self::PromptSuggestions | Self::ClaudeApi => &["On", "Off"],
             Self::Language => &["Korean", "English"],
+            // The public aliases Claude Code ranks as advisors; a full model id
+            // needs its experimental switch.
+            Self::Advisor => &["Off", "Fable", "Opus", "Sonnet"],
         }
     }
 
@@ -1994,6 +2005,14 @@ impl DisplaySetting {
             (Self::ClaudeApi, 1) => tr(
                 "다음 입력부터 로그인한 계정으로 호출합니다.",
                 "Uses the signed-in account from the next prompt.",
+            ),
+            (Self::Advisor, 0) => tr(
+                "다음 요청부터 Claude 세션에서 advisor를 쓰지 않습니다.",
+                "Claude sessions run without an advisor from the next request.",
+            ),
+            (Self::Advisor, _) => tr(
+                "다음 요청부터 이 모델이 작업 중에 조언합니다. 현재 모델과 성능이 같거나 높아야 붙으며, advisor 사용량도 함께 집계됩니다.",
+                "From the next request, this model advises during the work. It attaches only when it is at least as capable as the current model, and its usage counts too.",
             ),
             _ => return None,
         };
@@ -4284,6 +4303,8 @@ pub struct AppState {
     /// Off line that lifts it.
     knowledge_on_threads: HashSet<String>,
     prompt_suggestions: bool,
+    /// The `/advisor` choice as saved: see [`claude_advisor`].
+    claude_advisor: Option<String>,
     claude_api_key: String,
     claude_api_serving: bool,
     /// The runtime's guess at the next prompt, shown dimmed in the empty
@@ -4641,6 +4662,7 @@ impl AppState {
             auto_knowledge,
             knowledge_on_threads: HashSet::new(),
             prompt_suggestions: prompt_suggestions_enabled(),
+            claude_advisor: claude_advisor(),
             claude_api_key: read_claude_api_key(),
             claude_api_serving: claude_api_serving_enabled(),
             prompt_suggestion: None,
@@ -6888,6 +6910,7 @@ impl AppState {
         side.show_welcome = false;
         side.fast_mode = self.fast_mode;
         side.prompt_suggestions = self.prompt_suggestions;
+        side.claude_advisor = self.claude_advisor.clone();
         if project_settings_key(&side.cwd) == project_settings_key(&self.cwd) {
             side.auto_knowledge = self.auto_knowledge;
         }
@@ -11179,6 +11202,24 @@ impl AppState {
                     ),
                 ));
             }
+            // The saved choice stays: the same advisor may attach after a switch
+            // to a smaller main model.
+            "claude/advisor/unavailable" => {
+                let advisor = params.get("advisor").and_then(Value::as_str).unwrap_or_default();
+                let model = params.get("model").and_then(Value::as_str).unwrap_or_default();
+                self.committed.push(Block::new(
+                    BlockKind::Warning,
+                    "Advisor unavailable",
+                    tr(
+                        format!(
+                            "advisor 설정({advisor})을 현재 모델({model})에 붙일 수 없어 advisor 없이 실행합니다. advisor는 현재 모델과 성능이 같거나 높아야 하고 이 계정에서 쓸 수 있어야 합니다. /advisor에서 바꿀 수 있습니다."
+                        ),
+                        format!(
+                            "The advisor setting ({advisor}) can't attach to the current model ({model}), so this runs without an advisor. The advisor must be at least as capable as the current model and available to this account. Change it in /advisor."
+                        ),
+                    ),
+                ));
+            }
             "claude/account/updated" => {
                 let account = params.get("account").filter(|value| !value.is_null());
                 let usage = params.get("usage").filter(|value| !value.is_null());
@@ -12533,6 +12574,24 @@ impl AppState {
                 self.ultracode = on;
                 self.notice_setting_applies_to_next_request()
             }
+            "/advisor" if parts.len() == 1 => {
+                let selected = self
+                    .claude_advisor
+                    .as_deref()
+                    .and_then(|advisor| {
+                        DisplaySetting::Advisor
+                            .choices()
+                            .iter()
+                            .position(|choice| choice.eq_ignore_ascii_case(advisor))
+                    })
+                    .unwrap_or(0);
+                self.open_setting_picker(DisplaySetting::Advisor, selected);
+                Action::None
+            }
+            "/advisor" => self.set_display_setting(
+                DisplaySetting::Advisor,
+                if parts.len() == 2 { parts[1] } else { "" },
+            ),
             "/Response" | "/response" if parts.len() == 1 => {
                 self.open_response_display_picker();
                 Action::None
@@ -18303,6 +18362,31 @@ impl AppState {
                 self.set_prompt_suggestions(selected == 0);
                 Action::PersistPromptSuggestions(self.prompt_suggestions)
             }
+            DisplaySetting::Advisor => {
+                // Off is saved as an empty value: unlike no value at all, it also
+                // overrides an advisor named in Claude Code's own settings.
+                let advisor = match selected {
+                    0 => String::new(),
+                    _ => setting
+                        .choices()
+                        .get(selected)
+                        .map(|choice| choice.to_ascii_lowercase())
+                        .unwrap_or_default(),
+                };
+                // The backend reads the file on every prompt, so a failed save
+                // must not show a choice that will not apply.
+                let saved = if cfg!(test) {
+                    Ok(())
+                } else {
+                    write_vibe_config_value(CLAUDE_ADVISOR_KEY, &advisor)
+                };
+                if let Err(error) = saved {
+                    self.push_notice(BlockKind::Warning, "Advisor setting save failed", error.to_string());
+                    return Action::None;
+                }
+                self.claude_advisor = Some(advisor);
+                self.notice_setting_applies_to_next_request()
+            }
             DisplaySetting::Language => {
                 language::set_english(selected == 1);
                 self.push_notice(
@@ -21388,6 +21472,14 @@ const PROMPT_SUGGESTION_CHARS: usize = 200;
 /// On unless `/prompt-suggestions off` saved otherwise.
 pub(crate) fn prompt_suggestions_enabled() -> bool {
     read_vibe_setting(PROMPT_SUGGESTIONS_KEY).as_deref() != Some("false")
+}
+
+const CLAUDE_ADVISOR_KEY: &str = "claude_advisor";
+
+/// The Claude advisor `/advisor` saved: a model alias, empty for off, or `None`
+/// when never chosen, which leaves Claude Code's own `advisorModel` in charge.
+pub(crate) fn claude_advisor() -> Option<String> {
+    read_vibe_setting(CLAUDE_ADVISOR_KEY)
 }
 
 pub struct PromptSuggestionRequest {
@@ -31703,6 +31795,62 @@ mod tests {
                 .last()
                 .is_some_and(|block| block.title == "Ultracode unavailable")
         );
+    }
+
+    #[test]
+    fn advisor_is_picked_saved_and_reported_on_claude_only() {
+        let picked = |state: &AppState| {
+            let view = state.overlay_view().expect("advisor picker");
+            assert_eq!(view.title, "Advisor");
+            view.slider.expect("advisor choices").selected
+        };
+        let mut state = AppState::new(
+            "thread".to_owned(),
+            "cwd".to_owned(),
+            "account".to_owned(),
+            vec![test_model("claude:opus", "Claude Opus", true)],
+            "claude:opus",
+            Some("high"),
+        );
+
+        // Never chosen: nothing is sent, so Claude Code's own setting stays in charge.
+        assert_eq!(state.claude_advisor, None);
+        state.run_slash_command("/advisor");
+        assert_eq!(picked(&state), 0);
+        state.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        assert_eq!(state.claude_advisor.as_deref(), Some("fable"));
+        state.run_slash_command("/advisor");
+        assert_eq!(picked(&state), 1);
+        state.pending = None;
+
+        state.run_slash_command("/advisor Sonnet");
+        assert_eq!(state.claude_advisor.as_deref(), Some("sonnet"));
+        // Off is an empty value, which still outranks Claude Code's own setting.
+        state.run_slash_command("/advisor off");
+        assert_eq!(state.claude_advisor.as_deref(), Some(""));
+        state.run_slash_command("/advisor haiku");
+        assert_eq!(state.claude_advisor.as_deref(), Some(""));
+        assert!(state.committed.last().is_some_and(|block| block.title == "Usage"
+            && block.body.contains("/advisor [Off|Fable|Opus|Sonnet]")));
+
+        // A pairing the CLI drops is reported, and the saved choice stays for a
+        // smaller main model.
+        state.run_slash_command("/advisor sonnet");
+        state.handle_notification(
+            "claude/advisor/unavailable",
+            &json!({ "advisor": "sonnet", "model": "claude-opus-5-5" }),
+        );
+        assert!(state.committed.last().is_some_and(|block| block.title == "Advisor unavailable"
+            && block.body.contains("sonnet")
+            && block.body.contains("claude-opus-5-5")));
+        assert_eq!(state.claude_advisor.as_deref(), Some("sonnet"));
+
+        // Only Claude has an advisor to offer.
+        state.editor.set_text("/adv");
+        assert!(state.matching_slash_commands().iter().any(|command| command.name == "/advisor"));
+        let mut codex = test_state();
+        codex.editor.set_text("/adv");
+        assert!(codex.matching_slash_commands().iter().all(|command| command.name != "/advisor"));
     }
 
     #[test]

@@ -617,6 +617,9 @@ impl BackendServer {
                                     "model": params.get("model").cloned().unwrap_or(Value::Null),
                                     "effort": params.get("effort").cloned().unwrap_or(Value::Null),
                                     "ultracode": params.get("ultracode").and_then(Value::as_bool).unwrap_or(false),
+                                    // Read per prompt so a `/advisor` change reaches the
+                                    // live session; null leaves the session's as it is.
+                                    "advisorModel": crate::state::claude_advisor(),
                                     "permissionMode": CLAUDE_PREFERRED_PERMISSION_MODE,
                                     "handoffContext": turn_context,
                                     "toolPolicy": params.get("toolPolicy").cloned().unwrap_or(Value::Null)

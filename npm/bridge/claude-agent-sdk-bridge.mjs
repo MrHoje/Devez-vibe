@@ -4362,6 +4362,29 @@ async function runPrompt(session, params) {
     }
     session.effort = effort;
     session.ultracode = ultracode;
+    // The host's saved advisor: a model alias, or "" for off, which also outranks
+    // one in Claude Code's own settings. It goes through the flag overlay, not the
+    // launch settings, because null cannot clear a launch value again. A prompt
+    // without one (a steer that became a turn) keeps the session's.
+    if (typeof params.advisorModel === "string" && params.advisorModel !== session.advisorModel) {
+      await session.query.applyFlagSettings({ advisorModel: params.advisorModel });
+      session.advisorModel = params.advisorModel;
+      session.advisorPairing = undefined;
+    }
+    // The CLI silently drops an advisor weaker than the main model, or one the
+    // account cannot use, so ask once per pairing whether it will attach.
+    const advisorPairing = `${session.model}|${session.advisorModel}`;
+    if (session.advisorModel && session.advisorPairing !== advisorPairing) {
+      session.advisorPairing = advisorPairing;
+      const settings = await session.query.getSettings?.().catch(() => null);
+      if (settings?.applied?.advisor === null) {
+        notify("claude/advisor/unavailable", {
+          threadId: id,
+          advisor: session.advisorModel,
+          model: settings.applied.model || stripClaudeModel(session.model) || "default",
+        });
+      }
+    }
     // The role's read-only policy, or none: it binds this turn and the background
     // work it starts, until the next prompt replaces it. Steering carries no
     // policy of its own — it joins the turn already running — so a steer that
@@ -7055,6 +7078,52 @@ async function runSelfTest() {
     const flagTrail = flagCalls.map((call) => `${call.effortLevel}:${call.ultracode}`).join(",");
     if (flagTrail !== "xhigh:true,xhigh:true,high:true,xhigh:false") {
       throw new Error(`Claude ultracode self-test failed: ${flagTrail}`);
+    }
+    // The saved advisor reaches the flag overlay only when it changes, a prompt
+    // without one keeps it, and a pairing the CLI drops is reported once.
+    const advisorFlags = [];
+    const advisorNotices = [];
+    let attachedAdvisor = null;
+    const advisorSession = {
+      ...limitSession,
+      id: "advisor-self-test",
+      turn: null,
+      model: "claude:opus",
+      query: {
+        ...limitSession.query,
+        async applyFlagSettings(settings) { advisorFlags.push(settings); },
+        async getSettings() { return { applied: { model: "claude-opus-5-5", advisor: attachedAdvisor } }; },
+      },
+      queue: { push() {} },
+    };
+    const advisorWrite = process.stdout.write;
+    process.stdout.write = (chunk) => { advisorNotices.push(JSON.parse(String(chunk))); return true; };
+    try {
+      for (const [advisorModel, attached] of [
+        ["fable", "claude-fable-5-2"],
+        ["fable", "claude-fable-5-2"],
+        [undefined, "claude-fable-5-2"],
+        ["sonnet", null],
+        ["sonnet", null],
+        ["", null],
+        ["sonnet", null],
+      ]) {
+        attachedAdvisor = attached;
+        advisorSession.turn = null;
+        await runPrompt(advisorSession, { input: [], effort: "high", advisorModel });
+      }
+    } finally {
+      process.stdout.write = advisorWrite;
+    }
+    const advisorTrail = advisorFlags
+      .filter((call) => "advisorModel" in call)
+      .map((call) => call.advisorModel)
+      .join(",");
+    const dropped = advisorNotices.filter((notice) => notice.method === "claude/advisor/unavailable");
+    if (advisorTrail !== "fable,sonnet,,sonnet" || dropped.length !== 2
+      || dropped.some((notice) => notice.params.threadId !== advisorSession.id
+        || notice.params.advisor !== "sonnet" || notice.params.model !== "claude-opus-5-5")) {
+      throw new Error(`Claude advisor self-test failed: ${advisorTrail} ${JSON.stringify(dropped)}`);
     }
     for (const info of [
       { resetsAt: undefined }, { resetsAt: NaN }, { resetsAt: Date.now() / 1000 - 1 },
