@@ -23,14 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Claude Code가 작업 도중 비정상 종료되면 세션을 다시 열어 하던 작업을 자동으로 이어 가며, 연속 3번까지만 시도합니다.",
-    "`/advisor`로 Claude 작업 중에 조언할 advisor 모델(Fable, Opus, Sonnet)을 고르거나 끌 수 있고, 현재 모델에 붙일 수 없는 조합이면 경고합니다.",
+    "Claude Code가 비정상 종료되어 자동으로 이어 갈 때, 오류 줄과 이어하기 프롬프트 대신 재시작 안내 한 줄만 보여 주고 응답은 원래 프롬프트 아래에 이어집니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "When Claude Code crashes mid-task, the session now reopens and the work carries on automatically, up to 3 times in a row.",
-    "Use `/advisor` to pick the advisor model (Fable, Opus, or Sonnet) that advises Claude during the work, or turn it off; you're warned when it can't attach to the current model.",
+    "When Claude Code crashes and Devez Vibe continues the work, a single restart line replaces the error and the continue prompt, and the answer carries on under the original prompt.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
