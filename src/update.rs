@@ -23,12 +23,14 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Claude Code가 비정상 종료되어 자동으로 이어 갈 때, 오류 줄과 이어하기 프롬프트 대신 재시작 안내 한 줄만 보여 주고 응답은 원래 프롬프트 아래에 이어집니다.",
+    "코드 블록이 있는 긴 대화에서 창 크기 변경·세션 재개·도구 실행 때 멈추던 현상과 답변 출력 버벅임이 크게 줄어듭니다.",
+    "첫 화면, `/resume` 목록, 스킬 목록이 더 빨리 뜨고, 대기 중 CPU 사용이 줄어듭니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "When Claude Code crashes and Devez Vibe continues the work, a single restart line replaces the error and the continue prompt, and the answer carries on under the original prompt.",
+    "Long conversations with code blocks no longer stall on window resizes, session resumes, or tool runs, and answers stream smoothly.",
+    "The first screen, the `/resume` list, and the skill list open faster, and idle CPU use drops.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

@@ -20,6 +20,8 @@ mod language;
 mod open_code;
 mod paste;
 mod perf;
+#[cfg(test)]
+mod perf_bench;
 mod preedit;
 mod prompt_history;
 mod pricing;
@@ -1874,6 +1876,7 @@ async fn event_loop(
     let mut stream_tick = tokio::time::interval(STREAM_FRAME);
     stream_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_stream_reveal = Instant::now();
+    let mut stream_tick_armed = false;
     let mut handoff_to_save: Option<String> = None;
     let mut notification_redraw = false;
     // The Codex guess still running and the turn it answers; a newer turn or
@@ -2015,6 +2018,15 @@ async fn event_loop(
         let mut action_focus = split_focus;
         let paste_deadline = composer_paste.flush_deadline();
         let wheel_deadline = renderer.wheel_deadline();
+        let stream_active = state.stream_tick_needed()
+            || btw_state.as_ref().is_some_and(AppState::stream_tick_needed);
+        // A clock that comes back starts a full period out, so its first pass is
+        // sized like any other instead of by the whole idle stretch before it.
+        if stream_active && !stream_tick_armed {
+            stream_tick.reset();
+            last_stream_reveal = Instant::now();
+        }
+        stream_tick_armed = stream_active;
         let action = tokio::select! {
             terminal_event = input_hub::next_event() => {
                 let pill = task_pill_input(
@@ -2459,7 +2471,7 @@ async fn event_loop(
                 rex_composer_paint_at = None;
                 Action::Tick(true)
             }
-            _ = stream_tick.tick() => {
+            _ = stream_tick.tick(), if stream_active => {
                 // Measured, not assumed: a repaint can overrun the interval and the
                 // runtime drops the ticks it missed, so the reveal is sized by the
                 // time that actually passed.

@@ -1124,6 +1124,7 @@ pub struct Renderer {
     /// tells a release which side of a chrome row the selection came from.
     selection_anchor_screen_row: Option<usize>,
     live_frame_cache: Option<LiveFrameCache>,
+    streamed_frame_cache: Option<StreamedFrameCache>,
     /// Assistant blocks already painted as temporary transcript rows. When the
     /// same id is committed, only a real wrapping difference may change a
     /// scrolled reader's distance from the bottom.
@@ -1262,6 +1263,20 @@ struct LiveFrameCache {
     chat_layout: bool,
     expanded_tools: HashSet<u64>,
     lines: Vec<PaintLine>,
+}
+
+/// The fullscreen live blocks as last rendered, keyed like `LiveFrameCache`.
+/// A frame that changes only the fade, the prompt or the scroll position
+/// reuses them instead of rendering every live answer again from the top.
+struct StreamedFrameCache {
+    blocks: Vec<(u64, u64)>,
+    width: u16,
+    shell_display_mode: ShellDisplayMode,
+    diff_display_mode: DiffDisplayMode,
+    chat_layout: bool,
+    expanded_tools: HashSet<u64>,
+    lines: Vec<PaintLine>,
+    rows: HashMap<u64, usize>,
 }
 
 /// A terminal cell may be one visible character plus following zero-width
@@ -1969,6 +1984,7 @@ impl Renderer {
             selection_in_transcript: false,
             selection_anchor_screen_row: None,
             live_frame_cache: None,
+            streamed_frame_cache: None,
             fullscreen_stream_rows: HashMap::new(),
             animation_activity_row: None,
             animation_response_bullet_row: None,
@@ -2093,6 +2109,7 @@ impl Renderer {
             .retain(|block_id| !block_ids.contains(block_id));
         self.wrapped_width = 0;
         self.live_frame_cache = None;
+        self.streamed_frame_cache = None;
         self.history_view_rows_anchor = None;
         self.history_view_start_anchor = None;
         if self.mode == RenderMode::Inline {
@@ -2572,6 +2589,7 @@ impl Renderer {
         self.composer_navigation_layout = None;
         self.painted_frame = None;
         self.live_frame_cache = None;
+        self.streamed_frame_cache = None;
         self.fullscreen_stream_rows.clear();
         self.fullscreen_display_lines.clear();
         self.animation_activity_row = None;
@@ -3521,6 +3539,7 @@ impl Renderer {
         self.history_view_start_anchor = None;
         self.reusable_display_prefix = 0;
         self.live_frame_cache = None;
+        self.streamed_frame_cache = None;
         true
     }
 
@@ -3555,6 +3574,7 @@ impl Renderer {
         self.response_collapse = next;
         self.wrapped_width = 0;
         self.live_frame_cache = None;
+        self.streamed_frame_cache = None;
         self.history_view_start_anchor = None;
         true
     }
@@ -3809,13 +3829,8 @@ impl Renderer {
         } else {
             (Vec::new(), view.live_blocks.clone())
         };
-        let (streamed_lines, streamed_rows) = render_streamed_transcript_lines(
-            &streamed_blocks,
-            frame_width,
-            &self.expanded_tools,
-            self.shell_display_mode,
-            self.diff_display_mode,
-        );
+        let (streamed_lines, streamed_rows) =
+            self.streamed_transcript_lines(&streamed_blocks, frame_width);
         let live_lines = self.live_frame_lines(&docked_blocks, frame_width, height.max(3) as usize);
         let status = StatusArea {
             fallback: view.footer,
@@ -4173,6 +4188,49 @@ impl Renderer {
         }
         self.out.flush()?;
         Ok(())
+    }
+
+    fn streamed_transcript_lines(
+        &mut self,
+        live: &[LiveBlockView<'_>],
+        width: u16,
+    ) -> (Vec<PaintLine>, HashMap<u64, usize>) {
+        let blocks = live
+            .iter()
+            .map(|live| (live.block.id(), live.revision))
+            .collect::<Vec<_>>();
+        let reusable = self.streamed_frame_cache.as_ref().is_some_and(|cache| {
+            cache.blocks == blocks
+                && cache.width == width
+                && cache.shell_display_mode == self.shell_display_mode
+                && cache.diff_display_mode == self.diff_display_mode
+                && cache.chat_layout == self.chat_layout
+                && cache.expanded_tools == self.expanded_tools
+        });
+        if !reusable {
+            let (lines, rows) = render_streamed_transcript_lines(
+                live,
+                width,
+                &self.expanded_tools,
+                self.shell_display_mode,
+                self.diff_display_mode,
+            );
+            self.streamed_frame_cache = Some(StreamedFrameCache {
+                blocks,
+                width,
+                shell_display_mode: self.shell_display_mode,
+                diff_display_mode: self.diff_display_mode,
+                chat_layout: self.chat_layout,
+                expanded_tools: self.expanded_tools.clone(),
+                lines,
+                rows,
+            });
+        }
+        let cache = self
+            .streamed_frame_cache
+            .as_ref()
+            .expect("streamed frame cache initialized");
+        (cache.lines.clone(), cache.rows.clone())
     }
 
     fn live_frame_lines(
@@ -4889,7 +4947,12 @@ impl Renderer {
             let replacement = self
                 .history
                 .iter()
-                .position(|existing| existing.id() == block.id())
+                .position(|existing| existing.id() == block.id());
+            // Where the old block sat only matters to a reader scrolled back, and
+            // finding it means rendering every block before it, so a reader at the
+            // bottom skips that pass.
+            let changed = replacement
+                .filter(|_| self.scroll_back > 0)
                 .map(|index| {
                     let mut preceding_lines = Vec::new();
                     let mut previous = None;
@@ -4913,18 +4976,20 @@ impl Renderer {
                 });
             merge_history_block(&mut self.history, block.clone());
 
-            if let Some(changed) = replacement {
-                let viewport_start = before
-                    .saturating_sub(view_rows)
-                    .saturating_sub(self.scroll_back);
-                let viewport_end = (viewport_start + view_rows).min(before);
-                let relation = viewport_relation(changed, viewport_start..viewport_end);
+            if replacement.is_some() {
+                let relation = changed.map(|changed| {
+                    let viewport_start = before
+                        .saturating_sub(view_rows)
+                        .saturating_sub(self.scroll_back);
+                    let viewport_end = (viewport_start + view_rows).min(before);
+                    viewport_relation(changed, viewport_start..viewport_end)
+                });
                 self.rewrap(width);
                 // Before: rewrap moves the viewport start with the content.
                 // Overlap: keep downstream visible content pinned. Only a
                 // replacement wholly after the viewport changes its distance
                 // from the bottom.
-                if self.scroll_back > 0 && relation == ViewportRelation::After {
+                if self.scroll_back > 0 && relation == Some(ViewportRelation::After) {
                     let row_delta = self.wrapped.len() as isize - before as isize;
                     self.scroll_back = self.scroll_back.saturating_add_signed(row_delta);
                 }
@@ -25942,6 +26007,44 @@ mod tests {
             renderer.live_frame_cache.as_ref().expect("cache").blocks,
             vec![(block.id(), 2)]
         );
+    }
+
+    /// Fullscreen frames without new text reuse the live lines, so the cache
+    /// must hand back exactly what a fresh render gives and render again once
+    /// the text, the width or an expanded card changes.
+    #[test]
+    fn streamed_frame_cache_matches_a_fresh_render_and_follows_the_key() {
+        let mut answer = Block::new(BlockKind::Assistant, "Claude", "첫 문단입니다.\n\n```rust\nlet a = 1;\n```\n");
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        let fresh = |block: &Block, revision: u64, width: u16, expanded: &HashSet<u64>| {
+            render_streamed_transcript_lines(
+                &[LiveBlockView { block, revision }],
+                width,
+                expanded,
+                ShellDisplayMode::Collapse,
+                DiffDisplayMode::Collapse,
+            )
+        };
+        fn live(block: &Block, revision: u64) -> [LiveBlockView<'_>; 1] {
+            [LiveBlockView { block, revision }]
+        }
+
+        let first = renderer.streamed_transcript_lines(&live(&answer, 1), 80);
+        let cached = renderer.streamed_transcript_lines(&live(&answer, 1), 80);
+        assert!(first == fresh(&answer, 1, 80, &HashSet::new()));
+        assert!(cached == first);
+
+        answer.body.push_str("이어진 문장입니다.");
+        let revised = renderer.streamed_transcript_lines(&live(&answer, 2), 80);
+        assert!(revised == fresh(&answer, 2, 80, &HashSet::new()));
+        assert!(revised != first);
+
+        let narrow = renderer.streamed_transcript_lines(&live(&answer, 2), 24);
+        assert!(narrow == fresh(&answer, 2, 24, &HashSet::new()));
+
+        renderer.expanded_tools.insert(answer.id());
+        let expanded = renderer.streamed_transcript_lines(&live(&answer, 2), 24);
+        assert!(expanded == fresh(&answer, 2, 24, &renderer.expanded_tools.clone()));
     }
 
     #[test]

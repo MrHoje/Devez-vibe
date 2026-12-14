@@ -184,6 +184,11 @@ fn cost_cache_path(codex_home: &Path, thread_id: &str) -> PathBuf {
 /// Rollout file names end in the thread id, so the whole session tree is walked
 /// looking for that suffix rather than guessing the date directory.
 fn find_rollout(root: &Path, thread_id: &str) -> Option<PathBuf> {
+    // Codex names a rollout after its UUID. A provider-prefixed id such as
+    // `claude:…` cannot be in a file name, so resuming one does not walk the tree.
+    if thread_id.contains(':') {
+        return None;
+    }
     let suffix = format!("-{thread_id}.jsonl");
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -192,7 +197,13 @@ fn find_rollout(root: &Path, thread_id: &str) -> Option<PathBuf> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            // The listing already says what each entry is; asking the file system
+            // again costs a stat per file. Links still resolve as before.
+            let is_dir = match entry.file_type() {
+                Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+                _ => path.is_dir(),
+            };
+            if is_dir {
                 pending.push(path);
                 continue;
             }
@@ -1190,6 +1201,38 @@ fn parse_wall_time_ms(output: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    /// Resuming walks the Codex session tree looking for the thread's rollout.
+    /// Times a miss in a tree of 100 day folders with 8 rollouts each, for a
+    /// Codex id and for a Claude id.
+    #[test]
+    #[ignore]
+    fn perf_bench_find_rollout_miss() {
+        let root = std::env::temp_dir().join(format!("dvz-rollout-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for day in 0..100 {
+            let directory = root.join(format!("2026/{:02}/{:02}", day / 28 + 1, day % 28 + 1));
+            std::fs::create_dir_all(&directory).unwrap();
+            for file in 0..8 {
+                std::fs::write(directory.join(format!("rollout-2026-01-01T00-00-00-{day:04}{file:04}.jsonl")), "").unwrap();
+            }
+        }
+        for (label, id) in [
+            ("codex", "00000000-0000-0000-0000-000000000000"),
+            ("claude", "claude:00000000-0000-0000-0000-000000000000"),
+        ] {
+            let samples = (0..20)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    assert!(super::find_rollout(&root, id).is_none());
+                    started.elapsed()
+                })
+                .collect();
+            crate::perf_bench::report(&format!("find_rollout_miss_{label}"), samples);
+        }
+        assert!(super::find_rollout(&root, "00990007").is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     use super::*;
 
     #[test]

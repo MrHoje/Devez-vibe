@@ -291,6 +291,7 @@ impl BackendServer {
                 }
                 let include =
                     |candidate: &str| provider.as_deref().is_none_or(|value| value == candidate);
+                let mut discovered = false;
                 let mut response = if include("codex")
                     && let Some(codex) = self.codex.as_ref()
                 {
@@ -308,6 +309,7 @@ impl BackendServer {
                         {
                             let visible = self.visible_id(&backing, &backing);
                             session["id"] = json!(visible);
+                            discovered = true;
                             self.register_discovered_route(
                                 &visible,
                                 RuntimeKind::Codex,
@@ -333,6 +335,7 @@ impl BackendServer {
                                 let visible = self.visible_id(id, id);
                                 let mut session = session.clone();
                                 session["id"] = json!(visible);
+                                discovered = true;
                                 self.register_discovered_route(
                                     &visible,
                                     RuntimeKind::OpenCode,
@@ -369,6 +372,7 @@ impl BackendServer {
                             let backing = raw_thread_id(namespaced).to_owned();
                             let visible = self.visible_id(&backing, namespaced);
                             session["id"] = json!(visible);
+                            discovered = true;
                             self.register_discovered_route(
                                 &visible,
                                 RuntimeKind::Claude,
@@ -378,6 +382,9 @@ impl BackendServer {
                         }
                         merge_session(target, session);
                     }
+                }
+                if discovered {
+                    self.persist_routes();
                 }
                 if let Some(target) = response.get_mut("data").and_then(Value::as_array_mut) {
                     target.sort_by_key(|session| std::cmp::Reverse(session_updated_at(session)));
@@ -1620,6 +1627,21 @@ impl BackendServer {
         claude_id: Option<String>,
         cwd: PathBuf,
     ) {
+        self.update_route(visible, active, codex_id, open_code_id, claude_id, cwd);
+        self.persist_routes();
+    }
+
+    /// `register_route` without the save, for callers that record many routes in
+    /// a row and save once at the end.
+    fn update_route(
+        &self,
+        visible: &str,
+        active: RuntimeKind,
+        codex_id: Option<String>,
+        open_code_id: Option<String>,
+        claude_id: Option<String>,
+        cwd: PathBuf,
+    ) {
         {
             let mut routes = self.routes.lock().expect("routes mutex");
             let route = routes.entry(visible.to_owned()).or_insert(Route {
@@ -1652,7 +1674,6 @@ impl BackendServer {
             let aliases = route_aliases(&routes);
             *self.aliases.lock().expect("aliases mutex") = aliases;
         }
-        self.persist_routes();
         self.note_resume_id(visible);
     }
 
@@ -1706,6 +1727,10 @@ impl BackendServer {
         let _ = save_provider_handoff(&path, &snapshot);
     }
 
+    /// Records a session a listing found. The listing saves once after its last
+    /// session: each save rereads, merges and rewrites the whole shared store
+    /// under its lock, and a listing of a hundred sessions used to do that a
+    /// hundred times while the picker waited.
     fn register_discovered_route(
         &self,
         visible: &str,
@@ -1725,7 +1750,7 @@ impl BackendServer {
             RuntimeKind::OpenCode => open_code_id = Some(backing.to_owned()),
             RuntimeKind::Claude => claude_id = Some(backing.to_owned()),
         }
-        self.register_route(visible, active, codex_id, open_code_id, claude_id, cwd);
+        self.update_route(visible, active, codex_id, open_code_id, claude_id, cwd);
     }
 
     fn visible_id(&self, backing: &str, fallback: &str) -> String {
@@ -3267,6 +3292,44 @@ mod tests {
             "압축의 실제 성공·실패 알림을 전달해야 한다"
         );
         server.shutdown().await;
+    }
+
+    /// A session listing records every session it found. Times recording 100 of
+    /// a 413-route store (this machine's size) the way `thread/list` does,
+    /// followed by the listing's final save.
+    #[test]
+    #[ignore]
+    fn perf_bench_route_store_listing() {
+        let dir = std::env::temp_dir().join(format!("dvz-route-bench-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let routes = (0..413)
+            .map(|index| {
+                let mut stored = route(RuntimeKind::Claude, None, Some(&format!("uuid-{index}")));
+                stored.updated_at = 1;
+                (format!("claude:room-{index}"), stored)
+            })
+            .collect();
+        let mut server = backend_with_routes(routes);
+        server.route_store_path = Some(dir.join("session-routes.json"));
+        server.persist_routes();
+        let samples = (0..3)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                for index in 0..100 {
+                    server.register_discovered_route(
+                        &format!("claude:room-{index}"),
+                        RuntimeKind::Claude,
+                        &format!("uuid-{index}"),
+                        PathBuf::from("C:/repo"),
+                    );
+                }
+                server.persist_routes();
+                started.elapsed()
+            })
+            .collect();
+        crate::perf_bench::report("route_store_listing_100_of_413", samples);
+        assert_eq!(load_routes(&dir.join("session-routes.json")).len(), 413);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn backend_with_routes(routes: HashMap<String, Route>) -> BackendServer {

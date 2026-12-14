@@ -8404,7 +8404,10 @@ impl AppState {
     }
 
     pub fn view(&self) -> View<'_> {
-        let mut operation_signatures = self.seen_operation_signatures.clone();
+        // Live operations already seen this turn are skipped; the turn's set is
+        // only read here, so each frame keeps its own small set for duplicates
+        // among the live blocks instead of copying every signature of the turn.
+        let mut live_signatures = HashSet::new();
         let live_blocks = self
             .active_order
             .iter()
@@ -8433,7 +8436,8 @@ impl AppState {
                     return None;
                 }
                 if let Some(signature) = operation_signature(&item.block)
-                    && !operation_signatures.insert(signature)
+                    && (self.seen_operation_signatures.contains(&signature)
+                        || !live_signatures.insert(signature))
                 {
                     return None;
                 }
@@ -11079,6 +11083,16 @@ impl AppState {
 
     pub fn stream_events_pending(&self) -> bool {
         self.stream_text_pending() || !self.held_notifications.is_empty()
+    }
+
+    /// Whether the reveal pass has anything to do: text or held notices waiting,
+    /// a fade tail still settling, or a response fold still animating. The main
+    /// loop runs the 4ms reveal clock only while this holds, so an idle prompt
+    /// is not woken 250 times a second for passes that change nothing.
+    pub fn stream_tick_needed(&self) -> bool {
+        self.stream_events_pending()
+            || self.stream_fade_tail > 0.0
+            || self.response_collapse_animating()
     }
 
     fn hold_notification(&mut self, method: &str, params: &Value) {
@@ -34239,6 +34253,27 @@ mod tests {
         }
         assert!(backlog_max < 300, "reveal fell behind arrival: {backlog_max}");
         assert!(state.active.get("one").is_some_and(|active| active.pace.pending.is_empty()));
+    }
+
+    /// The main loop stops its 4ms reveal clock when this is false, so it must
+    /// stay true until the text, the held completion and the fade have all
+    /// settled — otherwise the end of an answer would freeze on screen.
+    #[test]
+    fn the_reveal_clock_runs_until_the_answer_and_its_fade_settle() {
+        let mut state = test_state();
+        assert!(!state.stream_tick_needed());
+        state.handle_notification("item/agentMessage/delta", &json!({"itemId":"one", "delta":"짧은 답변입니다."}));
+        state.handle_notification("item/completed", &json!({"item":{"id":"one", "type":"agentMessage", "text":"짧은 답변입니다."}}));
+        assert!(state.stream_tick_needed());
+        let mut passes = 0;
+        while state.stream_tick_needed() {
+            state.drain_stream_text(STREAM_FRAME_FOR_TESTS);
+            passes += 1;
+            assert!(passes < 2_000, "the reveal never settled");
+        }
+        assert!(!state.stream_events_pending());
+        assert_eq!(state.stream_fade_tail, 0.0);
+        assert!(state.committed.iter().any(|block| block.body == "짧은 답변입니다."));
     }
 
     #[test]

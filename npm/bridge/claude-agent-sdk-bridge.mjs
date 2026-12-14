@@ -456,9 +456,12 @@ async function loadModelCatalog(params) {
         data: claudeCatalogEntries(models, defaultResolvedModel),
       };
     } finally {
+      // The throwaway CLI takes about a second to wind down after close. The
+      // catalog is already in hand and the host's first frame waits on it, so
+      // the consumer finishes in the background instead of on the reply path.
       input.close();
       agentQuery.close();
-      await Promise.race([consumer, new Promise((resolve) => setTimeout(resolve, 1000))]);
+      void consumer;
     }
   })();
   modelCatalogs.set(cacheKey, pending);
@@ -1883,6 +1886,11 @@ async function localSkills(root, scope) {
 }
 
 async function claudeSkills(params) {
+  // Both lookups start a CLI of their own; running them side by side saves the
+  // plugin listing's time. The commands are still merged after the plugin and
+  // local skills, and a plugin listing failure still fails the whole call.
+  const supportedPending = supportedClaudeSkills(params);
+  supportedPending.catch(() => {});
   const installed = await runClaudeJson(params, ["plugin", "list", "--json"]);
   const skills = [];
   const seen = new Set();
@@ -1918,7 +1926,7 @@ async function claudeSkills(params) {
     seen.add(skill.name);
     skills.push(skill);
   }
-  for (const command of await supportedClaudeSkills(params)) {
+  for (const command of await supportedPending) {
     const name = String(command?.name || "").replace(/^\//, "");
     if (!name || seen.has(name)) continue;
     seen.add(name);
@@ -1967,9 +1975,11 @@ async function supportedClaudeSkills(params) {
     try {
       return filterClaudeSkillCommands(await agentQuery.supportedCommands());
     } finally {
+      // As with the model catalog: the commands are in hand, so the CLI winds
+      // down in the background rather than holding the skill list for a second.
       input.close();
       agentQuery.close();
-      await Promise.race([consumer, new Promise((resolve) => setTimeout(resolve, 1000))]);
+      void consumer;
     }
   })();
   skillCatalogs.set(cacheKey, pending);
@@ -4921,7 +4931,7 @@ function transcriptPreview(messages) {
     .find(Boolean) || "Untitled Claude session";
 }
 
-async function transcriptSessions(cwd) {
+async function transcriptSessions(cwd, known = new Set()) {
   if (!cwd) return [];
   let projects;
   try {
@@ -4941,6 +4951,9 @@ async function transcriptSessions(cwd) {
     }
     for (const file of files) {
       if (!file.isFile() || !/^[0-9a-f-]{36}\.jsonl$/i.test(file.name)) continue;
+      // A session the CLI index already listed keeps the index's row, so its
+      // transcript — often megabytes — is not read and parsed only to be dropped.
+      if (known.has(visibleSession(file.name.slice(0, -".jsonl".length)))) continue;
       const path = join(dir, file.name);
       let recordedCwd;
       try {
@@ -4988,7 +5001,7 @@ async function claudeSessionList(params) {
     cwd: session.cwd || params.cwd || "",
     updatedAt: Math.floor((session.lastModified || 0) / 1000),
   }]));
-  for (const row of await transcriptSessions(params.cwd)) {
+  for (const row of await transcriptSessions(params.cwd, new Set(rows.keys()))) {
     if (!rows.has(row.id)) rows.set(row.id, row);
   }
   return [...rows.values()]
