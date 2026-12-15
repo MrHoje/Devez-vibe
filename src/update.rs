@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "좁은 화면에서 컴포저 아래 상태줄이 길어지면 주간 사용량 등 한 줄에 들어가지 않는 항목을 다음 줄에 표시합니다.",
+    "상태줄 설정(`/statusline`) 맨 아래에서 자동 줄바꿈을 켜거나 끌 수 있습니다. 기본값은 켜짐입니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "On narrow screens, status items below the composer, such as weekly usage, move to the next line when they no longer fit.",
+    "You can turn automatic wrapping on or off at the bottom of the status line settings (`/statusline`). It is on by default.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

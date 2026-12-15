@@ -158,6 +158,7 @@ enum StatusLineField {
     Context,
     FiveHour,
     Weekly,
+    AutoWrap,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -238,12 +239,13 @@ impl VibeMode {
 }
 
 impl StatusLineField {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Model,
         Self::Effort,
         Self::Context,
         Self::FiveHour,
         Self::Weekly,
+        Self::AutoWrap,
     ];
 
     const fn label(self) -> &'static str {
@@ -253,6 +255,7 @@ impl StatusLineField {
             Self::Context => "Context",
             Self::FiveHour => "5h limit",
             Self::Weekly => "Weekly limit",
+            Self::AutoWrap => "Auto wrap",
         }
     }
 
@@ -263,6 +266,7 @@ impl StatusLineField {
             Self::Context => "status_line_context",
             Self::FiveHour => "status_line_five_hour",
             Self::Weekly => "status_line_weekly",
+            Self::AutoWrap => "status_line_auto_wrap",
         }
     }
 
@@ -273,16 +277,17 @@ impl StatusLineField {
             Self::Context => 2,
             Self::FiveHour => 3,
             Self::Weekly => 4,
+            Self::AutoWrap => 5,
         }
     }
 }
 
 #[derive(Clone, Copy)]
-struct StatusLineSettings([bool; 5]);
+struct StatusLineSettings([bool; StatusLineField::ALL.len()]);
 
 impl Default for StatusLineSettings {
     fn default() -> Self {
-        Self([true; 5])
+        Self([true; StatusLineField::ALL.len()])
     }
 }
 
@@ -16624,6 +16629,7 @@ impl AppState {
             })
         });
         StatusLineView {
+            auto_wrap: self.status_line_settings.enabled(StatusLineField::AutoWrap),
             agent: self.agent_mode,
             shell_mode: self.shell_mode,
             model: self
@@ -16673,9 +16679,9 @@ impl AppState {
 
     fn status_line_has_content(&self) -> bool {
         self.shell_mode
-            || StatusLineField::ALL
-            .iter()
-            .any(|field| self.status_line_settings.enabled(*field))
+            || StatusLineField::ALL.into_iter().any(|field| {
+                !matches!(field, StatusLineField::AutoWrap) && self.status_line_settings.enabled(field)
+            })
             || self.transient_status.is_some()
             || self.update_notice.is_some()
             // 백그라운드 명령은 줄 대신 상태 줄의 작업 수로만 보이므로 다른 항목을 다 꺼도 남긴다.
@@ -21922,9 +21928,11 @@ fn provider_connected(key: &str) -> bool {
 fn read_status_line_settings() -> StatusLineSettings {
     let mut settings = StatusLineSettings::default();
     for field in StatusLineField::ALL {
-        if let Some(enabled) =
-            read_vibe_config_value(field.config_key()).and_then(|value| value.parse::<bool>().ok())
-        {
+        let value = match field {
+            StatusLineField::AutoWrap => read_vibe_setting(field.config_key()),
+            _ => read_vibe_config_value(field.config_key()),
+        };
+        if let Some(enabled) = value.and_then(|value| value.parse::<bool>().ok()) {
             settings.0[field.index()] = enabled;
         }
     }
@@ -29848,6 +29856,7 @@ mod tests {
                 format!("{CHECKED_BOX} Context"),
                 format!("{CHECKED_BOX} 5h limit"),
                 format!("{CHECKED_BOX} Weekly limit"),
+                format!("{CHECKED_BOX} Auto wrap"),
             ]
         );
         assert!(overlay.lines[0].selected);
@@ -29866,6 +29875,33 @@ mod tests {
 
         state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(state.overlay_view().is_none());
+    }
+
+    #[test]
+    fn statusline_auto_wrap_toggles_without_making_a_hidden_status_line_visible() {
+        let mut state = test_state();
+        state.run_slash_command("/statusline");
+        assert!(state.status_line().auto_wrap);
+        assert!(matches!(
+            state.click_overlay_row(StatusLineField::ALL.len() - 1),
+            Action::PersistStatusLine { key_path: "status_line_auto_wrap", enabled: false }
+        ));
+        assert!(!state.status_line().auto_wrap);
+        assert_eq!(
+            state.overlay_view().unwrap().lines.last().unwrap().text,
+            format!("{UNCHECKED_BOX} Auto wrap")
+        );
+        assert!(matches!(
+            state.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+            Action::PersistStatusLine { key_path: "status_line_auto_wrap", enabled: true }
+        ));
+        for field in StatusLineField::ALL {
+            if !matches!(field, StatusLineField::AutoWrap) {
+                state.toggle_status_line_field(field);
+            }
+        }
+        assert!(state.status_line().auto_wrap);
+        assert!(state.view().status_line.is_none());
     }
 
     #[test]
@@ -30619,7 +30655,7 @@ mod tests {
     fn update_notice_stays_below_composer_without_repeating_in_history() {
         let mut state = test_state();
         state.show_welcome = false;
-        state.status_line_settings = StatusLineSettings([false; 5]);
+        state.status_line_settings = StatusLineSettings([false; StatusLineField::ALL.len()]);
 
         state.push_update_available("1.3.11");
         state.push_update_available("1.3.11");

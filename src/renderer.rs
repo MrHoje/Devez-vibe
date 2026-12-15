@@ -451,6 +451,7 @@ pub struct SuggestionView {
 }
 
 pub struct StatusLineView {
+    pub auto_wrap: bool,
     /// The agent role, painted left of the model so the role reads first.
     pub agent: AgentMode,
     /// A local `!` command replaces the role label while it is being composed.
@@ -10454,6 +10455,7 @@ fn status_line_rows(
         }];
     };
 
+    let max_rows = if status.auto_wrap { max_rows } else { 1 };
     let has_effort = status
         .effort
         .as_deref()
@@ -17783,6 +17785,7 @@ mod tests {
         with_devezcode_xterm_widths(|| {
             let line = status_line_row(
                 Some(StatusLineView {
+                    auto_wrap: true,
                     agent: AgentMode::Standard,
                     shell_mode: false,
                     model: Some("GPT-5.6 Codex".to_owned()),
@@ -19387,6 +19390,7 @@ mod tests {
     fn status_line_effort_reading_survives_copy_for_composer_paste() {
         let line = status_line_row(
             Some(StatusLineView {
+                auto_wrap: true,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: None,
@@ -21973,6 +21977,7 @@ mod tests {
     fn the_status_line_counts_background_tasks_as_a_click_target() {
         let row = |selected: bool, width: u16| status_line_row(
             Some(StatusLineView {
+                auto_wrap: true,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: None,
@@ -22641,6 +22646,7 @@ mod tests {
             StatusArea {
                 fallback: String::new(),
                 line: Some(StatusLineView {
+                    auto_wrap: true,
                     agent: AgentMode::Standard,
                     shell_mode: false,
                     model: None,
@@ -27524,6 +27530,7 @@ mod tests {
                 let mut view = split_test_view(&editor);
                 view.footer.clear();
                 view.status_line = Some(StatusLineView {
+                    auto_wrap: true,
                     agent: AgentMode::Standard,
                     shell_mode: false,
                     model: Some("GPT-6.3 Astra".to_owned()),
@@ -27556,6 +27563,12 @@ mod tests {
             assert!(phone.lines[19].pick.is_none());
             assert_eq!(phone.cursor_line + 1, wide.cursor_line);
             assert_eq!(phone.view_rows + 1, wide.view_rows);
+            let mut single = status_view(None);
+            single.status_line.as_mut().unwrap().auto_wrap = false;
+            let single = split_pane_frame(&history, single, 69, 20, None, true, &HashSet::new());
+            assert_eq!(single.cursor_line, wide.cursor_line);
+            assert_eq!(single.view_rows, wide.view_rows);
+            assert!(painted(&single.lines[19]).ends_with("..."));
             let tasks = render(69, 20, Some("2 shells"));
             assert_eq!(painted(&tasks.lines[19]), " week: 37% | 2 shells");
             assert_eq!(pick_on(&tasks.lines[19], "2 shells"), Some(Pick::BackgroundTasks));
@@ -27591,6 +27604,7 @@ mod tests {
     fn status_line_is_trimmed_to_terminal_width_when_limited_to_one_row() {
         let line = status_line_row(
             Some(StatusLineView {
+                auto_wrap: true,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("GPT-5.6 Codex".to_owned()),
@@ -27620,6 +27634,7 @@ mod tests {
     fn shell_mode_replaces_the_status_role_without_an_agent_click() {
         let line = status_line_row(
             Some(StatusLineView {
+                auto_wrap: true,
                 agent: AgentMode::Standard,
                 shell_mode: true,
                 model: Some("GPT-5.6 Sol".to_owned()),
@@ -27651,6 +27666,7 @@ mod tests {
     fn status_line_keeps_model_and_effort_when_branch_is_removed() {
         let line = status_line_row(
             Some(StatusLineView {
+                auto_wrap: true,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("GPT-5.6 Sol".to_owned()),
@@ -27680,6 +27696,7 @@ mod tests {
     fn claude_api_serving_is_shown_after_the_effort_on_the_status_line() {
         let line = status_line_row(
             Some(StatusLineView {
+                auto_wrap: true,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("Opus 5.5".to_owned()),
@@ -27708,6 +27725,7 @@ mod tests {
     fn codex_fast_is_shown_after_model_and_effort_on_the_status_line() {
         let line = status_line_row(
             Some(StatusLineView {
+                auto_wrap: true,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("GPT-5.6 Sol".to_owned()),
@@ -27737,6 +27755,7 @@ mod tests {
     fn claude_ultracode_is_shown_right_of_the_effort_on_the_status_line() {
         let line = status_line_row(
             Some(StatusLineView {
+                auto_wrap: true,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("Opus 5.5".to_owned()),
@@ -27767,6 +27786,7 @@ mod tests {
         theme::set_current(ThemeKind::Dark);
         let line = status_line_row(
             Some(StatusLineView {
+                auto_wrap: true,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("DeepSeek V4 Flash · OpenCode Go".to_owned()),
@@ -27814,6 +27834,7 @@ mod tests {
     fn status_line_places_the_model_and_effort_shortcuts_at_the_far_right() {
         let line = status_line_row(
             Some(StatusLineView {
+                auto_wrap: true,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("GPT-5.6 Codex".to_owned()),
@@ -27844,6 +27865,7 @@ mod tests {
     fn the_status_hint_switches_between_showing_and_hiding_the_panel() {
         let status = || {
             Some(StatusLineView {
+                auto_wrap: true,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("GPT-5.6 Codex".to_owned()),
@@ -27878,6 +27900,7 @@ mod tests {
     fn status_line_places_the_five_hour_countdown_before_its_percent() {
         let line = status_line_row(
             Some(StatusLineView {
+                auto_wrap: true,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: None,
@@ -27906,6 +27929,7 @@ mod tests {
     fn status_line_omits_a_disabled_branch_slot() {
         let line = status_line_row(
             Some(StatusLineView {
+                auto_wrap: true,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("GPT-5.6 Sol".to_owned()),
@@ -27938,6 +27962,7 @@ mod tests {
     fn the_agent_model_and_effort_readings_are_the_only_clickable_status_spans() {
         let line = status_line_row(
             Some(StatusLineView {
+                auto_wrap: true,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("GPT-5.6 Sol".to_owned()),
@@ -27989,6 +28014,7 @@ mod tests {
     fn effort_status_reading_has_no_unicode_width_override() {
         let line = status_line_row(
             Some(StatusLineView {
+                auto_wrap: true,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: None,
@@ -31002,6 +31028,7 @@ mod tests {
         theme::set_current(ThemeKind::Dark);
         let line = status_line_row(
             Some(StatusLineView {
+                auto_wrap: true,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("GPT-5.6 Sol".to_owned()),

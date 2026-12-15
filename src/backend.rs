@@ -2653,6 +2653,7 @@ fn is_vibe_setting_key(key: &str) -> bool {
             | "status_line_context"
             | "status_line_five_hour"
             | "status_line_weekly"
+            | "status_line_auto_wrap"
             | crate::state::CODEX_PROVIDER_KEY
             | crate::state::CLAUDE_PROVIDER_KEY
     )
@@ -4017,6 +4018,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         assert!(is_vibe_setting_key("diff_display_mode"));
         assert!(is_vibe_setting_key("side_panel_width"));
         assert!(is_vibe_setting_key("status_line_context"));
+        assert!(is_vibe_setting_key("status_line_auto_wrap"));
         assert!(!is_vibe_setting_key("model"));
         assert!(!is_vibe_setting_key("plugins.example"));
     }
