@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "DevezCode에서 백그라운드 명령이 끝나 Claude가 그 결과로 작업을 이어갈 때, 완료 알림이 먼저 오고 스피너는 계속 돌던 문제를 고쳤습니다.",
+    "Claude Code가 응답하지 않거나 복구 가능한 오류로 종료되면 작업을 최대 세 번 자동으로 이어 가고, 재시작 중이거나 실패했을 때 상태를 구분해 표시합니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Fixed DevezCode posting a completion notice while the spinner kept running when Claude continued working on a finished background command's result.",
+    "If Claude Code stops responding or exits with a recoverable error, Devez Vibe automatically tries to resume your work up to three times and shows whether it is restarting or has failed.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

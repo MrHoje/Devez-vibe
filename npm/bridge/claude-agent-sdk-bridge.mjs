@@ -2077,9 +2077,42 @@ function questionFallbackMessage(questions) {
 
 // Windows는 충돌한 프로세스를 0xC0000000 이상의 종료 코드로 알린다(0xC0000005 접근
 // 위반, 0xC0000374 힙 손상). 설정·인증 오류의 일반 종료 코드와 달리 다시 띄우면 대개 뜬다.
+function claudeExitCode(error) {
+  return Number(/process exited with code (\d+)/.exec(String(error?.message ?? error))?.[1]);
+}
+
 function isClaudeCliCrash(error) {
-  const code = /process exited with code (\d+)/.exec(String(error?.message ?? error))?.[1];
-  return Number(code) >= 0xC0000000;
+  return claudeExitCode(error) >= 0xC0000000;
+}
+
+// Exit 1 also covers setup failures. Retain only the category, never stderr.
+function claudeSetupFailure(text) {
+  if (/authentication[_ ](?:failed|error|required)|unauthorized|forbidden|not logged in|please (?:run \/login|log in|sign in)|invalid (?:api key|bearer token|auth token)|(?:oauth |access )?token (?:has )?expired|(?:http|api error:?)\s*(?:401|403)\b|로그인(?:이|을|해)|인증 실패/i.test(text)) return "auth";
+  if (/(?:invalid|malformed|failed to (?:read|parse|load)|error (?:reading|parsing|loading))[^\n]{0,60}(?:config|settings|json)|(?:config(?:uration)?|settings)(?: file)?[^\n]{0,60}(?:invalid|malformed|parse error|not found)|managed_settings|config_file_invalid|설정 파일/i.test(text)) return "config";
+  return null;
+}
+
+function claudeExitError(session, error) {
+  const message = String(error?.message ?? error);
+  const exitCode = claudeExitCode(error);
+  let claudeExit = "other";
+  if (session.turn?.interruptRequested) claudeExit = "interrupted";
+  else if (exitCode >= 0xC0000000) claudeExit = "crash";
+  else if (exitCode === 1) {
+    const assistantError = session.turn?.assistantError;
+    if (["authentication_failed", "verification_required", "oauth_org_not_allowed", "cloud_credential_error"].includes(assistantError)) {
+      claudeExit = "auth";
+    } else if (["model_not_found", "invalid_request"].includes(assistantError)) {
+      claudeExit = "config";
+    } else if (!session.usageLimitWait && !["rate_limit", "account_on_hold", "billing_error"].includes(assistantError)) {
+      claudeExit = session.setupFailure || claudeSetupFailure(message) || "exit_1";
+    }
+  }
+  return { message, claudeExit, ...(Number.isInteger(exitCode) ? { exitCode } : {}) };
+}
+
+function retryableClaudeExit(error) {
+  return ["crash", "exit_1", "unresponsive"].includes(error?.claudeExit);
 }
 
 // 충돌한 CLI(PCFILTER 후킹 DLL)가 종료 단계에서 멈추거나 출력 파이프를 남기고 끝나면
@@ -2100,19 +2133,32 @@ async function cliAnswers(request, ms) {
 }
 
 // 답하지 않는 CLI를 버린다. 다음 입력은 세션 없음으로 실패해 호스트가 기록에서 다시 연다.
-function dropUnresponsiveCli(session, query) {
+function dropUnresponsiveCli(session, query, fromProbe = false) {
   if (session.closed || session.query !== query) return;
-  finishTurn(session, new Error("Claude CLI가 응답하지 않아 연결을 끊었습니다. 다음 입력에서 세션을 다시 엽니다."));
+  // SDK close() first waits for stdin EOF. A hung CLI can resume in that
+  // window and run the same input as its replacement.
+  const child = session.cliChild;
+  let stopped = true;
+  if (child && child.exitCode === null && child.signalCode === null) {
+    try { stopped = child.kill("SIGKILL"); } catch { stopped = false; }
+  }
+  finishTurn(session, {
+    message: stopped ? "Claude CLI가 응답하지 않아 연결을 끊었습니다. 다음 입력에서 세션을 다시 엽니다."
+      : "응답하지 않는 Claude CLI를 종료하지 못해 자동 재개를 중지했습니다.",
+    claudeExit: !stopped ? "stop_failed" : fromProbe && !session.turn?.interruptRequested ? "unresponsive" : "interrupted",
+  });
   closeLiveSession(session);
 }
 
 // 호스트가 조용한 턴을 물어 올 때 CLI가 살아 있는지도 확인한다.
 function probeCli(session) {
   const query = session.query;
-  if (!session.turn || !query || session.cliProbe) return;
-  session.cliProbe = cliAnswers(query.mcpServerStatus(), CLI_PROBE_TIMEOUT_MS).then((alive) => {
+  const turn = session.turn;
+  if (!turn || !query || session.cliProbe || session.usageLimitWait) return;
+  const status = Promise.resolve().then(() => query.mcpServerStatus());
+  session.cliProbe = cliAnswers(status, CLI_PROBE_TIMEOUT_MS).then((alive) => {
     session.cliProbe = null;
-    if (!alive) dropUnresponsiveCli(session, query);
+    if (!alive && session.turn === turn && !session.usageLimitWait) dropUnresponsiveCli(session, query, true);
   });
   return session.cliProbe;
 }
@@ -2162,25 +2208,37 @@ async function createSession(params, resumeId) {
     computerDisplay: 0,
   };
   await ensureClaudeExecutableChoice(params);
-  const agentQuery = await startAgentQuery(queue, makeOptions(params, id, resumeId, () => session.id));
+  const options = makeOptions(params, id, resumeId, () => session.id);
+  options.spawnClaudeCodeProcess = ({ command, args, cwd, env, signal }) => {
+    const child = spawn(command, args, { cwd, env, signal, windowsHide: true });
+    session.cliChild = child;
+    child.stderr.on("error", () => {}); // The process exit, not a broken stderr pipe, ends the turn.
+    child.stderr.setEncoding("utf8").on("data", (data) => {
+      session.setupFailure ||= claudeSetupFailure(data);
+      options.stderr(data);
+    });
+    return child;
+  };
+  const agentQuery = await startAgentQuery(queue, options);
   session.query = agentQuery;
   session.apiKey = servedApiKey;
   sessions.set(id, session);
   const consumer = consume(session)
     .catch((error) => {
       if (session.closed) return;
+      const failure = claudeExitError(session, error);
       notify("error", {
-        threadId: id,
+        threadId: session.id,
         provider: "Claude",
-        error: { message: error instanceof Error ? error.message : String(error) },
+        error: failure,
         willRetry: false,
       });
-      if (session.turn) finishTurn(session, error);
-      else if (isClaudeCliCrash(error) && session.recovery) rememberCrashedInputs(session);
+      if (session.turn) finishTurn(session, failure);
+      else if (retryableClaudeExit(failure) && session.recovery) rememberCrashedInputs(session);
     })
     .finally(() => {
       clearUsageLimitWait(session);
-      if (session.turn) finishTurn(session, new Error("Claude 연결이 종료되었습니다."));
+      if (session.turn) finishTurn(session, { message: "Claude 연결이 종료되었습니다.", claudeExit: "closed" });
       // A crashed CLI (Windows reports an access violation as exit code
       // 3221225477) leaves a query that rejects every later request. Dropping
       // the session makes the next prompt fail as missing, which the host answers
@@ -2287,6 +2345,7 @@ function closeLiveSession(session) {
   session.queue?.close();
   if (session.queue?.values) session.queue.values.length = 0;
   session.query?.close();
+  session.cliChild = null;
   session.queue = null;
   session.query = null;
   session.consumer = null;
@@ -4071,11 +4130,13 @@ function finishTurn(session, error, durationMs) {
   flushPendingPlan(session);
   clearForegroundSubagents(session);
   const turn = { id: session.turn.id, status: error ? "failed" : session.turn.interruptRequested ? "interrupted" : "completed" };
+  session.setupFailure = null;
   if (turn.status === "completed") completeLingeringTasks(session, Date.now());
   if (error) {
-    if (isClaudeCliCrash(error) && !session.turn.interruptRequested) rememberCrashedInputs(session);
+    if (retryableClaudeExit(error) && !session.turn.interruptRequested) rememberCrashedInputs(session);
     turn.error = {
       message: error instanceof Error ? error.message : error.message || String(error),
+      ...(error.claudeExit ? { claudeExit: error.claudeExit, exitCode: error.exitCode } : {}),
       ...(error.codexErrorInfo ? { codexErrorInfo: error.codexErrorInfo } : {}),
     };
   }
@@ -6491,6 +6552,26 @@ async function runSelfTest() {
     || isClaudeCliCrash(new Error("Claude 세션을 찾을 수 없습니다: abc"))) {
     throw new Error("Claude CLI crash retry self-test failed");
   }
+  const exitOne = new Error("Claude Code process exited with code 1");
+  for (const [session, detail, expected] of [
+    [{}, "", "exit_1"],
+    [{}, "Invalid API key", "auth"],
+    [{}, "API Error: 401", "auth"],
+    [{}, "Failed to parse settings.json", "config"],
+    [{ setupFailure: "config" }, "", "config"],
+    [{ turn: { assistantError: "authentication_failed" } }, "", "auth"],
+    [{ turn: { assistantError: "cloud_credential_error" } }, "", "auth"],
+    [{ turn: { assistantError: "model_not_found" } }, "", "config"],
+    [{ turn: { assistantError: "server_error" } }, "", "exit_1"],
+    [{ turn: { assistantError: "rate_limit" } }, "", "other"],
+    [{ turn: { interruptRequested: true } }, "", "interrupted"],
+    [{ usageLimitWait: {} }, "", "other"],
+  ]) {
+    const failure = claudeExitError(session, new Error(exitOne.message + "\n" + detail));
+    if (failure.claudeExit !== expected || retryableClaudeExit(failure) !== (expected === "exit_1")) {
+      throw new Error("Claude exit 1 misclassified: " + expected);
+    }
+  }
   const latestOptions = makeOptions({ cwd: process.cwd(), permissionMode: "plan" }, "00000000-0000-4000-8000-000000000000");
   if (latestOptions.permissionMode !== BOOTSTRAP_PERMISSION_MODE
     || latestOptions.perTaskStopAffordance !== true
@@ -7389,7 +7470,7 @@ async function runSelfTest() {
       await steerPrompt(send("saved"));
       await steerPrompt(send("missing"));
       const [original, saved] = steerSession.queue.values;
-      finishTurn(steerSession, new Error("Claude Code process exited with code 3221225477"));
+      finishTurn(steerSession, claudeExitError(steerSession, new Error("Claude Code process exited with code 3221225477")));
       steerSession.recovery = takeInterruptedInputs(steerSession.id, [
         original, { type: "attachment", attachment: { type: "queued_command", source_uuid: saved.uuid } },
       ]);
@@ -7437,9 +7518,24 @@ async function runSelfTest() {
         await dispatch(method, { sessionId: deadSession.id });
         await new Promise((resolve) => setTimeout(resolve, 0));
         const failed = deadNotices.findLast((notice) => notice.method === "turn/completed")?.params?.turn;
-        if (deadSession.turn || sessions.has(deadSession.id) || failed?.status !== "failed") {
+        if (deadSession.turn || sessions.has(deadSession.id) || failed?.status !== "failed"
+          || retryableClaudeExit(failed.error) !== (method === "session/turnStatus")) {
           throw new Error(`Claude unresponsive CLI kept its turn after ${method}: ${JSON.stringify(failed)}`);
         }
+      }
+      const changed = { ...steerSession, query: { mcpServerStatus: gone }, turn: { id: "old" } };
+      const probe = probeCli(changed);
+      changed.turn = { id: "new" };
+      await probe;
+      if (changed.closed || changed.turn?.id !== "new") throw new Error("An old probe ended a new turn");
+      const stuck = {
+        ...steerSession, id: "failed-stop", turn: { id: "stuck" }, query: { close() {} },
+        cliChild: { exitCode: null, signalCode: null, kill: () => false },
+      };
+      dropUnresponsiveCli(stuck, stuck.query, true);
+      const failedStop = deadNotices.findLast((n) => n.method === "turn/completed")?.params.turn.error;
+      if (failedStop?.claudeExit !== "stop_failed" || retryableClaudeExit(failedStop)) {
+        throw new Error("Claude restarted without stopping the previous CLI");
       }
     } finally {
       process.stdout.write = deadWrite;

@@ -3834,6 +3834,41 @@ fn is_claude_cli_crash(message: &str) -> bool {
         .is_some_and(|code| code >= 0xC000_0000)
 }
 
+fn should_restart_claude(error: &Value) -> bool {
+    match error.get("claudeExit").and_then(Value::as_str) {
+        Some(reason) => matches!(reason, "crash" | "exit_1" | "unresponsive"),
+        None => error.get("message").and_then(Value::as_str).is_some_and(is_claude_cli_crash),
+    }
+}
+
+// Keep session diagnostics independent of the prompt history and raw SDK errors.
+fn log_claude_recovery(thread: &str, attempt: u8, outcome: &str, error: Option<&Value>) {
+    use std::io::Write;
+    if cfg!(test) {
+        return;
+    }
+    let Some(path) = vibe_settings_path().map(|p| p.with_file_name("claude-recovery.jsonl")) else {
+        return;
+    };
+    let reason = error
+        .and_then(|e| e.get("claudeExit"))
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "crash" | "exit_1" | "unresponsive" | "auth" | "config"
+            | "other" | "interrupted" | "closed" | "stop_failed"));
+    let code = error.and_then(|e| e.get("exitCode")).and_then(Value::as_u64);
+    let entry = json!({
+        "time": chrono::Utc::now().to_rfc3339(), "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(), "thread": thread, "attempt": attempt,
+        "outcome": outcome, "reason": reason, "exitCode": code,
+    });
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{entry}");
+    }
+}
+
 const CLAUDE_CRASH_RESTART_PROMPT_KO: &str =
     "Claude Code가 비정상 종료되어 다시 시작했습니다. 중단된 작업을 이어서 진행하세요.";
 const CLAUDE_CRASH_RESTART_PROMPT_EN: &str =
@@ -4986,8 +5021,8 @@ impl AppState {
                 BlockKind::Warning,
                 "Auto restart stopped",
                 tr(
-                    format!("Claude Code가 연속 {CLAUDE_CRASH_RESTART_LIMIT}번 비정상 종료되어 자동 재시작을 멈췄습니다. 메시지를 보내면 이어서 진행합니다."),
-                    format!("Claude Code exited unexpectedly {CLAUDE_CRASH_RESTART_LIMIT} times in a row, so automatic restart stopped. Send a message to continue."),
+                    format!("Claude Code 자동 재개를 {CLAUDE_CRASH_RESTART_LIMIT}회 시도했지만 실패했습니다. 메시지를 보내면 다시 시도합니다."),
+                    format!("Claude Code failed to resume after {CLAUDE_CRASH_RESTART_LIMIT} attempts. Send a message to try again."),
                 ),
             );
             return false;
@@ -7681,6 +7716,12 @@ impl AppState {
     }
 
     pub fn set_request_failed(&mut self, message: impl Into<String>) {
+        let restart_failed = self.busy && self.claude_crash_restarts > 0 && !self.turn_interrupted;
+        if restart_failed {
+            log_claude_recovery(&self.thread_id, self.claude_crash_restarts, "request_failed", None);
+            self.last_completed_duration = self.turn_started_at.map(|started| started.elapsed());
+            self.last_completed_at = self.last_completed_duration.map(|_| chrono::Local::now());
+        }
         if self.busy {
             self.rex_turn_result = RexActivity::Error;
         }
@@ -7692,7 +7733,7 @@ impl AppState {
         self.end_compaction();
         self.turn_id = None;
         self.pending_interrupt = false;
-        self.turn_interrupted = true;
+        self.turn_interrupted = !restart_failed;
         self.turn_started_at = None;
         if let Some(answer) = self.pending_async_answer.take() {
             if matches!(&self.pending, Some(PendingInteraction::UserInput { id, .. }) if is_async_question(id)) {
@@ -8176,6 +8217,9 @@ impl AppState {
         self.pending_interrupt = false;
         self.early_steers.clear();
         self.turn_interrupted = false;
+        self.claude_crash_restarts = 0;
+        self.held_crash_error = None;
+        self.rex_turn_result = RexActivity::Idle;
         self.resume_queue_after_interrupt = false;
         self.queued_input_pending = false;
         self.turn_started_at = None;
@@ -11404,14 +11448,30 @@ impl AppState {
                 if successful {
                     self.finish_active_turn_prompt(Instant::now());
                 }
-                let crashed = !successful
+                let claude = ModelProvider::from_model(self.active_cost_model()) == ModelProvider::Claude;
+                let crashed = claude && !successful
                     && !self.turn_interrupted
-                    && turn_error
-                        .and_then(|error| error.get("message"))
-                        .and_then(Value::as_str)
-                        .is_some_and(is_claude_cli_crash);
+                    && !matches!(turn_status, Some("aborted" | "interrupted"))
+                    && turn_error.is_some_and(should_restart_claude);
                 let restarting =
                     crashed && self.claude_crash_restarts < CLAUDE_CRASH_RESTART_LIMIT;
+                if claude && (self.claude_crash_restarts > 0 || crashed
+                    || turn_error.is_some_and(|e| e.get("claudeExit").is_some()))
+                {
+                    let outcome = if restarting {
+                        "restarting"
+                    } else if crashed {
+                        "exhausted"
+                    } else if successful {
+                        "completed"
+                    } else if self.turn_interrupted || matches!(turn_status, Some("aborted" | "interrupted")) {
+                        "interrupted"
+                    } else {
+                        "failed"
+                    };
+                    let attempt = self.claude_crash_restarts + u8::from(restarting);
+                    log_claude_recovery(&self.thread_id, attempt, outcome, turn_error);
+                }
                 if let Some(error) = turn_error.filter(|_| !duplicate_error && !restarting) {
                     let message = error
                         .get("message")
@@ -11874,7 +11934,7 @@ impl AppState {
                 if !retry
                     && provider == "Claude"
                     && !self.turn_interrupted
-                    && is_claude_cli_crash(message)
+                    && should_restart_claude(error)
                     && self.claude_crash_restarts < CLAUDE_CRASH_RESTART_LIMIT
                 {
                     self.held_crash_error = Some(block);
@@ -16385,6 +16445,9 @@ impl AppState {
                 .turn_started_at
                 .map(|started| started.elapsed().as_secs())
                 .unwrap_or(0);
+            if self.claude_crash_restarts > 0 && self.turn_id.is_none() {
+                return Some(format!("Restarting.. ({}/{CLAUDE_CRASH_RESTART_LIMIT})", self.claude_crash_restarts));
+            }
             return Some(format!("Working.. ({})", format_elapsed(elapsed)));
         }
         if let Some((kind, count, started)) = self.running_task_activity() {
@@ -16399,6 +16462,11 @@ impl AppState {
         }
         self.last_completed_duration.map(|duration| {
             let elapsed = format_elapsed(duration.as_secs());
+            if self.rex_turn_result == RexActivity::Error
+                && ModelProvider::from_model(self.active_cost_model()) == ModelProvider::Claude
+            {
+                return format!("X Failed ({elapsed})");
+            }
             match self.last_completed_at {
                 Some(at) => format!("❖ Completed ({elapsed}) · {}", format_clock_time(at)),
                 None => format!("❖ Completed ({elapsed})"),
@@ -19250,6 +19318,23 @@ fn codex_warning_block(method: &str, params: &Value) -> Block {
 /// else is condensed, since a raw transport error can fill the screen. The
 /// Claude bridge reports an expired login with Codex's `unauthorized` too.
 fn provider_error_text(error: &Value, claude: bool, api_key: bool) -> String {
+    if claude {
+        match error.get("claudeExit").and_then(Value::as_str) {
+            Some("auth") => return tr(
+                "Claude 인증에 실패했습니다. 로그인 상태와 API 키 설정을 확인하세요.",
+                "Claude authentication failed. Check your sign-in and API key settings.",
+            ).to_owned(),
+            Some("config") => return tr(
+                "Claude 설정을 불러오지 못했습니다. 설정 파일을 확인하세요.",
+                "Claude couldn't load its settings. Check your configuration files.",
+            ).to_owned(),
+            Some("stop_failed") => return tr(
+                "응답하지 않는 Claude 프로세스를 종료하지 못해 자동 재개를 중지했습니다.",
+                "Automatic recovery stopped because the unresponsive Claude process couldn't be terminated.",
+            ).to_owned(),
+            _ => {}
+        }
+    }
     if error.get("codexErrorInfo").and_then(Value::as_str) == Some("unauthorized") {
         // With `/api` on, the CLI's "Invalid API key" arrives as the same unauthorized.
         return if claude && api_key {
@@ -30832,6 +30917,7 @@ mod tests {
             assert!(matches!(state.start_queued_prompt(queued), Action::Submit(_)));
         }
         assert!(crash_turn(&mut state, "crash-last").is_none(), "restarts past the limit");
+        assert!(state.activity().unwrap().contains("Failed"));
 
         // The user's own prompt, or a finished turn, gives a fresh set of restarts.
         assert!(matches!(state.submit_text("다시".into(), "다시".into()), Action::Submit(_)));
@@ -30853,6 +30939,35 @@ mod tests {
     }
 
     #[test]
+    fn claude_recovery_respects_exit_reason_and_user_interrupts() {
+        for (reason, retry) in [
+            ("exit_1", true), ("unresponsive", true), ("crash", true),
+            ("auth", false), ("config", false), ("other", false), ("interrupted", false),
+        ] {
+            let mut state = claude_test_state();
+            state.set_turn_started("first".into());
+            let error = json!({"message":"Claude Code process exited with code 1","claudeExit":reason});
+            state.handle_notification("error", &json!({"provider":"Claude","error":error}));
+            state.handle_notification("turn/completed", &json!({"turn":{"status":"failed","error":error}}));
+            let queued = state.take_queued_prompt();
+            assert_eq!(queued.is_some(), retry, "{reason}");
+            assert_eq!(state.committed.iter().filter(|b| matches!(b.kind, BlockKind::Error)).count(), usize::from(!retry));
+            if let Some(prompt) = queued {
+                assert!(matches!(state.start_queued_prompt(prompt), Action::Submit(_)));
+                assert_eq!(state.activity().as_deref(), Some("Restarting.. (1/3)"));
+                state.set_turn_started("next".into());
+                assert!(state.activity().unwrap().starts_with("Working"));
+                state.turn_interrupted = true;
+                state.handle_notification("turn/completed", &json!({"turn":{"status":"failed","error":error}}));
+                assert!(state.queued_prompts.is_empty());
+                assert_eq!(state.activity().as_deref(), Some("X Interrupted"));
+            } else {
+                assert!(state.activity().unwrap().contains("Failed"));
+            }
+        }
+    }
+
+    #[test]
     fn a_claude_crash_restart_shows_one_line_instead_of_an_error_and_a_prompt() {
         let crash_message = "Claude Code process exited with code 3221226356";
         let mut state = claude_test_state();
@@ -30869,7 +30984,7 @@ mod tests {
         let queued = state.take_queued_prompt().expect("restart queued");
         let Action::Submit(restart) = state.start_queued_prompt(queued) else { panic!("재개 요청 누락") };
         assert!(state.is_claude_restart(&restart));
-        assert!(state.host_busy() && state.activity().unwrap().starts_with("Working"));
+        assert!(state.host_busy() && state.activity().unwrap().starts_with("Restarting"));
         assert!(!state.is_claude_restart("이어서"));
         assert!(!state.committed.iter().any(|block| matches!(block.kind, BlockKind::Error | BlockKind::User)));
         assert!(state.committed.iter().any(|block| matches!(block.kind, BlockKind::Warning)

@@ -7437,7 +7437,7 @@ fn shimmer_spans_with_band(label: &str, phase: f32, base: Rgb, band: f32) -> Vec
 const WORKING_SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// Foreground activity labels that carry the loader glyph.
-const SPINNING_ACTIVITY_LABELS: [&str; 2] = ["Working..", "Compacting.."];
+const SPINNING_ACTIVITY_LABELS: [&str; 3] = ["Working..", "Compacting..", "Restarting.."];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum RunningTaskKind {
@@ -22727,7 +22727,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{text} row"))
         };
 
-        for activity in ["Compacting.. (4s)", "Working.. (4s)"] {
+        for activity in ["Compacting.. (4s)", "Working.. (4s)", "Restarting.. (1/3)"] {
             let frame = frame(Some(activity));
             let label = activity.split('.').next().unwrap();
             let activity_row = find(&frame, label);
