@@ -23,14 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "코드 블록이 있는 긴 대화에서 창 크기 변경·세션 재개·도구 실행 때 멈추던 현상과 답변 출력 버벅임이 크게 줄어듭니다.",
-    "첫 화면, `/resume` 목록, 스킬 목록이 더 빨리 뜨고, 대기 중 CPU 사용이 줄어듭니다.",
+    "한국어로 요청했을 때 도구 결과나 앞선 답변이 영어여도 최종 답변이 영어로 바뀌는 일이 줄어듭니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Long conversations with code blocks no longer stall on window resizes, session resumes, or tool runs, and answers stream smoothly.",
-    "The first screen, the `/resume` list, and the skill list open faster, and idle CPU use drops.",
+    "When you ask in Korean, final answers slip into English less often after English tool output or earlier English replies.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
