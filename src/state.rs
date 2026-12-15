@@ -4272,7 +4272,8 @@ pub struct AppState {
     /// waits for Claude Code's own idle instead of the turn's end.
     runtime_children: bool,
     /// 마지막 하위 행이 빠진 시각. 백그라운드 명령은 도는 동안 Claude Code를 idle로 두므로,
-    /// 그 결과로 시작한 실행의 running은 행이 빠진 직후에야 온다.
+    /// 그 결과로 시작한 실행의 running은 행이 빠진 직후에야 온다. 행 종류와 제공자를 가리지 않고
+    /// 찍지만 `claude/session/state`에서만 읽는다.
     children_ended_at: Option<Instant>,
     /// Idle rows spin between full frames only where dvz draws the IME preedit
     /// itself (DevezCode). An external terminal paints its own preedit and loses
@@ -11238,6 +11239,9 @@ impl AppState {
                 }
             }
             "claude/bridge/closed" => {
+                // 끊긴 브리지는 Claude Code의 idle을 더 보내지 못하므로 그 실행에 걸어 둔 바쁨을 거둔다.
+                self.runtime_children = false;
+                self.children_ended_at = None;
                 self.end_turn_after_bridge_exit(
                     params.get("message").and_then(Value::as_str).unwrap_or_default(),
                 );
@@ -26476,6 +26480,17 @@ mod tests {
             state.children_ended_at = Instant::now().checked_sub(CHILD_RESULT_RUN_GRACE);
             state.handle_notification("claude/session/state", &active(true));
             assert!(!state.host_busy());
+
+            // 결과 실행 중 브리지가 끊기면 idle이 오지 않으므로 바쁨을 거둔다.
+            state.handle_notification(
+                "turn/subagents/updated",
+                &json!({ "subagents": command, "runtimeActive": false }),
+            );
+            state.handle_notification("turn/subagents/updated", &ended);
+            state.handle_notification("claude/session/state", &active(true));
+            assert!(state.host_busy());
+            state.handle_notification("claude/bridge/closed", &json!({ "message": "bridge exited" }));
+            assert!(!state.host_busy(), "끊긴 브리지 뒤 (running 먼저: {running_first})");
         }
     }
 
