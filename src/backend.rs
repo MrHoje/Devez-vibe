@@ -620,6 +620,7 @@ impl BackendServer {
                                 "session/prompt",
                                 json!({
                                     "sessionId": backing,
+                                    "crashRestart": params.get("claudeCrashRestart") == Some(&Value::Bool(true)),
                                     "input": params.get("input").cloned().unwrap_or_else(|| json!([])),
                                     "model": params.get("model").cloned().unwrap_or(Value::Null),
                                     "effort": params.get("effort").cloned().unwrap_or(Value::Null),

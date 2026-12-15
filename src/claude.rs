@@ -1141,7 +1141,7 @@ mod tests {
         assert!(bridge.contains("\"task-notification\""));
         assert!(bridge.contains("\"system-reminder\""));
         assert!(bridge.contains("\"command-message\""));
-        assert!(bridge.contains("stripInternalTags(stripHandoff("));
+        assert!(bridge.contains("stripInternalTags(blocks.filter((block) => block.type === \"text\").map((block) => stripHandoff("));
         assert!(bridge.contains("isCompactSummary(message, text)"));
         assert!(bridge.contains("message.isCompactSummary === true"));
         assert!(bridge.contains("[Request interrupted by user\""));

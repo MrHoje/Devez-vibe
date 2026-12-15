@@ -23,12 +23,14 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "한국어로 요청했을 때 도구 결과나 앞선 답변이 영어여도 최종 답변이 영어로 바뀌는 일이 줄어듭니다.",
+    "Claude Code가 비정상 종료되면 저장되지 않은 추가 질문도 함께 이어 가고, 이전 작업의 완료 알림으로 재개 요청이 끝나지 않습니다.",
+    "Claude 진행 문구에 `<rewritten_narration>` 같은 내부 태그가 보이거나, 다시 연 대화의 추가 입력에 DevezVibe 지침 블록이 보이던 문제를 고쳤습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "When you ask in Korean, final answers slip into English less often after English tool output or earlier English replies.",
+    "When Claude Code crashes, unsaved follow-up messages now carry over too, and a completion notice from an earlier task no longer ends the resumed request.",
+    "Fixed internal tags such as `<rewritten_narration>` appearing in Claude progress lines, and DevezVibe instruction blocks showing in follow-up inputs of a resumed conversation.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

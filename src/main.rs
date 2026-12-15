@@ -1704,18 +1704,25 @@ fn draw_conversations(
     result
 }
 
+fn note_turn_prompt(state: &AppState, text: &str, params: &mut Value) {
+    if state.is_claude_restart(text) {
+        params["claudeCrashRestart"] = json!(true);
+    } else {
+        devezcode::note_prompt(text);
+    }
+}
+
 async fn start_split_turn(
     server: &BackendServer,
     state: &mut AppState,
     text: String,
     provider_handoff: Option<Value>,
 ) {
-    devezcode::note_prompt(&text);
     let model = state.selected_model_name().to_owned();
     let effort = state.selected_effort().to_owned();
     state.note_pending_turn_model(&model);
     state.note_pending_turn_effort(&effort);
-    let input = state.turn_input(text);
+    let input = state.turn_input(text.clone());
     let agent_mode = state.agent_mode();
     let mut params = json!({
         "threadId": state.thread_id,
@@ -1725,6 +1732,7 @@ async fn start_split_turn(
         "permissions": state.permission_profile(),
         "additionalContext": turn_additional_context(agent_mode, state.knowledge_context())
     });
+    note_turn_prompt(state, &text, &mut params);
     if !effort.is_empty() {
         params["effort"] = json!(effort);
     }
@@ -7050,7 +7058,6 @@ async fn start_turn(
     if state.thread_pending() && !open_pending_thread(server, state, renderer).await? {
         return Ok(());
     }
-    devezcode::note_prompt(&text);
     let model = state.selected_model_name().to_owned();
     let effort = state.selected_effort().to_owned();
     let first_turn = state.take_untitled_thread();
@@ -7069,6 +7076,7 @@ async fn start_turn(
         "permissions": state.permission_profile(),
         "additionalContext": turn_additional_context(agent_mode, state.knowledge_context())
     });
+    note_turn_prompt(state, &text, &mut params);
     if !effort.is_empty() {
         params["effort"] = json!(effort);
     }

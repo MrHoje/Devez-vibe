@@ -29,6 +29,7 @@ const { z } = await import("zod").catch(() => ({}));
 
 const VERSION = process.env.DEVEZ_VIBE_VERSION || "dev";
 const sessions = new Map();
+const crashedInputs = new Map();
 // The id this bridge proposes is not always the id the CLI persists the
 // transcript under, so a session can be renamed mid-flight. Old id → live id,
 // which keeps ids the host already handed out (or wrote to disk) resolvable.
@@ -2175,6 +2176,7 @@ async function createSession(params, resumeId) {
         willRetry: false,
       });
       if (session.turn) finishTurn(session, error);
+      else if (isClaudeCliCrash(error) && session.recovery) rememberCrashedInputs(session);
     })
     .finally(() => {
       clearUsageLimitWait(session);
@@ -2389,8 +2391,17 @@ function isProgressUpdateModel(model) {
   return PROGRESS_UPDATE_MODEL.test(String(model || ""));
 }
 
+// The API's narration rewriter has leaked its own wrapper around a progress
+// sentence (<rewritten_narration>…</rewritten_narration>). A tag pair around the
+// whole block is never part of the sentence.
+const PROGRESS_WRAPPER = /^\s*<([a-z][\w-]*)>\s*((?:(?!<\/\1>)[\s\S])*?)\s*<\/\1>(\s*)$/i;
+
+function progressUpdateText(turn, text) {
+  return normalizeProgressText(turn, String(text || "").replace(PROGRESS_WRAPPER, "$2$3"), true);
+}
+
 function emitProgressUpdate(session, text) {
-  const visible = normalizeProgressText(session.turn, text, true);
+  const visible = progressUpdateText(session.turn, text);
   if (!visible.trim()) return;
   const id = nextItemId(session, "text");
   emitItem(session, "started", { id, type: "agentMessage", text: "", provider: "Claude" });
@@ -3900,6 +3911,16 @@ async function processResult(session, message) {
     drainPendingPrompt(session);
     return;
   }
+  // A background task from the old CLI can finish while the resumed prompt
+  // waits for its first reply. Only the run consuming that prompt can end it.
+  const restart = session.turn.restartUuid;
+  if (restart && !session.turn.interruptRequested
+    && message.user_message_uuid !== restart && !message.user_message_uuids?.includes(restart)
+    && (message.user_message_uuid || message.user_message_uuids?.length || message.origin?.kind === "task-notification")) {
+    return;
+  }
+  // A subsequent steer or usage-limit retry has its own input id.
+  if (restart) delete session.turn.restartUuid;
   for (const denial of Array.isArray(message.permission_denials) ? message.permission_denials : []) {
     rememberPermissionDenial(session, {
       tool: denial.tool_name,
@@ -4052,6 +4073,7 @@ function finishTurn(session, error, durationMs) {
   const turn = { id: session.turn.id, status: error ? "failed" : session.turn.interruptRequested ? "interrupted" : "completed" };
   if (turn.status === "completed") completeLingeringTasks(session, Date.now());
   if (error) {
+    if (isClaudeCliCrash(error) && !session.turn.interruptRequested) rememberCrashedInputs(session);
     turn.error = {
       message: error instanceof Error ? error.message : error.message || String(error),
       ...(error.codexErrorInfo ? { codexErrorInfo: error.codexErrorInfo } : {}),
@@ -4294,6 +4316,50 @@ function drainPendingPrompt(session) {
   runPendingPrompt(session).catch(() => {});
 }
 
+function pushUserInput(session, content) {
+  const uuid = randomUUID();
+  session.queue.push({
+    type: "user",
+    uuid,
+    message: { role: "user", content },
+    parent_tool_use_id: null,
+    session_id: session.id,
+    origin: { kind: "human" },
+  });
+  if (session.turn) (session.turn.sentInputs ??= []).push({ uuid, content });
+  return uuid;
+}
+
+function discardCrashedInputs(id) {
+  clearTimeout(crashedInputs.get(id)?.timer);
+  crashedInputs.delete(id);
+}
+
+function rememberCrashedInputs(session) {
+  // A second crash may precede the restart itself. Keep its unanswered inputs
+  // and the prompts waiting behind it, but the host supplies a fresh restart.
+  const { id, recovery } = session;
+  const inputs = [...(recovery?.inputs ?? []), ...(session.turn?.sentInputs ?? [])];
+  const pending = [...(recovery?.pending ?? [])];
+  for (const { crashRestart, anthropicApiKey, ...prompt } of session.pendingPrompts ?? []) {
+    if (!crashRestart) pending.push(prompt);
+  }
+  if (!inputs.length && !pending.length) return;
+  discardCrashedInputs(id);
+  const timer = setTimeout(() => crashedInputs.delete(id), 60_000).unref();
+  crashedInputs.set(id, { inputs, pending, timer });
+}
+
+function takeInterruptedInputs(id, messages) {
+  const sent = crashedInputs.get(id);
+  if (!sent) return null;
+  discardCrashedInputs(id);
+  // A steer folded into an existing run is persisted as an attachment with
+  // its own uuid. Only source_uuid identifies the input we actually sent.
+  const saved = new Set(messages.map((entry) => entry.attachment?.source_uuid ?? entry.uuid));
+  return { inputs: sent.inputs.filter(({ uuid }) => !saved.has(uuid)), pending: sent.pending };
+}
+
 // Steering pushes the prompt straight into the SDK input stream, so the running
 // turn picks it up at its next model request instead of waiting for the turn to
 // end. Model, effort and permission mode stay untouched: the turn is mid-flight.
@@ -4325,13 +4391,7 @@ async function steerPrompt(params) {
   // instead of arriving with no turn to attach to.
   session.steerPending = (session.steerPending || 0) + 1;
   const content = await inputContent(params.input, params.handoffContext);
-  session.queue.push({
-    type: "user",
-    message: { role: "user", content },
-    parent_tool_use_id: null,
-    session_id: id,
-    origin: { kind: "human" },
-  });
+  pushUserInput(session, content);
   return { turn: { id: turnId }, steered: true };
 }
 
@@ -4405,7 +4465,7 @@ async function runPrompt(session, params) {
         ? params.toolPolicy
         : null;
     }
-    const content = await inputContent(params.input, params.handoffContext);
+    let content = await inputContent(params.input, params.handoffContext);
     // An automatic run may have opened a turn during the awaits above. Taking it
     // over left that turn without a completion; this prompt goes first after it.
     if (session.turn) {
@@ -4415,13 +4475,22 @@ async function runPrompt(session, params) {
     // 지난 턴에 흡수된 통지의 예약을 비운다. 이후 자동 실행은 init이 다시 예약한다.
     session.automaticTurnsPending = 0;
     const turnId = beginTurn(session, params.input);
-    session.queue.push({
-      type: "user",
-      message: { role: "user", content },
-      parent_tool_use_id: null,
-      session_id: id,
-      origin: { kind: "human" },
-    });
+    const recovery = params.crashRestart ? session.recovery : null;
+    if (recovery?.inputs.length) {
+      // Keep the restart instruction in the handoff so history shows only
+      // the user's recovered input, with the exact images originally sent.
+      const recovered = recovery.inputs.flatMap((input) => input.content).map((block) => block.type === "text"
+        ? { ...block, text: stripHandoff(block.text) } : block);
+      const context = [params.handoffContext, stripHandoff(content[0].text)].filter(Boolean).join("\n");
+      content = prependHandoff(recovered, context);
+    }
+    const uuid = pushUserInput(session, content);
+    if (params.crashRestart) {
+      session.turn.restartUuid = uuid;
+      if (!recovery?.inputs.length) session.turn.sentInputs = [];
+      if (recovery?.pending.length) session.pendingPrompts.unshift(...recovery.pending);
+    }
+    session.recovery = null;
     return { turn: { id: turnId } };
   } finally {
     session.promptStarting -= 1;
@@ -4537,8 +4606,10 @@ function historyState(messages) {
       && message.attachment?.type === "queued_command" && message.attachment.origin?.kind === "human";
     const userMessage = message.type === "user" || humanSteer;
     const blocks = contentBlocks(humanSteer ? { content: message.attachment.prompt } : message.message);
+    // Steers sent during one reply are saved as one record, each text block
+    // carrying its own handoff, so strip them before joining.
     const userText = userMessage
-      ? stripInternalTags(stripHandoff(blocks.filter((block) => block.type === "text").map((block) => block.text || "").join("\n")))
+      ? stripInternalTags(blocks.filter((block) => block.type === "text").map((block) => stripHandoff(block.text || "")).join("\n"))
       : "";
     // Only the count matters to the transcript; the image data stays out of history.
     const userImages = userMessage ? blocks.filter((block) => block.type === "image").map(() => ({ type: "image" })) : [];
@@ -4581,7 +4652,7 @@ function historyState(messages) {
           turn.items.push({ id: `${message.uuid}-text`, type: "agentMessage", text: visible, provider: "Claude" });
         }
         else if (block.type === "thinking" && isProgressUpdateModel(message.message?.model)) {
-          const visible = normalizeProgressText(historyTurn, block.thinking, true);
+          const visible = progressUpdateText(historyTurn, block.thinking);
           if (visible.trim()) turn.items.push({ id: `${message.uuid}-thinking`, type: "agentMessage", text: visible, provider: "Claude" });
         }
         else if (block.type === "thinking") turn.items.push({ id: `${message.uuid}-thinking`, type: "reasoning", summary: [block.thinking || ""] });
@@ -5204,6 +5275,8 @@ async function dispatch(method, params = {}) {
       effort: params.effort || params.fallbackEffort,
     }, id);
     const tokenUsage = historyTokenUsage(messages, session.models, session.model);
+    // A failed initialization must not consume the next attempt's inputs.
+    session.recovery = takeInterruptedInputs(id, messages);
     // Seed the live session so the next turn keeps reporting a full context.
     session.lastContextUsage = tokenUsage?.last || null;
     session.lastContextWindow = tokenUsage?.modelContextWindow || 0;
@@ -5267,9 +5340,11 @@ async function dispatch(method, params = {}) {
   if (method === "session/steer") return steerPrompt(params);
   if (method === "session/interrupt") {
     const session = lookupSession(params.sessionId);
+    discardCrashedInputs(liveSessionId(params.sessionId));
     // Stopping the run drops what was waiting behind it too, so nothing the user
     // just cancelled starts on its own afterwards.
     if (session) {
+      session.recovery = null;
       session.pendingPrompts.length = 0;
       session.steerPending = 0;
       session.automaticTurnsPending = 0;
@@ -5346,6 +5421,7 @@ async function dispatch(method, params = {}) {
     };
   }
   if (method === "session/close") {
+    discardCrashedInputs(liveSessionId(params.sessionId));
     const session = lookupSession(params.sessionId);
     if (session) {
       closeLiveSession(session);
@@ -5382,6 +5458,7 @@ async function dispatch(method, params = {}) {
       || session.pendingPrompts?.length || session.queue?.values?.length) {
       return { released: false, busy: true };
     }
+    session.recovery = null;
     const inheritedTitle = getSessionInfo(session.id, { dir: session.cwd })
       .then((info) => info?.customTitle).catch(() => undefined);
     let timer;
@@ -5982,6 +6059,7 @@ async function runSelfTest() {
     const query = {
       events, options, closeCalls: 0, finishOnClose: releaseQueries.length > 0,
       async initializationResult() { return initialization ? await initialization : { models: [], account: {} }; },
+      async applyFlagSettings() {},
       async setPermissionMode() {},
       async accountInfo() { return {}; },
       async usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET() { return pendingUsage ? await pendingUsage : {}; },
@@ -6082,9 +6160,67 @@ async function runSelfTest() {
     await oldConsumer;
     if (lookupSession(releaseId) !== resumedSession || resumedSession.query.closeCalls || session.subagents.size
       || sessions.has("stale-session-id")) throw new Error("Claude old consumer removed a resumed same-id query");
-    const resumedConsumer = resumedSession.consumer;
-    await dispatch("session/release", { sessionId: releaseId });
-    await resumedConsumer;
+    const resumeParams = { sessionId: releaseId, cwd: process.cwd() };
+    const crash = new Error("Claude Code process exited with code 3221225477");
+    const crashQuery = async (live) => {
+      const from = releaseNotices.length;
+      live.query.iteratorError = crash;
+      live.query.events.close();
+      await live.consumer;
+      const index = releaseNotices.findIndex((notice, i) => i >= from && notice.method === "error"
+        && notice.params.threadId === releaseId && notice.params.error.message === crash.message);
+      if (index < 0) throw new Error("Claude crash did not report its exit");
+      releaseNotices.splice(index, 1);
+    };
+    const recoveryPrompt = (text) => ({ sessionId: releaseId, input: [{ type: "text", text }] });
+    const restart = { ...recoveryPrompt("continue"), crashRestart: true };
+    await startPrompt(recoveryPrompt("unsaved"));
+    await crashQuery(resumedSession);
+    // A failed initialization must leave the unsaved input for the next attempt.
+    nextReleaseInitialization = { then(_, reject) { reject(new Error("resume failed")); } };
+    await dispatch("session/resume", resumeParams).then(
+      () => { throw new Error("Claude resume unexpectedly succeeded"); },
+      (error) => { if (error.message !== "resume failed") throw error; },
+    );
+    if (!crashedInputs.has(releaseId)) throw new Error("Claude failed resume consumed the recovery");
+    await dispatch("session/resume", resumeParams);
+    const waiting = lookupSession(releaseId);
+    beginTurn(waiting);
+    waiting.turn.automatic = true;
+    if (!(await startPrompt(restart)).queued || !(await steerPrompt(recoveryPrompt("later"))).queued) {
+      throw new Error("Claude restart did not wait behind the automatic turn");
+    }
+    await crashQuery(waiting);
+    await dispatch("session/resume", resumeParams);
+    // The CLI can also die between reopening the session and receiving the prompt.
+    await crashQuery(lookupSession(releaseId));
+    await dispatch("session/resume", resumeParams);
+    const reopened = lookupSession(releaseId);
+    await startPrompt(restart);
+    const sent = reopened.queue.values;
+    if (sent.length !== 1 || stripHandoff(sent[0].message.content[0].text) !== "unsaved") {
+      throw new Error("Claude second crash lost the first question");
+    }
+    const done = (index) => consumeMessage(reopened, {
+      type: "result", is_error: false, stop_reason: "end_turn", user_message_uuid: sent[index].uuid,
+    });
+    await done(0);
+    await new Promise((resolve) => setImmediate(resolve));
+    if (sent.length !== 2 || sent[1].message.content[0].text !== "later") {
+      throw new Error("Claude second crash lost the queued follow-up");
+    }
+    await done(1);
+    await new Promise((resolve) => setImmediate(resolve));
+    if (sent.length !== 2 || reopened.turn || reopened.pendingPrompts.length || crashedInputs.has(releaseId)) {
+      throw new Error("Claude repeated a recovered prompt");
+    }
+    await startPrompt(recoveryPrompt("stop"));
+    await crashQuery(reopened);
+    await dispatch("session/resume", resumeParams);
+    const cancelled = lookupSession(releaseId);
+    await dispatch("session/interrupt", resumeParams);
+    if (cancelled.recovery || crashedInputs.has(releaseId)) throw new Error("Claude kept a cancelled recovery");
+    await dispatch("session/release", resumeParams);
     // 백그라운드 작업만 남은 세션은 같은 프로세스에서 새 대화로 넘어가 작업을 이어받는다.
     const { session: clearSession } = await createSession({ cwd: process.cwd() });
     const clearConsumer = clearSession.consumer;
@@ -6493,6 +6629,19 @@ async function runSelfTest() {
   ]);
   if (injected.length !== 1 || injected[0].items[0].content[0].text !== "고쳐 줘") {
     throw new Error(`Claude injected prompt history self-test failed: ${JSON.stringify(injected)}`);
+  }
+  // 서버가 남긴 진행 문구 래퍼 태그와, 한 기록에 합쳐진 추가 입력마다 붙은 핸드오프는 화면에 남기지 않는다.
+  const withHandoff = (text) => prependHandoff([{ type: "text", text }], "규칙")[0].text;
+  const leaked = historyTurns([
+    { ...user("merged", ""), message: { role: "user", content: [{ type: "text", text: withHandoff("첫 입력") }, { type: "text", text: withHandoff("둘째 입력") }] } },
+    { type: "assistant", uuid: "narration", message: { role: "assistant", model: "claude-opus-5-5", content: [{ type: "thinking", thinking: "<rewritten_narration>\n다시 빌드하겠습니다.\n</rewritten_narration>\n\n" }] } },
+    assistant("merged-a", "claude-opus-5-5", "끝"),
+  ]);
+  if (leaked.length !== 1 || leaked[0].items[0].content[0].text !== "첫 입력\n둘째 입력"
+    || leaked[0].items[1]?.text !== "다시 빌드하겠습니다.\n\n"
+    || progressUpdateText(null, "<b>a</b> 그리고 <b>b</b>") !== "<b>a</b> 그리고 <b>b</b>"
+    || progressUpdateText(null, "`<div>`를 고칩니다.") !== "`<div>`를 고칩니다.") {
+    throw new Error(`Claude leaked tag history self-test failed: ${JSON.stringify(leaked)}`);
   }
   const taskUse = (uuid, id, name, input) => ({
     type: "assistant",
@@ -7192,7 +7341,7 @@ async function runSelfTest() {
       tasks: new Map(),
       subagents: new Map(),
       pendingPrompts: [],
-      query: { ...automaticTurnSession.query, async interrupt() {} },
+      query: { ...automaticTurnSession.query, async interrupt() {}, async applyFlagSettings() {} },
     };
     sessions.set(steerSession.id, steerSession);
     const steerResult = (queued) => ({ type: "result", is_error: false, stop_reason: "end_turn", modelUsage: {}, queued_turn_count: queued });
@@ -7232,6 +7381,37 @@ async function runSelfTest() {
       const stopped = steerNotices.find((notice) => notice.method === "turn/completed")?.params?.turn;
       if (steerSession.turn || stopped?.status !== "interrupted") {
         throw new Error(`Claude steer wait survived Esc: ${JSON.stringify(stopped)}`);
+      }
+      // The CLI had saved the prompt and first steer, but only enqueued the second.
+      steerSession.queue = new AsyncQueue();
+      const send = (text) => ({ sessionId: steerSession.id, input: [{ type: "text", text }], handoffContext: "role" });
+      await startPrompt(send("original"));
+      await steerPrompt(send("saved"));
+      await steerPrompt(send("missing"));
+      const [original, saved] = steerSession.queue.values;
+      finishTurn(steerSession, new Error("Claude Code process exited with code 3221225477"));
+      steerSession.recovery = takeInterruptedInputs(steerSession.id, [
+        original, { type: "attachment", attachment: { type: "queued_command", source_uuid: saved.uuid } },
+      ]);
+      steerNotices.length = 0;
+      await startPrompt({ ...send("continue"), crashRestart: true });
+      const retry = steerSession.queue.values.at(-1);
+      const recovered = retry.message.content;
+      if (recovered.length !== 1 || stripHandoff(recovered[0].text) !== "missing"
+        || !recovered[0].text.includes("continue") || crashedInputs.has(steerSession.id)) {
+        throw new Error("Claude crash recovery lost or duplicated input");
+      }
+      await consumeMessage(steerSession, { ...steerResult(0), origin: { kind: "task-notification" } });
+      await consumeMessage(steerSession, { ...steerResult(0), user_message_uuid: original.uuid });
+      const failure = { ...steerResult(0), is_error: true, errors: ["test failure"] };
+      await consumeMessage(steerSession, { ...failure, user_message_uuid: original.uuid });
+      if (steerLifecycle() !== "turn/started") throw new Error("A stale result closed the restart");
+      await consumeMessage(steerSession, { ...steerResult(0), user_message_uuids: [retry.uuid] });
+      if (steerLifecycle() !== "turn/started,turn/completed") throw new Error("Claude restart did not finish");
+      await startPrompt({ ...send("continue"), crashRestart: true });
+      await consumeMessage(steerSession, { ...failure, user_message_uuid: steerSession.turn.restartUuid });
+      if (steerSession.turn || !steerNotices.some((notice) => notice.params?.turn?.error?.message === "test failure")) {
+        throw new Error("Claude ignored the current restart failure");
       }
     } finally {
       process.stdout.write = steerWrite;

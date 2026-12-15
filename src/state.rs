@@ -4965,6 +4965,10 @@ impl AppState {
         self.handoff_prompt.as_deref() == Some(text)
     }
 
+    pub fn is_claude_restart(&self, text: &str) -> bool {
+        self.claude_crash_restarts > 0 && is_claude_crash_restart_prompt(text)
+    }
+
     /// The bridge drops a session whose CLI crashed, and the next prompt resumes it
     /// from the transcript. Queuing that prompt here picks the work back up without
     /// the user.
@@ -7421,7 +7425,7 @@ impl AppState {
         self.clear_prompt_suggestion();
         // The restart prompt is not the user's: no prompt card, and the answer
         // continues under the prompt the crash interrupted.
-        if is_claude_crash_restart_prompt(&prompt.body) {
+        if self.is_claude_restart(&prompt.body) {
             return;
         }
         self.finish_active_turn_prompt(started_at);
@@ -12169,7 +12173,7 @@ impl AppState {
                 self.handoff_prompt = None;
             }
             // A prompt of the user's own gives a crashing CLI a fresh set of restarts.
-            if text != claude_crash_restart_prompt() {
+            if !self.is_claude_restart(&text) {
                 self.claude_crash_restarts = 0;
             }
         }
@@ -30787,7 +30791,10 @@ mod tests {
             &json!({"turn": {"status": "failed", "error": {"message": crash_message}}}),
         );
         let queued = state.take_queued_prompt().expect("restart queued");
-        assert!(matches!(state.start_queued_prompt(queued), Action::Submit(_)));
+        let Action::Submit(restart) = state.start_queued_prompt(queued) else { panic!("재개 요청 누락") };
+        assert!(state.is_claude_restart(&restart));
+        assert!(state.host_busy() && state.activity().unwrap().starts_with("Working"));
+        assert!(!state.is_claude_restart("이어서"));
         assert!(!state.committed.iter().any(|block| matches!(block.kind, BlockKind::Error | BlockKind::User)));
         assert!(state.committed.iter().any(|block| matches!(block.kind, BlockKind::Warning)
             && block.title == format!("{CLAUDE_CRASH_RESTART_TITLE} (1/{CLAUDE_CRASH_RESTART_LIMIT})")));

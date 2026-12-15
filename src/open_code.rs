@@ -3020,8 +3020,8 @@ fn open_code_model_display_name(model: &str, display_name: &str) -> String {
 }
 
 /// session/load 재생에서 온 본문 조각 하나를 누적한다. 같은 메시지의 조각은
-/// 한 항목으로 합치고, Devez Vibe가 주입한 규칙 블록은 사용자 글이 아니므로
-/// 버린다.
+/// 한 항목으로 합치고, Devez Vibe가 주입한 규칙과 스킬 지시 블록은 사용자 글이
+/// 아니므로 버린다.
 fn record_history_chunk(chunks: &mut Vec<HistoryChunk>, update: &Value) {
     let user = match update.get("sessionUpdate").and_then(Value::as_str) {
         Some("user_message_chunk") => true,
@@ -3031,7 +3031,11 @@ fn record_history_chunk(chunks: &mut Vec<HistoryChunk>, update: &Value) {
     let Some(text) = content_text(update.get("content")).filter(|text| !text.is_empty()) else {
         return;
     };
-    if user && text.trim_start().starts_with("<devez-vibe-rules>") {
+    if user
+        && ["<devez-vibe-rules>", "<devez-vibe-explicit-skills>"]
+            .iter()
+            .any(|tag| text.trim_start().starts_with(tag))
+    {
         return;
     }
     let message_id = update.get("messageId").and_then(Value::as_str);
@@ -4406,6 +4410,16 @@ mod tests {
                 "content": {
                     "type": "text",
                     "text": "<devez-vibe-rules>\n규칙\n</devez-vibe-rules>"
+                }
+            }),
+        );
+        record_history_chunk(
+            &mut chunks,
+            &json!({
+                "sessionUpdate": "user_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": explicit_skill_instruction(&[json!({ "type": "skill", "name": "debug" })]).unwrap()
                 }
             }),
         );
