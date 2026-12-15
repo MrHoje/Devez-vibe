@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Claude Code가 응답하지 않거나 복구 가능한 오류로 종료되면 작업을 최대 세 번 자동으로 이어 가고, 재시작 중이거나 실패했을 때 상태를 구분해 표시합니다.",
+    "좁은 화면에서 컴포저 아래 상태줄이 길어지면 주간 사용량 등 한 줄에 들어가지 않는 항목을 다음 줄에 표시합니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "If Claude Code stops responding or exits with a recoverable error, Devez Vibe automatically tries to resume your work up to three times and shows whether it is restarting or has failed.",
+    "On narrow screens, status items below the composer, such as weekly usage, move to the next line when they no longer fit.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

@@ -3832,6 +3832,22 @@ impl Renderer {
         let (streamed_lines, streamed_rows) =
             self.streamed_transcript_lines(&streamed_blocks, frame_width);
         let live_lines = self.live_frame_lines(&docked_blocks, frame_width, height.max(3) as usize);
+        // 상태줄이 입력칸이나 마지막 대화 줄을 밀어내지 않도록 위에 고정할 계획표를 먼저 잰다.
+        let plan_summary = view.plan_summary.filter(|_| self.subagent_view_lines.is_none());
+        let expanded_plan_lines = plan_summary
+            .filter(|_| self.mode == RenderMode::Fullscreen && side_panel.is_none())
+            .map(|summary| {
+                fixed_plan_summary_lines(
+                    summary,
+                    width,
+                    view.activity_phase,
+                    view.plan_active,
+                    view.plan_shimmer_phase,
+                    view.plan_agent,
+                    usize::from(height.max(3)) / 2,
+                )
+            })
+            .unwrap_or_default();
         let status = StatusArea {
             fallback: view.footer,
             line: status_line,
@@ -3876,6 +3892,7 @@ impl Renderer {
                 view.activity_progress_phase,
                 status,
                 frame_width,
+                usize::from(height).saturating_sub(expanded_plan_lines.len()),
             )
         };
         let composer_navigation_layout = frame.composer_layout.clone();
@@ -3887,7 +3904,8 @@ impl Renderer {
                 width,
                 total_width,
                 height.max(3),
-                view.plan_summary,
+                plan_summary,
+                expanded_plan_lines,
                 view.auto_collapse_plan_for_large_questions,
                 view.activity_phase,
                 view.plan_active,
@@ -4497,6 +4515,7 @@ impl Renderer {
         total_width: u16,
         height: u16,
         plan_summary: Option<&PlanSummary>,
+        expanded_plan_lines: Vec<PaintLine>,
         auto_collapse_plan_for_large_questions: bool,
         activity_phase: f32,
         plan_active: bool,
@@ -4517,25 +4536,7 @@ impl Renderer {
     ) -> Result<()> {
         let composer_navigation_layout = frame.composer_layout.clone();
         let rows = height as usize;
-        // 하위 에이전트를 보는 동안 메인 계획은 본문에도 패널에도 그리지 않는다.
-        let plan_summary = plan_summary.filter(|_| self.subagent_view_lines.is_none());
-        // The docked panel is where the plan lives while it is open, so the
-        // transcript keeps its own full height and draws no card of its own.
         let plan_in_panel = self.side_panel.is_some();
-        let expanded_plan_lines = plan_summary
-            .filter(|_| !plan_in_panel)
-            .map(|summary| {
-                fixed_plan_summary_lines(
-                    summary,
-                    width,
-                    activity_phase,
-                    plan_active,
-                    plan_shimmer_phase,
-                    plan_agent,
-                    rows / 2,
-                )
-            })
-            .unwrap_or_default();
         let expanded_plan_rows = expanded_plan_lines.len().min(rows.saturating_sub(1));
         let expanded_content_rows = rows.saturating_sub(expanded_plan_rows).max(1);
         let temporarily_collapsed = !plan_in_panel
@@ -6773,6 +6774,7 @@ fn split_pane_frame_scrolled(
             view.activity_progress_phase,
             status,
             content_width,
+            body_rows,
         )
     };
     if label.is_none() {
@@ -8567,6 +8569,7 @@ fn normal_frame(
         0.5,
         status,
         width,
+        usize::MAX,
     )
 }
 
@@ -8603,6 +8606,7 @@ fn normal_frame_with_expansion(
     activity_progress_phase: f32,
     status: StatusArea,
     width: u16,
+    height: usize,
 ) -> Frame {
     let mut lines = Vec::new();
     let mut welcome_rows = 0;
@@ -8756,12 +8760,22 @@ fn normal_frame_with_expansion(
         .as_ref()
         .and_then(|line| line.update_notice.clone())
         .filter(|_| !composer_hidden);
+    let subagent_rows = subagent_lines(subagents, width);
+    let artifact = artifact_line(artifacts, width);
     if status_line_painted {
-        lines.push(status_line_row(
+        // 입력칸과 그 아래의 다른 표시를 지키고 대화가 스크롤될 한 줄을 남긴다.
+        let reserved = lines.len() - dock_index
+            + usize::from(update_notice.is_some())
+            + usize::from(!subagents.is_empty() || !artifacts.is_empty())
+            + subagent_rows.len()
+            + usize::from(artifact.is_some())
+            + 1;
+        lines.extend(status_line_rows(
             status.line,
             &status.fallback,
             width,
             status.side_panel_open,
+            height.saturating_sub(reserved).max(1),
         ));
     }
     if let Some(notice) = update_notice {
@@ -8783,8 +8797,8 @@ fn normal_frame_with_expansion(
             lines.push(PaintLine::blank());
         }
     }
-    lines.extend(subagent_lines(subagents, width));
-    lines.extend(artifact_line(artifacts, width));
+    lines.extend(subagent_rows);
+    lines.extend(artifact);
 
     Frame {
         lines,
@@ -10415,8 +10429,20 @@ fn status_line_row(
     width: u16,
     side_panel_open: bool,
 ) -> PaintLine {
+    status_line_rows(status, fallback, width, side_panel_open, 1)
+        .pop()
+        .expect("one status row")
+}
+
+fn status_line_rows(
+    status: Option<StatusLineView>,
+    fallback: &str,
+    width: u16,
+    side_panel_open: bool,
+    max_rows: usize,
+) -> Vec<PaintLine> {
     let Some(status) = status else {
-        return PaintLine {
+        return vec![PaintLine {
             prefix: " ".to_owned(),
             prefix_tone: Tone::Muted,
             text: compact_right(fallback, width.saturating_sub(2) as usize),
@@ -10425,7 +10451,7 @@ fn status_line_row(
             tool_heading: None,
             pick: None,
             tail: Vec::new(),
-        };
+        }];
     };
 
     let has_effort = status
@@ -10511,9 +10537,6 @@ fn status_line_row(
         push_status_span_after(&mut spans, separator, "API", Tone::ResponseCompleted);
     }
     if let Some(context) = status.context.filter(|context| !context.is_empty()) {
-        // Keep the context marker so a narrow status row can preferentially
-        // remove it before the compact reset reading. It stays aligned with the
-        // ordinary status text colour.
         push_status_span(&mut spans, context, Tone::StatusText);
     }
     // The 5h window is dropped entirely when unknown rather than shown as a stub.
@@ -10562,24 +10585,10 @@ fn status_line_row(
     // columns to the right of the status line.
     let max_width = width.saturating_sub(3) as usize;
     let shortcut_hint = side_panel_shortcut_hint(side_panel_open);
-    let content_width = spans
-        .iter()
-        .map(|span| UnicodeWidthStr::width(span.text.as_str()))
-        .sum::<usize>();
+    let content_width = spans_width(&spans);
     let hint_width = UnicodeWidthStr::width(shortcut_hint);
-    // The hidden Windows console reserves two columns for arrows and the
-    // middle dot while DevezCode's xterm displays them in one. Leave that
-    // discrepancy as trailing room before right-aligning the hint; the output
-    // safety cut then removes blank cells instead of the end of `effort`.
-    let console_extra = spans
-        .iter()
-        .map(|span| {
-            console_width(span.text.as_str())
-                .saturating_sub(UnicodeWidthStr::width(span.text.as_str()))
-        })
-        .sum::<usize>()
-        + console_width(shortcut_hint).saturating_sub(hint_width);
-    let aligned_width = max_width.saturating_sub(console_extra);
+    let aligned_width =
+        max_width.saturating_sub(spans_console_extra(&spans) + text_console_extra(shortcut_hint));
     if !shortcut_hint.is_empty() && content_width + hint_width <= aligned_width {
         spans.push(PaintSpan {
             text: " ".repeat(aligned_width - content_width - hint_width),
@@ -10594,8 +10603,44 @@ fn status_line_row(
             bold: false,
         });
     }
-    trim_status_spans(&mut spans, max_width);
+    let mut rows = Vec::new();
+    while rows.len() + 1 < max_rows {
+        // 모델과 제공자처럼 색만 다른 조각은 함께 두고 항목 사이 구분자에서만 넘긴다.
+        let mut used = 0;
+        let mut separator = None;
+        let mut split = None;
+        for (index, span) in spans.iter().enumerate() {
+            if span.tone == Tone::StatusSeparator {
+                separator = Some(index);
+            }
+            used += console_width(&span.text).max(UnicodeWidthStr::width(span.text.as_str()));
+            if used > max_width && separator.is_some() {
+                split = separator;
+                break;
+            }
+        }
+        let Some(at) = split else { break };
+        let rest = spans.split_off(at + 1);
+        spans.pop();
+        let mut next_picks = picks.split_off(picks.partition_point(|(index, _)| *index < at));
+        for (index, _) in &mut next_picks {
+            *index -= at + 1;
+        }
+        rows.push(paint_status_row(spans, &picks, max_width));
+        spans = rest;
+        picks = next_picks;
+    }
+    rows.push(paint_status_row(spans, &picks, max_width));
+    rows
+}
 
+fn paint_status_row(
+    mut spans: Vec<PaintSpan>,
+    picks: &[(usize, Pick)],
+    max_width: usize,
+) -> PaintLine {
+    let available = max_width.saturating_sub(spans_console_extra(&spans));
+    trim_status_spans(&mut spans, available);
     let first = spans.first().cloned().unwrap_or(PaintSpan {
         text: String::new(),
         tone: Tone::Muted,
@@ -10611,7 +10656,7 @@ fn status_line_row(
         pick: None,
         tail: spans.into_iter().skip(1).collect(),
     }
-    .with_tight_picks(&picks)
+    .with_tight_picks(picks)
 }
 
 fn side_panel_divider(content_width: usize) -> PaintLine {
@@ -22432,6 +22477,7 @@ mod tests {
                     composer_mode: None,
                 },
                 80,
+                usize::MAX,
             )
         };
         let shows = |frame: &Frame, text: &str| {
@@ -22617,6 +22663,7 @@ mod tests {
                 composer_mode: None,
             },
             80,
+            usize::MAX,
         );
         let composer_index = frame.composer_index.expect("composer index");
         let subagent_index = frame
@@ -22677,6 +22724,7 @@ mod tests {
                 composer_mode: None,
             },
             80,
+            usize::MAX,
         );
         let activity = frame.activity_index.expect("activity row");
         assert!(painted(&frame.lines[activity]).contains("Completed (21s)"));
@@ -22717,6 +22765,7 @@ mod tests {
                     composer_mode: Some(test_mode("Full Access", ModeAccent::Danger, false)),
                 },
                 160,
+                usize::MAX,
             )
         };
         let find = |frame: &Frame, text: &str| {
@@ -22816,6 +22865,7 @@ mod tests {
                 composer_mode: None,
             },
             80,
+            usize::MAX,
         );
         let composer_index = frame.composer_index.expect("composer index");
         let artifact_index = frame
@@ -22962,6 +23012,7 @@ mod tests {
                 composer_mode: Some(super_vibe_mode("Full Access", ModeAccent::Danger, false)),
             },
             120,
+            usize::MAX,
         );
 
         assert!(frame.lines.iter().any(|line| painted(line).contains("Working")));
@@ -24080,6 +24131,7 @@ mod tests {
             0.5,
             status,
             width,
+            rows,
         );
         if !committed.is_empty() && renderer.response_collapse.is_none() {
             renderer.history_view_rows_anchor = None;
@@ -25541,6 +25593,7 @@ mod tests {
                 composer_mode: None,
             },
             70,
+            usize::MAX,
         );
         renderer.wrapped_width = 70;
         renderer.reusable_display_prefix = 0;
@@ -25552,6 +25605,7 @@ mod tests {
                 70,
                 height,
                 None,
+                Vec::new(),
                 false,
                 0.0,
                 false,
@@ -26154,6 +26208,29 @@ mod tests {
                 hint: None,
             })
             .collect();
+        let plan = PlanSummary {
+            explanation: None,
+            steps: (1..=3)
+                .map(|i| PlanStep {
+                    id: None,
+                    text: format!("Task {i}"),
+                    status: PlanStepStatus::Pending,
+                    started_at: None,
+                    elapsed: None,
+                })
+                .collect(),
+            expanded: true,
+            started_at: Instant::now(),
+            elapsed: None,
+        };
+        let plan = case.plan.then_some(&plan);
+        let plan_lines = plan
+            .map(|summary| {
+                fixed_plan_summary_lines(
+                    summary, 80, 0.0, false, None, AgentMode::Standard, usize::from(case.height) / 2,
+                )
+            })
+            .unwrap_or_default();
         let frame = normal_frame_with_expansion(
             Vec::new(),
             editor,
@@ -26183,22 +26260,8 @@ mod tests {
                     .then(|| test_mode("Full Access", ModeAccent::Danger, false)),
             },
             80,
+            usize::from(case.height).saturating_sub(plan_lines.len()),
         );
-        let plan = PlanSummary {
-            explanation: None,
-            steps: (1..=3)
-                .map(|i| PlanStep {
-                    id: None,
-                    text: format!("Task {i}"),
-                    status: PlanStepStatus::Pending,
-                    started_at: None,
-                    elapsed: None,
-                })
-                .collect(),
-            expanded: true,
-            started_at: Instant::now(),
-            elapsed: None,
-        };
         // The case's transcript stands in for wrapped history at this width.
         renderer.wrapped_width = 80;
         renderer.reusable_display_prefix = 0;
@@ -26209,7 +26272,8 @@ mod tests {
                 80,
                 80,
                 case.height,
-                case.plan.then_some(&plan),
+                plan,
+                plan_lines,
                 false,
                 0.0,
                 false,
@@ -27445,7 +27509,86 @@ mod tests {
     }
 
     #[test]
-    fn status_line_is_trimmed_to_terminal_width() {
+    fn status_line_wraps_whole_fields_and_moves_their_click_targets() {
+        with_devezcode_xterm_widths(|| {
+            let editor = Editor::default();
+            let history = transcript_rows(40, "message");
+            let plan = PlanSummary {
+                explanation: None,
+                steps: Vec::new(),
+                expanded: false,
+                started_at: Instant::now(),
+                elapsed: None,
+            };
+            let status_view = |tasks: Option<&str>| {
+                let mut view = split_test_view(&editor);
+                view.footer.clear();
+                view.status_line = Some(StatusLineView {
+                    agent: AgentMode::Standard,
+                    shell_mode: false,
+                    model: Some("GPT-6.3 Astra".to_owned()),
+                    effort: Some("high".to_owned()),
+                    fast: true,
+                    api: false,
+                    ultracode: false,
+                    context: Some("ctx: 61k/828k (7%)".to_owned()),
+                    five_hour_percent: None,
+                    five_hour_remaining: None,
+                    weekly_percent: Some(37),
+                    notice: None,
+                    update_notice: None,
+                    background_tasks: tasks.map(str::to_owned),
+                    background_tasks_selected: false,
+                });
+                view
+            };
+            let render = |width, height, tasks| {
+                split_pane_frame(&history, status_view(tasks), width, height, None, true, &HashSet::new())
+            };
+            let wide = render(110, 20, None);
+            let phone = render(69, 20, None);
+            assert_eq!(
+                painted(&phone.lines[18]),
+                " Builder | GPT-6.3 Astra · high · Fast | ctx: 61k/828k (7%)"
+            );
+            assert_eq!(painted(&phone.lines[19]), " week: 37%");
+            assert_eq!(pick_on(&phone.lines[18], "Fast"), Some(Pick::FastMode));
+            assert!(phone.lines[19].pick.is_none());
+            assert_eq!(phone.cursor_line + 1, wide.cursor_line);
+            assert_eq!(phone.view_rows + 1, wide.view_rows);
+            let tasks = render(69, 20, Some("2 shells"));
+            assert_eq!(painted(&tasks.lines[19]), " week: 37% | 2 shells");
+            assert_eq!(pick_on(&tasks.lines[19], "2 shells"), Some(Pick::BackgroundTasks));
+            let short = render(69, 6, None);
+            assert!(short.view_rows > 0);
+            assert!(painted(short.lines.last().unwrap()).ends_with("..."));
+
+            let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+            renderer.scroll_rows_export = true;
+            renderer.set_terminal_size((69, 20));
+            renderer.render(&history, status_view(Some("2 shells"))).unwrap();
+            assert_eq!(renderer.pick_at(13, 19), Some(Pick::BackgroundTasks));
+            // 맨 아래에서는 마지막 빈 줄과 입력칸 위 여백을 합치므로 스크롤할 때의 높이로 비교한다.
+            let (_, bottom_rows, _, scroll_rows, extra, _) = renderer.rows_export.as_ref().unwrap().geometry;
+            assert_eq!(scroll_rows, phone.view_rows);
+            assert_eq!(bottom_rows, scroll_rows + extra);
+            renderer.scroll_to_row(5);
+            renderer.render(&[], status_view(Some("2 shells"))).unwrap();
+            let (start, visible, ..) = renderer.rows_export.as_ref().unwrap().geometry;
+            assert_eq!((start, visible), (5, scroll_rows));
+            assert_eq!(renderer.pick_at(13, 19), Some(Pick::BackgroundTasks));
+            renderer.scroll_to_bottom();
+            renderer.set_terminal_size((69, 8));
+            let mut view = status_view(None);
+            view.plan_summary = Some(&plan);
+            renderer.render(&[], view).unwrap();
+            assert_eq!(renderer.rows_export.as_ref().unwrap().geometry.3, 1);
+            assert!(painted(&renderer.previous_lines[7]).ends_with("..."));
+        });
+    }
+
+    #[test]
+    fn status_line_is_trimmed_to_terminal_width_when_limited_to_one_row() {
         let line = status_line_row(
             Some(StatusLineView {
                 agent: AgentMode::Standard,
