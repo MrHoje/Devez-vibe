@@ -157,6 +157,7 @@ TUI를 띄우지 않고 실제 에이전트 동작을 확인할 때는 브리지
 - SDK에서도 워크플로는 `task_type: local_workflow` 작업 하나로만 온다. 백그라운드로 시작한 작업은 `background_tasks_changed` 스냅숏이 `task_started`보다 먼저 오고, `task_started`의 `tool_use_id`는 Workflow 도구 호출 id다. 스크립트 Monitor는 `kind: monitor`인 `local_bash` 작업이라 스냅숏 종류만으로는 Bash와 구분되지 않으므로, 묶인 도구 이름으로 Monitor 행을 가린다.
 - 스냅숏이 만든 `Workflow`·`Monitor` 행은 `task_started`로 그 도구 호출 id에 묶인다. 2026-10-12 이전 브리지는 Agent·Task·Bash가 아닌 도구 결과마다 그 id로 행을 지워, 접수 결과가 오자마자 행이 사라졌다. 스냅숏은 구성원이 바뀔 때만 다시 오므로 지워진 행은 돌아오지 않는다. 그런 도구의 결과는 백그라운드 행을 지우면 안 되고, 종료 통지와 다음 스냅숏만 행을 거둔다.
 - 행이 하나라도 남아 있으면 `host_children_busy`로 DevezCode 방 상태가 running이다. 그동안 DevezCode는 완료 카드·유휴 세션 자동 정지·외부 터미널 열기를 미루고 세션을 닫을 때 확인 창을 띄우며, dvz는 역할 전환을 막는다. 끝나지 않는 Monitor나 개발 서버 같은 백그라운드 명령도 같은 취급이며, 사용자가 멈출 때까지 남기는 것을 맞다고 정했다(2026-10-12).
+- 백그라운드 명령(작업 id `b…`)은 도는 동안 CLI를 idle로 둔다. 끝나면 행이 먼저 빠지고, CLI가 그 결과로 시작한 실행은 첫 프레임에서야 턴을 연다. 2026-12-15 DevezCode 완료 기록에서 같은 프롬프트 카드가 두 번 찍힌 dvz 방 5건이 모두 이 경우였고, 카드는 완료 통지 1초 뒤에 찍힌 뒤 스피너가 다시 돌았다. `claude/session/state`의 running이 행이 남아 있거나 마지막 행이 빠진 지 3초(`CHILD_RESULT_RUN_GRACE`) 안에 오면 `runtime_children`을 켜 CLI의 idle까지 바쁨을 유지한다. running이 그보다 늦게 오는 경우와 실제 앱 화면은 확인하지 않았다.
 - 유휴 상태의 행 스피너는 DevezCode에서만 부분 갱신으로 돈다. 외부 터미널은 한글 조합 미리보기를 스스로 그려 커서를 숨겼다 켤 때마다 지울 수 있어(실화면 미확인), 유휴 줄은 경과 초가 바뀔 때만 다시 그린다. 오버레이·측면 패널 계획·인라인 모드·BTW처럼 부분 갱신이 안 되는 화면에서는 `TickResult.spinner_only`가 매 tick 전체 다시 그리기로 넘어가는 것을 막는다.
 
 ## 자동 모드 검사 불가 승인

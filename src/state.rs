@@ -4001,6 +4001,9 @@ const CODEX_SUBAGENT_PROBE_FAILURE_LIMIT: u8 = 3;
 const CODEX_SUBAGENT_ITEM_LIMIT: usize = 400;
 /// 순정 Claude Code가 끝난 에이전트 줄을 목록에 남겨 두는 시간.
 const SUBAGENT_FINISHED_LINGER: Duration = Duration::from_secs(30);
+/// 마지막 하위 행이 빠진 뒤 Claude Code의 running을 그 행 결과의 실행으로 보는 시간. 실측에서
+/// 완료 통지와 실행 시작은 같은 초였고, DevezCode는 idle이 1.2초 이어지면 완료 카드를 낸다.
+const CHILD_RESULT_RUN_GRACE: Duration = Duration::from_secs(3);
 /// 작업 창 목록의 선택이 저절로 옆 명령으로 넘어간 뒤 x를 받지 않는 시간. 넘어간 선택을
 /// 보고 누르기에는 짧고, 그 전에 누른 키가 도착하기에는 충분하다.
 const TASK_LIST_MOVE_GUARD: Duration = Duration::from_millis(400);
@@ -4268,6 +4271,9 @@ pub struct AppState {
     /// runs on their results start only after the rows are gone, so the host
     /// waits for Claude Code's own idle instead of the turn's end.
     runtime_children: bool,
+    /// 마지막 하위 행이 빠진 시각. 백그라운드 명령은 도는 동안 Claude Code를 idle로 두므로,
+    /// 그 결과로 시작한 실행의 running은 행이 빠진 직후에야 온다.
+    children_ended_at: Option<Instant>,
     /// Idle rows spin between full frames only where dvz draws the IME preedit
     /// itself (DevezCode). An external terminal paints its own preedit and loses
     /// it whenever the cursor hides, so there idle rows wait for the next second.
@@ -4650,6 +4656,7 @@ impl AppState {
             last_running_task_activity: None,
             subagents_settled_at: None,
             runtime_children: false,
+            children_ended_at: None,
             idle_row_spinner: crate::devezcode::room_id().is_some(),
             command_selection: 0,
             spinner_frame: 0,
@@ -5744,6 +5751,7 @@ impl AppState {
         // end may never reach a screen that already moved on.
         if self.thread_id != thread_id {
             self.runtime_children = false;
+            self.children_ended_at = None;
             self.codex_shells.clear();
         }
         self.thread_id = thread_id;
@@ -8161,6 +8169,7 @@ impl AppState {
         self.subagent_view_blocks.clear();
         self.subagents_settled_at = None;
         self.runtime_children = false;
+        self.children_ended_at = None;
         self.busy = false;
         self.turn_id = None;
         self.pending_interrupt = false;
@@ -11209,7 +11218,15 @@ impl AppState {
                 self.claude_usage_limit_reset = params.get("resetsAt").and_then(Value::as_i64);
             }
             "claude/session/state" => {
-                self.runtime_children &= params.get("active") == Some(&json!(true));
+                // 백그라운드 명령이 끝나면 행이 먼저 빠지고, 그 결과로 시작한 실행은 첫 프레임에서야
+                // 턴을 연다. 그 사이 호스트가 idle을 읽어 완료 카드를 낸 뒤 다시 돌았으므로, 행이 있거나
+                // 막 빠졌을 때의 running은 그 행의 실행으로 보고 Claude Code의 idle까지 바쁨을 유지한다.
+                self.runtime_children = params.get("active") == Some(&json!(true))
+                    && (self.runtime_children
+                        || !self.subagents.is_empty()
+                        || self
+                            .children_ended_at
+                            .is_some_and(|at| at.elapsed() < CHILD_RESULT_RUN_GRACE));
             }
             "claude/peerResponse/ended" => {
                 if self.peer_response_mode.is_some()
@@ -11670,6 +11687,9 @@ impl AppState {
                         })
                     })
                     .collect();
+                if !before.is_empty() && self.subagents.is_empty() {
+                    self.children_ended_at = Some(Instant::now());
+                }
                 self.linger_finished_subagents(before);
                 self.runtime_children |=
                     params.get("runtimeActive") == Some(&json!(true)) && !self.subagents.is_empty();
@@ -26416,6 +26436,47 @@ mod tests {
         finish_child(&mut state);
         state.prepare_resume();
         assert!(!state.host_busy());
+    }
+
+    /// 2026-12-15 실측: 백그라운드 명령은 도는 동안 Claude Code를 idle로 두고, 끝나면 행이 빠진 뒤
+    /// 그 결과로 실행을 시작한다. 실행의 첫 프레임까지 idle이 1초 넘게 이어져 DevezCode가 완료
+    /// 카드를 낸 뒤 스피너가 다시 돌았다. running과 행 제거의 순서는 어느 쪽이어도 바쁨이 이어져야 한다.
+    #[test]
+    fn a_background_command_result_run_keeps_the_host_busy() {
+        let command = json!([{ "id": "bash_1", "name": "sleep 300", "backgroundTask": true }]);
+        let active = |on: bool| json!({ "active": on });
+        for running_first in [false, true] {
+            let mut state = test_state();
+            state.handle_notification("turn/started", &json!({ "turn": { "id": "main" } }));
+            state.handle_notification("claude/session/state", &active(true));
+            state.handle_notification(
+                "turn/subagents/updated",
+                &json!({ "subagents": command, "runtimeActive": true }),
+            );
+            state.handle_notification("turn/completed", &json!({ "turn": { "id": "main" } }));
+            state.handle_notification("claude/session/state", &active(false));
+            assert!(state.host_busy(), "명령 행이 남아 있음");
+
+            let ended = json!({ "subagents": [], "runtimeActive": false });
+            if running_first {
+                state.handle_notification("claude/session/state", &active(true));
+                state.handle_notification("turn/subagents/updated", &ended);
+            } else {
+                state.handle_notification("turn/subagents/updated", &ended);
+                state.handle_notification("claude/session/state", &active(true));
+            }
+            assert!(state.host_busy(), "결과 실행의 첫 프레임 전 (running 먼저: {running_first})");
+            state.handle_notification("turn/started", &json!({ "turn": { "id": "auto" } }));
+            state.handle_notification("turn/completed", &json!({ "turn": { "id": "auto" } }));
+            assert!(state.host_busy(), "Claude Code가 idle을 알리기 전");
+            state.handle_notification("claude/session/state", &active(false));
+            assert!(!state.host_busy());
+
+            // 오래전에 빠진 행은 행 없는 실행(/compact 등)을 바쁨으로 만들지 않는다.
+            state.children_ended_at = Instant::now().checked_sub(CHILD_RESULT_RUN_GRACE);
+            state.handle_notification("claude/session/state", &active(true));
+            assert!(!state.host_busy());
+        }
     }
 
     #[test]
