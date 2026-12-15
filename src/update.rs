@@ -23,14 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Claude Code가 비정상 종료되면 저장되지 않은 추가 질문도 함께 이어 가고, 이전 작업의 완료 알림으로 재개 요청이 끝나지 않습니다.",
-    "Claude 진행 문구에 `<rewritten_narration>` 같은 내부 태그가 보이거나, 다시 연 대화의 추가 입력에 DevezVibe 지침 블록이 보이던 문제를 고쳤습니다.",
+    "DevezCode에서 백그라운드 명령이 끝나 Claude가 그 결과로 작업을 이어갈 때, 완료 알림이 먼저 오고 스피너는 계속 돌던 문제를 고쳤습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "When Claude Code crashes, unsaved follow-up messages now carry over too, and a completion notice from an earlier task no longer ends the resumed request.",
-    "Fixed internal tags such as `<rewritten_narration>` appearing in Claude progress lines, and DevezVibe instruction blocks showing in follow-up inputs of a resumed conversation.",
+    "Fixed DevezCode posting a completion notice while the spinner kept running when Claude continued working on a finished background command's result.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
