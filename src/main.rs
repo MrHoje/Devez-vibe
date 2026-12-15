@@ -5945,6 +5945,9 @@ const KOREAN_RESPONSE_RULES: &str = concat!(
     "최우선 한국어 응답 규칙:\n",
     "- 사용자에게 보이는 모든 문장(진행, 도구 앞뒤 문장, 최종 답변)과 작업 목록, 계획, 하위 에이전트의 description과 prompt는 한국어로 쓴다. 기술 식별자, 고유명사로 굳은 제품과 기능 이름(Claude Code, Pull Request 등), 사용자가 인용한 문자열만 원문대로 둔다.\n",
     "- 문장의 첫 글자는 불릿과 번호를 빼고 한글 음절로 쓰며, 영어 문장을 섞지 않는다.\n",
+    // 1.11.63에서 이 줄을 뺀 뒤 영어 도구 결과를 영어로 판정한 답이 늘었고, 긴 세션은
+    // 다음 턴들이 그 영어 답을 따라 썼다.
+    "- 도구 결과나 오류, 앞선 답변이 영어여도 판정과 요약은 한국어로 쓰고, 보내기 전에 기술 식별자가 아닌 영어 문장을 한국어로 바꾼다.\n",
     "- 변경을 마친 마지막 문장은 `~했습니다.`로 끝낸다.",
 );
 
@@ -9898,7 +9901,13 @@ b");
         };
         let korean = language(false);
         assert_eq!(korean, KOREAN_RESPONSE_RULES);
-        for rule in ["첫 글자", "한글 음절", "description과 prompt는 한국어로", "`~했습니다.`"] {
+        for rule in [
+            "첫 글자",
+            "한글 음절",
+            "description과 prompt는 한국어로",
+            "앞선 답변이 영어여도",
+            "`~했습니다.`",
+        ] {
             assert!(korean.contains(rule), "{rule}");
         }
         assert_eq!(language(true), NO_RESPONSE_LANGUAGE_RULE);
