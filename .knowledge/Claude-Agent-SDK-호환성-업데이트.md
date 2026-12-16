@@ -98,6 +98,16 @@ TUI를 띄우지 않고 실제 에이전트 동작을 확인할 때는 브리지
 
 - `session/fork`는 살아 있는 부모 세션의 `model`과 `effort`를 우선한다. 호출자가 넘긴 값은 부모가 브리지에 없을 때만 사용한다. 부모가 턴 사이에 모델이나 추론 수준을 바꾼 뒤 호출자의 시작 기본값이 남아 있어도 분기 세션은 부모의 현재 선택을 이어야 한다.
 
+## 응답 중 세션 분기
+
+2026-12-16에 Claude Code 2.1.347(SDK 0.3.346), Codex 0.177.4로 답변 출력 중과 명령 실행 중에 각각 분기해 확인했다.
+
+- 두 제공자 모두 질문, 끝난 답변 블록, 도구 호출과 결과만 사본에 넣고 출력 중이던 답변은 뺀다. 실행 중이던 도구는 양쪽 모두 중단된 호출로 남는다. 원본 턴은 끝까지 진행된다.
+- Codex `thread/fork`는 사본에 `turn_aborted`를 남겨 모델이 이전 턴이 끊긴 것을 안다. Claude `forkSession`은 표식이 없고 CLI가 `No response requested.`만 채워, 모델이 빠진 답변을 자기가 건너뛴 것으로 답했다. 그래서 브리지는 `session/fork` 때 부모 턴이 열려 있으면 `forkedMidTurn`을 세우고, 분기 세션의 첫 프롬프트 handoff 앞에 `FORKED_MID_TURN_TEXT`를 한 번 붙인다.
+- handoff가 없는 입력(`session/compact`의 `/compact`)은 명령이 글 맨 앞에 있어야 하므로 안내를 붙이지 않고 다음 프롬프트로 미룬다.
+- `/btw`는 응답 중 바로 분기하고 `/worktree`는 턴이 끝난 뒤 실행된다. 이 차이는 제공자와 무관하다.
+- DevezCode의 방 포크는 `session/fork`를 쓰지 않고 기록 파일을 복사한다. 마지막 턴이 끝나지 않았으면 복사본에 직접 표식을 붙인다(Claude는 `isMeta` 항목, Codex는 `turn_aborted`). 규칙은 DevezCode `.knowledge/에이전트추가규칙.md`의 세션 포크 절에 있다.
+
 ## 모델의 워크트리 이동
 
 - 모델이 `EnterWorktree`를 쓰면 SDK 세션의 작업 폴더만 바뀌고 DevezVibe의 `cwd`는 그대로다. 브리지가 `EnterWorktree`의 `worktreePath`, `ExitWorktree`의 `originalCwd`를 Codex와 같은 `thread/settings/updated`(`threadSettings.cwd`)로 보내고, 호스트는 이를 브랜치 표시 기준 폴더로만 쓴다. `cwd`를 바꾸면 재개·세션 목록·스킬 조회 기준까지 바뀌므로 표시에만 반영한다.

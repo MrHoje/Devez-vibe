@@ -4274,6 +4274,12 @@ const HANDOFF_HEADER = '<devez_provider_handoff chars="';
 const HANDOFF_SEPARATOR = '">\n';
 const HANDOFF_FOOTER = "\n</devez_provider_handoff>\n\n";
 
+// Codex marks a fork taken mid-turn as interrupted; Claude's copy just stops, and
+// the model then claims it skipped the rest.
+const FORKED_MID_TURN_TEXT = "The previous turn was still running in the original session when this conversation was forked from it. "
+  + "Its unfinished response is missing here because of the fork, not because you skipped it. "
+  + "That turn, and any command it was running, may continue in the original session, so do not resume it unless asked.";
+
 function prependHandoff(content, handoffContext) {
   if (!handoffContext) return content;
   const handoff = String(handoffContext);
@@ -4526,7 +4532,11 @@ async function runPrompt(session, params) {
         ? params.toolPolicy
         : null;
     }
-    let content = await inputContent(params.input, params.handoffContext);
+    // Without a handoff the input is a bare command such as /compact, which must
+    // stay at the start of the text; the notice waits for the next prompt.
+    const forkNotice = session.forkedMidTurn && params.handoffContext;
+    let content = await inputContent(params.input, forkNotice
+      ? `${FORKED_MID_TURN_TEXT}\n\n${params.handoffContext}` : params.handoffContext);
     // An automatic run may have opened a turn during the awaits above. Taking it
     // over left that turn without a completion; this prompt goes first after it.
     if (session.turn) {
@@ -4546,6 +4556,7 @@ async function runPrompt(session, params) {
       content = prependHandoff(recovered, context);
     }
     const uuid = pushUserInput(session, content);
+    if (forkNotice) session.forkedMidTurn = false;
     if (params.crashRestart) {
       session.turn.restartUuid = uuid;
       if (!recovery?.inputs.length) session.turn.sentInputs = [];
@@ -5461,6 +5472,7 @@ async function dispatch(method, params = {}) {
   }
   if (method === "session/fork") {
     const source = liveSessionId(params.sessionId);
+    const forkedMidTurn = Boolean(sessions.get(source)?.turn);
     const forked = await forkSession(source, { dir: await readableCwd(source, params.cwd) });
     const id = forked.sessionId || forked;
     // The live source is authoritative. A host can carry startup defaults while
@@ -5471,6 +5483,7 @@ async function dispatch(method, params = {}) {
       ...params,
       ...selection,
     }, id);
+    session.forkedMidTurn = forkedMidTurn;
     return {
       id,
       thread: { id, turns: [] },
@@ -7493,6 +7506,18 @@ async function runSelfTest() {
       await consumeMessage(steerSession, { ...failure, user_message_uuid: steerSession.turn.restartUuid });
       if (steerSession.turn || !steerNotices.some((notice) => notice.params?.turn?.error?.message === "test failure")) {
         throw new Error("Claude ignored the current restart failure");
+      }
+      // A fork taken mid-turn explains the cut-off once, never ahead of a bare command.
+      steerSession.forkedMidTurn = true;
+      const forkTexts = [];
+      for (const params of [{ ...send("/compact"), handoffContext: undefined }, send("first"), send("second")]) {
+        await startPrompt(params);
+        forkTexts.push(steerSession.queue.values.at(-1).message.content[0].text);
+        finishTurn(steerSession, null);
+      }
+      if (forkTexts.map((text) => text.includes(FORKED_MID_TURN_TEXT)).join() !== "false,true,false"
+        || forkTexts.map(stripHandoff).join() !== "/compact,first,second") {
+        throw new Error(`Claude mid-turn fork notice self-test failed: ${JSON.stringify(forkTexts)}`);
       }
     } finally {
       process.stdout.write = steerWrite;

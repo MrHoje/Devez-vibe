@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "상태줄 설정(`/statusline`) 맨 아래에서 자동 줄바꿈을 켜거나 끌 수 있습니다. 기본값은 켜짐입니다.",
+    "Claude가 답변하는 도중 `/btw`를 열어도, 아직 끝나지 않은 답변을 스스로 건너뛴 것으로 오해하지 않습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "You can turn automatic wrapping on or off at the bottom of the status line settings (`/statusline`). It is on by default.",
+    "Opening `/btw` while Claude is still answering no longer makes it think it skipped the unfinished answer.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
