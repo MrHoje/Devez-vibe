@@ -197,6 +197,18 @@ TUI를 띄우지 않고 실제 에이전트 동작을 확인할 때는 브리지
 
 ## 확인 기록
 
+### 2026-12-17 SDK 0.3.351(Claude Code 2.1.351) 상향, 브리지 코드 변경 없음, 1.11.84
+
+- 0.3.346에서 0.3.351까지 `sdk.d.ts` 차이는 API 재시도의 `usage_limit`, `get_task_output` 응답의 `task_id`, 되돌리기의 `skippedForFailedBackup`, `UserPromptSubmit` 훅 입력의 `attachments`, 관리 설정 `inferenceIdpOidc`와 `managedSettingsOverride` 추가, `registryPolicyFingerprint` 제거, 주석 변경이다. `sdk-tools.d.ts`는 `SendFeedback` 도구 제거와 Artifact 목록의 `search` 추가다. 브리지가 호출하거나 해석하는 항목은 없고 시작 실패 사유도 늘지 않았다.
+- `usage_limit`는 CLI가 한도 초기화를 스스로 기다릴 때만 온다. 번들에는 `CLAUDE_CODE_RETRY_WATCHDOG_*` 환경 변수로만 보이고 브리지는 이를 켜지 않으므로, 한도 자동 재개는 브리지의 기존 방식이 맡는다(문자열 확인, 실제 한도 상황은 미확인).
+- 2.1.347부터 SDK 앱에서는 `$`나 괄호가 든 읽기 전용 Bash 명령도 앱의 허가나 허용 규칙이 필요하다. 브리지는 자동 모드로 고정되어 분류기가 판단하므로 승인 카드가 새로 생기지 않는다.
+- 2.1.347의 "자동 모드가 막은 작업 허용 요청"은 권한 요청의 `non_blocking`으로 표시된다. 브리지와 같은 옵션의 SDK 세션에서 시험용 차단 규칙으로 막아 본 결과, 턴이 끝난 뒤 약 54초 동안 `canUseTool` 호출이 없었다. 기존처럼 거절 알림만 나온다.
+- CLI 안에서 바뀐 기본값: 동시 하위 에이전트 한도 20에서 64(메모리 4GB 이하는 32), 긴 `sleep` 명령 허용 후 백그라운드 전환, 사용자 조작 없는 자동 실행이 8번 이어지면 다음 프롬프트 제안 감소, `CLAUDE_CONFIG_DIR`을 정한 환경에서 `~/.claude` 지침 미적용.
+- 함께 들어온 수정: 충돌 뒤 재개한 세션이 이미 실행했을 수 있는 명령을 다시 실행하던 문제, `forkSession()` 사본이 긴 메시지 앞의 대화를 잃던 문제. 두 경로 모두 브리지가 쓴다.
+- 2.1.347에서 2.1.351까지 Anthropic API 신모델은 없고, 브리지로 조회한 실제 모델 목록 12개도 이전과 같다. 공식 요금표의 Fable 5.2, Opus 5.5, Sonnet 5.5 단가는 단가 표와 같다(검색 결과로 확인).
+- 설치된 `claude`도 2.1.351로 올려 번들과 같다.
+- 검증: 브리지 자체 검사, Rust 전체 1,792개 통과와 38개 기본 제외, 실제 `live_claude_auto_permission_mode`와 `live_claude_released_session_restores_saved_turn` 통과.
+
 ### 2026-12-13 SDK 0.3.346(Claude Code 2.1.346) 상향 — 미배포
 
 - 0.3.337→0.3.346 `sdk.d.ts` 차이: `settingsDelivery`(`argv`/`initialize`), `askWhenAutoModeCannotCheck`와 권한 요청의 `autoModeUnchecked`, 거절 사유 `nobody_to_ask`, `TerminalReason`의 `five_hour_line_reached`, 훅 입력 `model`과 `context_window`, `update_settings`의 `projectConfig`, 초기화 응답 `resumes_deferred_tool`과 `settings_applied` 추가와 주석 변경이다. `sdk-tools.d.ts`는 `ClaudeDesign` 도구 제거와 Bash, Monitor 입력 `allowed_domains`, Read 출력 `notText` 추가다. 브리지는 제거된 도구, 종료 사유, 새 결과 필드를 해석하지 않는다.

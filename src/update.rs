@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Claude가 답변하는 도중 `/btw`를 열어도, 아직 끝나지 않은 답변을 스스로 건너뛴 것으로 오해하지 않습니다.",
+    "Claude Code 2.1.351을 적용하고 Codex 0.178.0 호환을 확인했습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Opening `/btw` while Claude is still answering no longer makes it think it skipped the unfinished answer.",
+    "Updated to Claude Code 2.1.351 and confirmed compatibility with Codex 0.178.0.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

@@ -107,6 +107,7 @@ import type { GetConversationSummaryParams } from "./GetConversationSummaryParam
 import type { GitDiffToRemoteParams } from "./GitDiffToRemoteParams";
 import type { InitializeParams } from "./InitializeParams";
 import type { RequestId } from "./RequestId";
+import type { AccountSessionsAddParams } from "./v2/AccountSessionsAddParams";
 import type { AccountSessionsListParams } from "./v2/AccountSessionsListParams";
 import type { AccountSessionsSwitchParams } from "./v2/AccountSessionsSwitchParams";
 import type { AccountVoiceSettingsReadParams } from "./v2/AccountVoiceSettingsReadParams";
@@ -226,6 +227,7 @@ import type { ThreadGoalClearParams } from "./v2/ThreadGoalClearParams";
 import type { ThreadGoalGetParams } from "./v2/ThreadGoalGetParams";
 import type { ThreadGoalSetParams } from "./v2/ThreadGoalSetParams";
 import type { ThreadGuardianReviewParams } from "./v2/ThreadGuardianReviewParams";
+import type { ThreadImageReadParams } from "./v2/ThreadImageReadParams";
 import type { ThreadIncrementElicitationParams } from "./v2/ThreadIncrementElicitationParams";
 import type { ThreadInjectItemsParams } from "./v2/ThreadInjectItemsParams";
 import type { ThreadItemsListParams } from "./v2/ThreadItemsListParams";
@@ -287,7 +289,7 @@ import type { WindowsSandboxSetupStartParams } from "./v2/WindowsSandboxSetupSta
 /**
  * Request from the client to the server.
  */
-export type ClientRequest = { "method": "initialize", id: RequestId, params: InitializeParams, } | { "method": "server/diagnostics", id: RequestId, params: ServerDiagnosticsParams, } | { "method": "userVerification/status", id: RequestId, params: UserVerificationStatusParams, } | { "method": "userVerification/enroll", id: RequestId, params: UserVerificationEnrollParams, } | { "method": "userVerification/delete", id: RequestId, params: UserVerificationDeleteParams, } | { "method": "userVerification/verify", id: RequestId, params: UserVerificationVerifyParams, } | { "method": "userVerification/cancel", id: RequestId, params: UserVerificationCancelParams, } | { "method": "thread/start", id: RequestId, params: ThreadStartParams, } | { "method": "thread/resume", id: RequestId, params: ThreadResumeParams, } | { "method": "thread/fork", id: RequestId, params: ThreadForkParams, } | { "method": "thread/sample", id: RequestId, params: ThreadSampleParams, } | { "method": "thread/sample/cancel", id: RequestId, params: ThreadSampleCancelParams, } | { "method": "thread/archive", id: RequestId, params: ThreadArchiveParams, } | { "method": "thread/delete", id: RequestId, params: ThreadDeleteParams, } | { "method": "thread/unsubscribe", id: RequestId, params: ThreadUnsubscribeParams, } | { "method": "thread/increment_elicitation", id: RequestId, params: ThreadIncrementElicitationParams, } | { "method": "thread/decrement_elicitation", id: RequestId, params: ThreadDecrementElicitationParams, } | { "method": "thread/name/set", id: RequestId, params: ThreadSetNameParams, } | { "method": "thread/prediction/request", id: RequestId, params: ThreadPredictionRequestParams, } | { "method": "thread/goal/set", id: RequestId, params: ThreadGoalSetParams, } | { "method": "thread/goal/get", id: RequestId, params: ThreadGoalGetParams, } | { "method": "thread/goal/clear", id: RequestId, params: ThreadGoalClearParams, } | { "method": "thread/queue/add", id: RequestId, params: ThreadQueueAddParams, } | { "method": "thread/queue/list", id: RequestId, params: ThreadQueueListParams, } | { "method": "thread/queue/update", id: RequestId, params: ThreadQueueUpdateParams, } | { "method": "thread/queue/delete", id: RequestId, params: ThreadQueueDeleteParams, } | { "method": "thread/queue/reorder", id: RequestId, params: ThreadQueueReorderParams, } | { "method": "thread/queue/start", id: RequestId, params: ThreadQueueStartParams, } | { "method": "thread/metadata/update", id: RequestId, params: ThreadMetadataUpdateParams, } | { "method": "thread/attachment/add", id: RequestId, params: ThreadAttachmentAddParams, } | { "method": "thread/attachment/list", id: RequestId, params: ThreadAttachmentListParams, } | { "method": "thread/attachmentOwner/list", id: RequestId, params: ThreadAttachmentOwnerListParams, } | { "method": "thread/attachment/remove", id: RequestId, params: ThreadAttachmentRemoveParams, } | { "method": "thread/section/move", id: RequestId, params: ThreadSectionMoveParams, } | { "method": "thread/environment/attach", id: RequestId, params: ThreadEnvironmentAttachParams, } | { "method": "thread/settings/update", id: RequestId, params: ThreadSettingsUpdateParams, } | { "method": "thread/memoryMode/set", id: RequestId, params: ThreadMemoryModeSetParams, } | { "method": "thread/memory/read", id: RequestId, params: ThreadMemoryReadParams, } | { "method": "memory/status", id: RequestId, params: MemoryStatusParams, } | { "method": "memory/reset", id: RequestId, params: undefined, } | { "method": "rollout/compress", id: RequestId, params: undefined, } | { "method": "thread/unarchive", id: RequestId, params: ThreadUnarchiveParams, } | { "method": "thread/compact/start", id: RequestId, params: ThreadCompactStartParams, } | { "method": "thread/shellCommand", id: RequestId, params: ThreadShellCommandParams, } | { "method": "thread/approveGuardianDeniedAction", id: RequestId, params: ThreadApproveGuardianDeniedActionParams, } | { "method": "thread/backgroundTerminals/clean", id: RequestId, params: ThreadBackgroundTerminalsCleanParams, } | { "method": "thread/backgroundTerminals/list", id: RequestId, params: ThreadBackgroundTerminalsListParams, } | { "method": "thread/backgroundTerminals/terminate", id: RequestId, params: ThreadBackgroundTerminalsTerminateParams, } | { "method": "thread/revert", id: RequestId, params: ThreadRevertParams, } | { "method": "thread/list", id: RequestId, params: ThreadListParams, } | { "method": "project/list", id: RequestId, params: ProjectListParams, } | { "method": "project/read", id: RequestId, params: ProjectReadParams, } | { "method": "project/create", id: RequestId, params: ProjectCreateParams, } | { "method": "project/import", id: RequestId, params: ProjectImportParams, } | { "method": "project/update", id: RequestId, params: ProjectUpdateParams, } | { "method": "project/move", id: RequestId, params: ProjectMoveParams, } | { "method": "project/delete", id: RequestId, params: ProjectDeleteParams, } | { "method": "threadSection/list", id: RequestId, params: ThreadSectionListParams, } | { "method": "threadSection/create", id: RequestId, params: ThreadSectionCreateParams, } | { "method": "threadSection/update", id: RequestId, params: ThreadSectionUpdateParams, } | { "method": "threadSection/delete", id: RequestId, params: ThreadSectionDeleteParams, } | { "method": "thread/search", id: RequestId, params: ThreadSearchParams, } | { "method": "thread/search/stream", id: RequestId, params: ThreadSearchParams, } | { "method": "thread/search/cancel", id: RequestId, params: ThreadSearchCancelParams, } | { "method": "thread/search/stream/cancel", id: RequestId, params: ThreadSearchCancelParams, } | { "method": "thread/searchOccurrences", id: RequestId, params: ThreadSearchOccurrencesParams, } | { "method": "thread/loaded/list", id: RequestId, params: ThreadLoadedListParams, } | { "method": "thread/read", id: RequestId, params: ThreadReadParams, } | { "method": "thread/readState/update", id: RequestId, params: ThreadReadStateUpdateParams, } | { "method": "thread/turns/list", id: RequestId, params: ThreadTurnsListParams, } | { "method": "thread/metadata/list", id: RequestId, params: ThreadMetadataListParams, } | { "method": "thread/items/list", id: RequestId, params: ThreadItemsListParams, } | { "method": "thread/items/read", id: RequestId, params: ThreadItemsReadParams, } | { "method": "thread/guardianReview", id: RequestId, params: ThreadGuardianReviewParams, } | { "method": "thread/inject_items", id: RequestId, params: ThreadInjectItemsParams, } | { "method": "thread/prepareApprovedPlan", id: RequestId, params: ThreadPrepareApprovedPlanParams, } | { "method": "skills/list", id: RequestId, params: SkillsListParams, } | { "method": "skills/extraRoots/set", id: RequestId, params: SkillsExtraRootsSetParams, } | { "method": "hooks/list", id: RequestId, params: HooksListParams, } | { "method": "marketplace/add", id: RequestId, params: MarketplaceAddParams, } | { "method": "marketplace/remove", id: RequestId, params: MarketplaceRemoveParams, } | { "method": "marketplace/upgrade", id: RequestId, params: MarketplaceUpgradeParams, } | { "method": "plugin/list", id: RequestId, params: PluginListParams, } | { "method": "plugin/search", id: RequestId, params: PluginSearchParams, } | { "method": "plugin/installed", id: RequestId, params: PluginInstalledParams, } | { "method": "plugin/reconcile", id: RequestId, params: PluginReconcileParams, } | { "method": "plugin/read", id: RequestId, params: PluginReadParams, } | { "method": "plugin/skill/read", id: RequestId, params: PluginSkillReadParams, } | { "method": "plugin/share/save", id: RequestId, params: PluginShareSaveParams, } | { "method": "plugin/share/updateTargets", id: RequestId, params: PluginShareUpdateTargetsParams, } | { "method": "plugin/share/list", id: RequestId, params: PluginShareListParams, } | { "method": "plugin/share/checkout", id: RequestId, params: PluginShareCheckoutParams, } | { "method": "plugin/share/delete", id: RequestId, params: PluginShareDeleteParams, } | { "method": "app/read", id: RequestId, params: AppsReadParams, } | { "method": "app/list", id: RequestId, params: AppsListParams, } | { "method": "app/installed", id: RequestId, params: AppsInstalledParams, } | { "method": "fs/readFile", id: RequestId, params: FsReadFileParams, } | { "method": "fs/writeFile", id: RequestId, params: FsWriteFileParams, } | { "method": "fs/createDirectory", id: RequestId, params: FsCreateDirectoryParams, } | { "method": "fs/createUniqueDirectory", id: RequestId, params: FsCreateUniqueDirectoryParams, } | { "method": "fs/getMetadata", id: RequestId, params: FsGetMetadataParams, } | { "method": "fs/readDirectory", id: RequestId, params: FsReadDirectoryParams, } | { "method": "fs/remove", id: RequestId, params: FsRemoveParams, } | { "method": "fs/copy", id: RequestId, params: FsCopyParams, } | { "method": "fs/watch", id: RequestId, params: FsWatchParams, } | { "method": "fs/unwatch", id: RequestId, params: FsUnwatchParams, } | { "method": "skills/config/write", id: RequestId, params: SkillsConfigWriteParams, } | { "method": "plugin/install", id: RequestId, params: PluginInstallParams, } | { "method": "plugin/uninstall", id: RequestId, params: PluginUninstallParams, } | { "method": "turn/start", id: RequestId, params: TurnStartParams, } | { "method": "turn/settings/update", id: RequestId, params: TurnSettingsUpdateParams, } | { "method": "turn/steer", id: RequestId, params: TurnSteerParams, } | { "method": "turn/interrupt", id: RequestId, params: TurnInterruptParams, } | { "method": "thread/realtime/start", id: RequestId, params: ThreadRealtimeStartParams, } | { "method": "thread/realtime/appendAudio", id: RequestId, params: ThreadRealtimeAppendAudioParams, } | { "method": "thread/realtime/appendText", id: RequestId, params: ThreadRealtimeAppendTextParams, } | { "method": "thread/realtime/appendSpeech", id: RequestId, params: ThreadRealtimeAppendSpeechParams, } | { "method": "thread/realtime/stop", id: RequestId, params: ThreadRealtimeStopParams, } | { "method": "thread/timeline/list", id: RequestId, params: ThreadTimelineListParams, } | { "method": "thread/realtime/list", id: RequestId, params: ThreadRealtimeListParams, } | { "method": "thread/realtime/listVoices", id: RequestId, params: ThreadRealtimeListVoicesParams, } | { "method": "review/start", id: RequestId, params: ReviewStartParams, } | { "method": "model/list", id: RequestId, params: ModelListParams, } | { "method": "account/gatewayOAuth/read", id: RequestId, params?: GatewayOAuthReadParams | null | undefined, } | { "method": "account/gatewayOAuth/login", id: RequestId, params?: GatewayOAuthLoginParams | null | undefined, } | { "method": "account/gatewayOAuth/cancel", id: RequestId, params: undefined, } | { "method": "modelProvider/list", id: RequestId, params: ModelProviderListParams, } | { "method": "modelProvider/config/write", id: RequestId, params: ModelProviderConfigWriteParams, } | { "method": "modelProvider/default/set", id: RequestId, params: ModelProviderDefaultSetParams, } | { "method": "modelProvider/capabilities/read", id: RequestId, params: ModelProviderCapabilitiesReadParams, } | { "method": "experimentalFeature/list", id: RequestId, params: ExperimentalFeatureListParams, } | { "method": "permissionProfile/list", id: RequestId, params: PermissionProfileListParams, } | { "method": "experimentalFeature/enablement/set", id: RequestId, params: ExperimentalFeatureEnablementSetParams, } | { "method": "remoteControl/enable", id: RequestId, params: RemoteControlEnableParams | null, } | { "method": "remoteControl/disable", id: RequestId, params: RemoteControlDisableParams | null, } | { "method": "remoteControl/status/read", id: RequestId, params: undefined, } | { "method": "remoteControl/pairing/start", id: RequestId, params: RemoteControlPairingStartParams, } | { "method": "remoteControl/pairing/status", id: RequestId, params: RemoteControlPairingStatusParams, } | { "method": "remoteControl/client/list", id: RequestId, params: RemoteControlClientsListParams, } | { "method": "remoteControl/client/revoke", id: RequestId, params: RemoteControlClientsRevokeParams, } | { "method": "collaborationMode/list", id: RequestId, params: CollaborationModeListParams, } | { "method": "mock/experimentalMethod", id: RequestId, params: MockExperimentalMethodParams, } | { "method": "environment/add", id: RequestId, params: EnvironmentAddParams, } | { "method": "environment/info", id: RequestId, params: EnvironmentInfoParams, } | { "method": "environment/status", id: RequestId, params: EnvironmentStatusParams, } | { "method": "mcpServer/oauth/login", id: RequestId, params: McpServerOauthLoginParams, } | { "method": "config/mcpServer/reload", id: RequestId, params: undefined, } | { "method": "mcpServerStatus/list", id: RequestId, params: ListMcpServerStatusParams, } | { "method": "mcpServer/resource/read", id: RequestId, params: McpResourceReadParams, } | { "method": "mcpServer/event/stream/start", id: RequestId, params: McpServerEventStreamStartParams, } | { "method": "mcpServer/event/stream/stop", id: RequestId, params: McpServerEventStreamStopParams, } | { "method": "mcpServer/tool/call", id: RequestId, params: McpServerToolCallParams, } | { "method": "windowsSandbox/setupStart", id: RequestId, params: WindowsSandboxSetupStartParams, } | { "method": "windowsSandbox/readiness", id: RequestId, params: undefined, } | { "method": "account/login/start", id: RequestId, params: LoginAccountParams, } | { "method": "account/bedrock/discover", id: RequestId, params: BedrockDiscoverParams, } | { "method": "account/bedrock/setup", id: RequestId, params: BedrockSetupParams, } | { "method": "account/gcp/setup", id: RequestId, params: GcpSetupParams, } | { "method": "account/bedrock/checkGovCloudRequirements", id: RequestId, params: BedrockCheckGovCloudRequirementsParams, } | { "method": "account/login/cancel", id: RequestId, params: CancelLoginAccountParams, } | { "method": "accountSession/list", id: RequestId, params: AccountSessionsListParams, } | { "method": "accountSession/switch", id: RequestId, params: AccountSessionsSwitchParams, } | { "method": "account/logout", id: RequestId, params: undefined, } | { "method": "account/securitySetup/read", id: RequestId, params: undefined, } | { "method": "account/rateLimits/read", id: RequestId, params?: GetAccountRateLimitsParams | undefined, } | { "method": "account/rateLimitResetCredit/consume", id: RequestId, params: ConsumeAccountRateLimitResetCreditParams, } | { "method": "account/usage/read", id: RequestId, params?: GetAccountTokenUsageParams | undefined, } | { "method": "account/voiceSettings/read", id: RequestId, params?: AccountVoiceSettingsReadParams, } | { "method": "account/voiceSettings/write", id: RequestId, params: AccountVoiceSettingsWriteParams, } | { "method": "account/workspaceMessages/read", id: RequestId, params: undefined, } | { "method": "account/sendAddCreditsNudgeEmail", id: RequestId, params: SendAddCreditsNudgeEmailParams, } | { "method": "feedback/upload", id: RequestId, params: FeedbackUploadParams, } | { "method": "feedback/save", id: RequestId, params: FeedbackSaveParams, } | { "method": "command/exec", id: RequestId, params: CommandExecParams, } | { "method": "command/exec/write", id: RequestId, params: CommandExecWriteParams, } | { "method": "command/exec/terminate", id: RequestId, params: CommandExecTerminateParams, } | { "method": "command/exec/resize", id: RequestId, params: CommandExecResizeParams, } | { "method": "process/spawn", id: RequestId, params: ProcessSpawnParams, } | { "method": "process/writeStdin", id: RequestId, params: ProcessWriteStdinParams, } | { "method": "process/kill", id: RequestId, params: ProcessKillParams, } | { "method": "process/resizePty", id: RequestId, params: ProcessResizePtyParams, } | { "method": "config/read", id: RequestId, params: ConfigReadParams, } | { "method": "externalAgentConfig/detect", id: RequestId, params: ExternalAgentConfigDetectParams, } | { "method": "externalAgentConfig/import", id: RequestId, params: ExternalAgentConfigImportParams, } | { "method": "externalAgentConfig/import/recordHistory", id: RequestId, params: ExternalAgentConfigImportHistoryRecordParams, } | { "method": "externalAgentConfig/import/readHistories", id: RequestId, params: undefined, } | { "method": "config/value/write", id: RequestId, params: ConfigValueWriteParams, } | { "method": "config/batchWrite", id: RequestId, params: ConfigBatchWriteParams, } | { "method": "configRequirements/read", id: RequestId, params: undefined, } | { "method": "account/read", id: RequestId, params: GetAccountParams, } | { "method": "getConversationSummary", id: RequestId, params: GetConversationSummaryParams, } | { "method": "gitDiffToRemote", id: RequestId, params: GitDiffToRemoteParams, } | { "method": "getAuthStatus", id: RequestId, params: GetAuthStatusParams, } | { "method": "fuzzyFileSearch", id: RequestId, params: FuzzyFileSearchParams, } | { "method": "fuzzyFileSearch/sessionStart", id: RequestId, params: FuzzyFileSearchSessionStartParams, } | { "method": "fuzzyFileSearch/sessionUpdate", id: RequestId, params: FuzzyFileSearchSessionUpdateParams, } | { "method": "fuzzyFileSearch/sessionStop", id: RequestId, params: FuzzyFileSearchSessionStopParams, };
+export type ClientRequest = { "method": "initialize", id: RequestId, params: InitializeParams, } | { "method": "server/diagnostics", id: RequestId, params: ServerDiagnosticsParams, } | { "method": "userVerification/status", id: RequestId, params: UserVerificationStatusParams, } | { "method": "userVerification/enroll", id: RequestId, params: UserVerificationEnrollParams, } | { "method": "userVerification/delete", id: RequestId, params: UserVerificationDeleteParams, } | { "method": "userVerification/verify", id: RequestId, params: UserVerificationVerifyParams, } | { "method": "userVerification/cancel", id: RequestId, params: UserVerificationCancelParams, } | { "method": "thread/start", id: RequestId, params: ThreadStartParams, } | { "method": "thread/resume", id: RequestId, params: ThreadResumeParams, } | { "method": "thread/fork", id: RequestId, params: ThreadForkParams, } | { "method": "thread/sample", id: RequestId, params: ThreadSampleParams, } | { "method": "thread/sample/cancel", id: RequestId, params: ThreadSampleCancelParams, } | { "method": "thread/archive", id: RequestId, params: ThreadArchiveParams, } | { "method": "thread/delete", id: RequestId, params: ThreadDeleteParams, } | { "method": "thread/unsubscribe", id: RequestId, params: ThreadUnsubscribeParams, } | { "method": "thread/increment_elicitation", id: RequestId, params: ThreadIncrementElicitationParams, } | { "method": "thread/decrement_elicitation", id: RequestId, params: ThreadDecrementElicitationParams, } | { "method": "thread/name/set", id: RequestId, params: ThreadSetNameParams, } | { "method": "thread/prediction/request", id: RequestId, params: ThreadPredictionRequestParams, } | { "method": "thread/goal/set", id: RequestId, params: ThreadGoalSetParams, } | { "method": "thread/goal/get", id: RequestId, params: ThreadGoalGetParams, } | { "method": "thread/goal/clear", id: RequestId, params: ThreadGoalClearParams, } | { "method": "thread/queue/add", id: RequestId, params: ThreadQueueAddParams, } | { "method": "thread/queue/list", id: RequestId, params: ThreadQueueListParams, } | { "method": "thread/queue/update", id: RequestId, params: ThreadQueueUpdateParams, } | { "method": "thread/queue/delete", id: RequestId, params: ThreadQueueDeleteParams, } | { "method": "thread/queue/reorder", id: RequestId, params: ThreadQueueReorderParams, } | { "method": "thread/queue/start", id: RequestId, params: ThreadQueueStartParams, } | { "method": "thread/metadata/update", id: RequestId, params: ThreadMetadataUpdateParams, } | { "method": "thread/attachment/add", id: RequestId, params: ThreadAttachmentAddParams, } | { "method": "thread/attachment/list", id: RequestId, params: ThreadAttachmentListParams, } | { "method": "thread/attachmentOwner/list", id: RequestId, params: ThreadAttachmentOwnerListParams, } | { "method": "thread/attachment/remove", id: RequestId, params: ThreadAttachmentRemoveParams, } | { "method": "thread/section/move", id: RequestId, params: ThreadSectionMoveParams, } | { "method": "thread/environment/attach", id: RequestId, params: ThreadEnvironmentAttachParams, } | { "method": "thread/settings/update", id: RequestId, params: ThreadSettingsUpdateParams, } | { "method": "thread/memoryMode/set", id: RequestId, params: ThreadMemoryModeSetParams, } | { "method": "thread/memory/read", id: RequestId, params: ThreadMemoryReadParams, } | { "method": "memory/status", id: RequestId, params: MemoryStatusParams, } | { "method": "memory/reset", id: RequestId, params: undefined, } | { "method": "rollout/compress", id: RequestId, params: undefined, } | { "method": "thread/unarchive", id: RequestId, params: ThreadUnarchiveParams, } | { "method": "thread/compact/start", id: RequestId, params: ThreadCompactStartParams, } | { "method": "thread/shellCommand", id: RequestId, params: ThreadShellCommandParams, } | { "method": "thread/approveGuardianDeniedAction", id: RequestId, params: ThreadApproveGuardianDeniedActionParams, } | { "method": "thread/backgroundTerminals/clean", id: RequestId, params: ThreadBackgroundTerminalsCleanParams, } | { "method": "thread/backgroundTerminals/list", id: RequestId, params: ThreadBackgroundTerminalsListParams, } | { "method": "thread/backgroundTerminals/terminate", id: RequestId, params: ThreadBackgroundTerminalsTerminateParams, } | { "method": "thread/revert", id: RequestId, params: ThreadRevertParams, } | { "method": "thread/list", id: RequestId, params: ThreadListParams, } | { "method": "project/list", id: RequestId, params: ProjectListParams, } | { "method": "project/read", id: RequestId, params: ProjectReadParams, } | { "method": "project/create", id: RequestId, params: ProjectCreateParams, } | { "method": "project/import", id: RequestId, params: ProjectImportParams, } | { "method": "project/update", id: RequestId, params: ProjectUpdateParams, } | { "method": "project/move", id: RequestId, params: ProjectMoveParams, } | { "method": "project/delete", id: RequestId, params: ProjectDeleteParams, } | { "method": "threadSection/list", id: RequestId, params: ThreadSectionListParams, } | { "method": "threadSection/create", id: RequestId, params: ThreadSectionCreateParams, } | { "method": "threadSection/update", id: RequestId, params: ThreadSectionUpdateParams, } | { "method": "threadSection/delete", id: RequestId, params: ThreadSectionDeleteParams, } | { "method": "thread/search", id: RequestId, params: ThreadSearchParams, } | { "method": "thread/search/stream", id: RequestId, params: ThreadSearchParams, } | { "method": "thread/search/cancel", id: RequestId, params: ThreadSearchCancelParams, } | { "method": "thread/search/stream/cancel", id: RequestId, params: ThreadSearchCancelParams, } | { "method": "thread/searchOccurrences", id: RequestId, params: ThreadSearchOccurrencesParams, } | { "method": "thread/loaded/list", id: RequestId, params: ThreadLoadedListParams, } | { "method": "thread/read", id: RequestId, params: ThreadReadParams, } | { "method": "thread/readState/update", id: RequestId, params: ThreadReadStateUpdateParams, } | { "method": "thread/turns/list", id: RequestId, params: ThreadTurnsListParams, } | { "method": "thread/metadata/list", id: RequestId, params: ThreadMetadataListParams, } | { "method": "thread/items/list", id: RequestId, params: ThreadItemsListParams, } | { "method": "thread/items/read", id: RequestId, params: ThreadItemsReadParams, } | { "method": "thread/images/read", id: RequestId, params: ThreadImageReadParams, } | { "method": "thread/guardianReview", id: RequestId, params: ThreadGuardianReviewParams, } | { "method": "thread/inject_items", id: RequestId, params: ThreadInjectItemsParams, } | { "method": "thread/prepareApprovedPlan", id: RequestId, params: ThreadPrepareApprovedPlanParams, } | { "method": "skills/list", id: RequestId, params: SkillsListParams, } | { "method": "skills/extraRoots/set", id: RequestId, params: SkillsExtraRootsSetParams, } | { "method": "hooks/list", id: RequestId, params: HooksListParams, } | { "method": "marketplace/add", id: RequestId, params: MarketplaceAddParams, } | { "method": "marketplace/remove", id: RequestId, params: MarketplaceRemoveParams, } | { "method": "marketplace/upgrade", id: RequestId, params: MarketplaceUpgradeParams, } | { "method": "plugin/list", id: RequestId, params: PluginListParams, } | { "method": "plugin/search", id: RequestId, params: PluginSearchParams, } | { "method": "plugin/installed", id: RequestId, params: PluginInstalledParams, } | { "method": "plugin/reconcile", id: RequestId, params: PluginReconcileParams, } | { "method": "plugin/read", id: RequestId, params: PluginReadParams, } | { "method": "plugin/skill/read", id: RequestId, params: PluginSkillReadParams, } | { "method": "plugin/share/save", id: RequestId, params: PluginShareSaveParams, } | { "method": "plugin/share/updateTargets", id: RequestId, params: PluginShareUpdateTargetsParams, } | { "method": "plugin/share/list", id: RequestId, params: PluginShareListParams, } | { "method": "plugin/share/checkout", id: RequestId, params: PluginShareCheckoutParams, } | { "method": "plugin/share/delete", id: RequestId, params: PluginShareDeleteParams, } | { "method": "app/read", id: RequestId, params: AppsReadParams, } | { "method": "app/list", id: RequestId, params: AppsListParams, } | { "method": "app/installed", id: RequestId, params: AppsInstalledParams, } | { "method": "fs/readFile", id: RequestId, params: FsReadFileParams, } | { "method": "fs/writeFile", id: RequestId, params: FsWriteFileParams, } | { "method": "fs/createDirectory", id: RequestId, params: FsCreateDirectoryParams, } | { "method": "fs/createUniqueDirectory", id: RequestId, params: FsCreateUniqueDirectoryParams, } | { "method": "fs/getMetadata", id: RequestId, params: FsGetMetadataParams, } | { "method": "fs/readDirectory", id: RequestId, params: FsReadDirectoryParams, } | { "method": "fs/remove", id: RequestId, params: FsRemoveParams, } | { "method": "fs/copy", id: RequestId, params: FsCopyParams, } | { "method": "fs/watch", id: RequestId, params: FsWatchParams, } | { "method": "fs/unwatch", id: RequestId, params: FsUnwatchParams, } | { "method": "skills/config/write", id: RequestId, params: SkillsConfigWriteParams, } | { "method": "plugin/install", id: RequestId, params: PluginInstallParams, } | { "method": "plugin/uninstall", id: RequestId, params: PluginUninstallParams, } | { "method": "turn/start", id: RequestId, params: TurnStartParams, } | { "method": "turn/settings/update", id: RequestId, params: TurnSettingsUpdateParams, } | { "method": "turn/steer", id: RequestId, params: TurnSteerParams, } | { "method": "turn/interrupt", id: RequestId, params: TurnInterruptParams, } | { "method": "thread/realtime/start", id: RequestId, params: ThreadRealtimeStartParams, } | { "method": "thread/realtime/appendAudio", id: RequestId, params: ThreadRealtimeAppendAudioParams, } | { "method": "thread/realtime/appendText", id: RequestId, params: ThreadRealtimeAppendTextParams, } | { "method": "thread/realtime/appendSpeech", id: RequestId, params: ThreadRealtimeAppendSpeechParams, } | { "method": "thread/realtime/stop", id: RequestId, params: ThreadRealtimeStopParams, } | { "method": "thread/timeline/list", id: RequestId, params: ThreadTimelineListParams, } | { "method": "thread/realtime/list", id: RequestId, params: ThreadRealtimeListParams, } | { "method": "thread/realtime/listVoices", id: RequestId, params: ThreadRealtimeListVoicesParams, } | { "method": "review/start", id: RequestId, params: ReviewStartParams, } | { "method": "model/list", id: RequestId, params: ModelListParams, } | { "method": "account/gatewayOAuth/read", id: RequestId, params?: GatewayOAuthReadParams | null | undefined, } | { "method": "account/gatewayOAuth/login", id: RequestId, params?: GatewayOAuthLoginParams | null | undefined, } | { "method": "account/gatewayOAuth/cancel", id: RequestId, params: undefined, } | { "method": "modelProvider/list", id: RequestId, params: ModelProviderListParams, } | { "method": "modelProvider/config/write", id: RequestId, params: ModelProviderConfigWriteParams, } | { "method": "modelProvider/default/set", id: RequestId, params: ModelProviderDefaultSetParams, } | { "method": "modelProvider/capabilities/read", id: RequestId, params: ModelProviderCapabilitiesReadParams, } | { "method": "experimentalFeature/list", id: RequestId, params: ExperimentalFeatureListParams, } | { "method": "permissionProfile/list", id: RequestId, params: PermissionProfileListParams, } | { "method": "experimentalFeature/enablement/set", id: RequestId, params: ExperimentalFeatureEnablementSetParams, } | { "method": "remoteControl/enable", id: RequestId, params: RemoteControlEnableParams | null, } | { "method": "remoteControl/disable", id: RequestId, params: RemoteControlDisableParams | null, } | { "method": "remoteControl/status/read", id: RequestId, params: undefined, } | { "method": "remoteControl/pairing/start", id: RequestId, params: RemoteControlPairingStartParams, } | { "method": "remoteControl/pairing/status", id: RequestId, params: RemoteControlPairingStatusParams, } | { "method": "remoteControl/client/list", id: RequestId, params: RemoteControlClientsListParams, } | { "method": "remoteControl/client/revoke", id: RequestId, params: RemoteControlClientsRevokeParams, } | { "method": "collaborationMode/list", id: RequestId, params: CollaborationModeListParams, } | { "method": "mock/experimentalMethod", id: RequestId, params: MockExperimentalMethodParams, } | { "method": "environment/add", id: RequestId, params: EnvironmentAddParams, } | { "method": "environment/info", id: RequestId, params: EnvironmentInfoParams, } | { "method": "environment/status", id: RequestId, params: EnvironmentStatusParams, } | { "method": "mcpServer/oauth/login", id: RequestId, params: McpServerOauthLoginParams, } | { "method": "config/mcpServer/reload", id: RequestId, params: undefined, } | { "method": "mcpServerStatus/list", id: RequestId, params: ListMcpServerStatusParams, } | { "method": "mcpServer/resource/read", id: RequestId, params: McpResourceReadParams, } | { "method": "mcpServer/event/stream/start", id: RequestId, params: McpServerEventStreamStartParams, } | { "method": "mcpServer/event/stream/stop", id: RequestId, params: McpServerEventStreamStopParams, } | { "method": "mcpServer/tool/call", id: RequestId, params: McpServerToolCallParams, } | { "method": "windowsSandbox/setupStart", id: RequestId, params: WindowsSandboxSetupStartParams, } | { "method": "windowsSandbox/readiness", id: RequestId, params: undefined, } | { "method": "account/login/start", id: RequestId, params: LoginAccountParams, } | { "method": "account/bedrock/discover", id: RequestId, params: BedrockDiscoverParams, } | { "method": "account/bedrock/setup", id: RequestId, params: BedrockSetupParams, } | { "method": "account/gcp/setup", id: RequestId, params: GcpSetupParams, } | { "method": "account/bedrock/checkGovCloudRequirements", id: RequestId, params: BedrockCheckGovCloudRequirementsParams, } | { "method": "account/login/cancel", id: RequestId, params: CancelLoginAccountParams, } | { "method": "accountSession/add", id: RequestId, params: AccountSessionsAddParams, } | { "method": "accountSession/list", id: RequestId, params: AccountSessionsListParams, } | { "method": "accountSession/switch", id: RequestId, params: AccountSessionsSwitchParams, } | { "method": "account/logout", id: RequestId, params: undefined, } | { "method": "account/securitySetup/read", id: RequestId, params: undefined, } | { "method": "account/rateLimits/read", id: RequestId, params?: GetAccountRateLimitsParams | undefined, } | { "method": "account/rateLimitResetCredit/consume", id: RequestId, params: ConsumeAccountRateLimitResetCreditParams, } | { "method": "account/usage/read", id: RequestId, params?: GetAccountTokenUsageParams | undefined, } | { "method": "account/voiceSettings/read", id: RequestId, params?: AccountVoiceSettingsReadParams, } | { "method": "account/voiceSettings/write", id: RequestId, params: AccountVoiceSettingsWriteParams, } | { "method": "account/workspaceMessages/read", id: RequestId, params: undefined, } | { "method": "account/sendAddCreditsNudgeEmail", id: RequestId, params: SendAddCreditsNudgeEmailParams, } | { "method": "feedback/upload", id: RequestId, params: FeedbackUploadParams, } | { "method": "feedback/save", id: RequestId, params: FeedbackSaveParams, } | { "method": "command/exec", id: RequestId, params: CommandExecParams, } | { "method": "command/exec/write", id: RequestId, params: CommandExecWriteParams, } | { "method": "command/exec/terminate", id: RequestId, params: CommandExecTerminateParams, } | { "method": "command/exec/resize", id: RequestId, params: CommandExecResizeParams, } | { "method": "process/spawn", id: RequestId, params: ProcessSpawnParams, } | { "method": "process/writeStdin", id: RequestId, params: ProcessWriteStdinParams, } | { "method": "process/kill", id: RequestId, params: ProcessKillParams, } | { "method": "process/resizePty", id: RequestId, params: ProcessResizePtyParams, } | { "method": "config/read", id: RequestId, params: ConfigReadParams, } | { "method": "externalAgentConfig/detect", id: RequestId, params: ExternalAgentConfigDetectParams, } | { "method": "externalAgentConfig/import", id: RequestId, params: ExternalAgentConfigImportParams, } | { "method": "externalAgentConfig/import/recordHistory", id: RequestId, params: ExternalAgentConfigImportHistoryRecordParams, } | { "method": "externalAgentConfig/import/readHistories", id: RequestId, params: undefined, } | { "method": "config/value/write", id: RequestId, params: ConfigValueWriteParams, } | { "method": "config/batchWrite", id: RequestId, params: ConfigBatchWriteParams, } | { "method": "configRequirements/read", id: RequestId, params: undefined, } | { "method": "account/read", id: RequestId, params: GetAccountParams, } | { "method": "getConversationSummary", id: RequestId, params: GetConversationSummaryParams, } | { "method": "gitDiffToRemote", id: RequestId, params: GitDiffToRemoteParams, } | { "method": "getAuthStatus", id: RequestId, params: GetAuthStatusParams, } | { "method": "fuzzyFileSearch", id: RequestId, params: FuzzyFileSearchParams, } | { "method": "fuzzyFileSearch/sessionStart", id: RequestId, params: FuzzyFileSearchSessionStartParams, } | { "method": "fuzzyFileSearch/sessionUpdate", id: RequestId, params: FuzzyFileSearchSessionUpdateParams, } | { "method": "fuzzyFileSearch/sessionStop", id: RequestId, params: FuzzyFileSearchSessionStopParams, };
 
 // CodexResponseHandoffMode.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
@@ -1631,7 +1633,7 @@ export type AccountSession = { sessionId: string, email: string | null, userId: 
 // This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
 import type { AccountSessionWorkspaceKind } from "./AccountSessionWorkspaceKind";
 
-export type AccountSessionWorkspace = { accountId: string, name: string | null, imageUrl: string | null, kind: AccountSessionWorkspaceKind | null, };
+export type AccountSessionWorkspace = { accountId: string, name: string | null, imageUrl: string | null, kind: AccountSessionWorkspaceKind | null, isDeactivated: boolean, isFedrampCompliantWorkspace: boolean, canAccessWithSession: boolean | null, };
 
 // v2/AccountSessionWorkspaceKind.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
@@ -1639,6 +1641,23 @@ export type AccountSessionWorkspace = { accountId: string, name: string | null, 
 // This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
 
 export type AccountSessionWorkspaceKind = "personal" | "workspace";
+
+// v2/AccountSessionsAddParams.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+
+export type AccountSessionsAddParams = { switchToAddedAccount?: boolean, };
+
+// v2/AccountSessionsAddResponse.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+
+/**
+ * A pending browser authorization that adds an independently managed ChatGPT login.
+ */
+export type AccountSessionsAddResponse = { loginId: string, authUrl: string, };
 
 // v2/AccountSessionsListParams.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
@@ -1653,7 +1672,11 @@ export type AccountSessionsListParams = { refreshWorkspaceMetadata?: boolean, };
 // This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
 import type { AccountSession } from "./AccountSession";
 
-export type AccountSessionsResponse = { activeSessionId: string | null, sessions: Array<AccountSession>, };
+export type AccountSessionsResponse = {
+/**
+ * Older servers only support selecting workspaces within the active login.
+ */
+supportsChatgptAccountSwitching: boolean, activeSessionId: string | null, sessions: Array<AccountSession>, };
 
 // v2/AccountSessionsSwitchParams.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
@@ -1662,7 +1685,7 @@ export type AccountSessionsResponse = { activeSessionId: string | null, sessions
 
 export type AccountSessionsSwitchParams = {
 /**
- * Opaque active-login identifier returned by accountSession/list.
+ * Opaque saved-login identifier returned by accountSession/list.
  */
 sessionId: string,
 /**
@@ -1680,7 +1703,11 @@ allowBrowserLogin?: boolean, };
 // This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
 import type { AccountSession } from "./AccountSession";
 
-export type AccountSessionsSwitchResponse = { activeSessionId: string | null, sessions: Array<AccountSession>, } | { loginId: string, authUrl: string, };
+export type AccountSessionsSwitchResponse = {
+/**
+ * Older servers only support selecting workspaces within the active login.
+ */
+supportsChatgptAccountSwitching: boolean, activeSessionId: string | null, sessions: Array<AccountSession>, } | { loginId: string, authUrl: string, };
 
 // v2/AccountTokenUsageDailyBucket.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
@@ -2274,6 +2301,28 @@ export type AutoReviewDecisionSource = "agent";
 
 export type AutoReviewRequirements = { requiredOnModels: Array<string> | null, ignoreRules: Array<string> | null, };
 
+// v2/AutomationDeleteStatus.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+
+export type AutomationDeleteStatus = "deleted" | "not_found";
+
+// v2/AutomationKind.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+
+export type AutomationKind = "cron" | "heartbeat";
+
+// v2/AutomationSnapshot.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { AutomationKind } from "./AutomationKind";
+
+export type AutomationSnapshot = { kind: AutomationKind, name: string, rrule: string, };
+
 // v2/AwsCredentialType.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
 
@@ -2390,6 +2439,20 @@ export type BlockReason = { "kind": "protection",
  */
 protectionType: string, } | { "kind": "cyber", trustedAccess?: boolean, };
 
+// v2/BrowserHistory.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+
+export type BrowserHistory = { provider: string, browser_id: string, };
+
+// v2/BrowserTab.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+
+export type BrowserTab = { id: number, title?: string, url?: string, faviconUrl?: string, };
+
 // v2/BrowserUseAccessApprovalLifetime.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
 
@@ -2438,6 +2501,16 @@ import type { BrowserUseExtensionRequirements } from "./BrowserUseExtensionRequi
 import type { BrowserUseOriginPolicy } from "./BrowserUseOriginPolicy";
 
 export type BrowserUseRequirements = { extension: BrowserUseExtensionRequirements | null, allowWebmcp: boolean | null, allowHistoryAccess: boolean | null, disableAutoReview: boolean | null, allowGlobalPersistentApproval: boolean | null, defaultOriginPolicy: BrowserUseOriginPolicy | null, origins: { [key in string]?: BrowserUseOriginPolicy } | null, };
+
+// v2/BrowserUseSurface.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { BrowserHistory } from "./BrowserHistory";
+import type { BrowserTab } from "./BrowserTab";
+import type { WebMcpCall } from "./WebMcpCall";
+
+export type BrowserUseSurface = { backend?: string, browserFamily?: string, extensionInstanceId?: string, browserId?: string, history?: BrowserHistory, sessionEnded?: boolean, openTabs?: Array<BrowserTab>, webMcpCalls?: Array<WebMcpCall>, };
 
 // v2/ByteRange.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
@@ -2533,7 +2606,7 @@ import type { NonSteerableTurnKind } from "./NonSteerableTurnKind";
  * When an upstream HTTP status is available (for example, from the Responses API or a provider),
  * it is forwarded in `httpStatusCode` on the relevant `codexErrorInfo` variant.
  */
-export type CodexErrorInfo = "contextWindowExceeded" | "sessionBudgetExceeded" | "usageLimitExceeded" | "apiKeySpendLimitExceeded" | "projectSpendLimitExceeded" | "organizationSpendLimitExceeded" | "rateLimitExceeded" | "flexUnavailable" | "serverOverloaded" | "modelNotFound" | "policyCapacityUnavailable" | "inferenceHookDenied" | "cyberPolicy" | "bioPolicy" | "misalignmentPolicyViolation" | "tooManyDenials" | { "httpConnectionFailed": { httpStatusCode: number | null, } } | { "responseStreamConnectionFailed": { httpStatusCode: number | null, } } | "internalServerError" | "unauthorized" | "badRequest" | "threadRollbackFailed" | "sandboxError" | { "responseStreamDisconnected": { httpStatusCode: number | null, } } | { "responseTooManyFailedAttempts": { httpStatusCode: number | null, } } | { "activeTurnNotSteerable": { turnKind: NonSteerableTurnKind, } } | "other" | string | { [key: string]: unknown };
+export type CodexErrorInfo = "contextWindowExceeded" | "sessionBudgetExceeded" | "usageLimitExceeded" | "apiKeySpendLimitExceeded" | "projectSpendLimitExceeded" | "organizationSpendLimitExceeded" | "gatewaySpendLimitExceeded" | "rateLimitExceeded" | "flexUnavailable" | "serverOverloaded" | "modelNotFound" | "policyCapacityUnavailable" | "inferenceHookDenied" | "cyberPolicy" | "bioPolicy" | "misalignmentPolicyViolation" | "tooManyDenials" | { "httpConnectionFailed": { httpStatusCode: number | null, } } | { "responseStreamConnectionFailed": { httpStatusCode: number | null, } } | "internalServerError" | "unauthorized" | "badRequest" | "threadRollbackFailed" | "sandboxError" | { "responseStreamDisconnected": { httpStatusCode: number | null, } } | { "responseTooManyFailedAttempts": { httpStatusCode: number | null, } } | { "activeTurnNotSteerable": { turnKind: NonSteerableTurnKind, } } | "other" | string | { [key: string]: unknown };
 
 // v2/CollabAgentState.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
@@ -3016,6 +3089,13 @@ export type CommandExecutionStatus = "inProgress" | "completed" | "failed" | "de
 
 export type CommandMigration = { name: string, };
 
+// v2/ComputerUseApp.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+
+export type ComputerUseApp = { "kind": "appId", appId: string, } | { "kind": "displayName", displayName: string, };
+
 // v2/ComputerUseConfig.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
 
@@ -3352,12 +3432,20 @@ import type { ConfiguredHookFailurePolicy } from "./ConfiguredHookFailurePolicy"
 
 export type ConfiguredHookHandler = { "type": "command", command: string, commandWindows: string | null, timeoutSec: bigint | null, async: boolean, statusMessage: string | null, onFailure: ConfiguredHookFailurePolicy | null,
 /**
+ * Request authoritative workspace roots in supported hook events.
+ */
+includeWorkspaceRoots?: boolean,
+/**
  * Approximate token threshold for spilling this hook's `additionalContext` to disk.
  * `null` uses 2,500 tokens; `0` disables spilling for this hook. The threshold is
  * evaluated against the original context; a spilled preview also includes recovery
  * metadata.
  */
 additionalContextLimit: number | null, } | { "type": "mcp_tool", server: string, tool: string, input: { [key in string]?: JsonValue }, timeoutSec: bigint | null, statusMessage: string | null, onFailure: ConfiguredHookFailurePolicy | null,
+/**
+ * Request authoritative workspace roots in supported hook events.
+ */
+includeWorkspaceRoots?: boolean,
 /**
  * Approximate token threshold for spilling plaintext `additionalContext` to disk.
  * Defaults to 2,500. For MCP hooks, `0` and values above 10,000
@@ -3467,6 +3555,15 @@ export type CyberAccessProgram = "standard" | "daybreakBlue" | "daybreakRed";
  * Server-resolved Daybreak availability for this caller and model.
  */
 export type DaybreakAvailability = "available" | "enrollmentRequired" | "unavailableForModel" | "default";
+
+// v2/DeferredImageInput.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { ImageDetail } from "../ImageDetail";
+import type { ThreadImageRef } from "./ThreadImageRef";
+
+export type DeferredImageInput = { "type": "image", imageRef: ThreadImageRef, detail: ImageDetail | null, };
 
 // v2/DeprecationNoticeNotification.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
@@ -8264,6 +8361,62 @@ import type { SubAgentSource } from "../SubAgentSource";
 
 export type SessionSource = "cli" | "vscode" | "exec" | "appServer" | { "custom": string } | { "subAgent": SubAgentSource } | "unknown";
 
+// v2/SiteAutomation.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+
+/**
+ * Display fields from a successfully created Sites schedule, in the original tool schema.
+ */
+export type SiteAutomation = { id: string, title: string, is_enabled: boolean, schedule: string, display_schedule?: string,
+/**
+ * Only the first upcoming run is displayed.
+ */
+next_run_times?: Array<string>, };
+
+// v2/SiteMcpConnection.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+
+/**
+ * Presence alone matters. Connection details stay on the source item.
+ */
+export type SiteMcpConnection = Record<string, never>;
+
+// v2/SitePublication.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { SiteMcpConnection } from "./SiteMcpConnection";
+
+export type SitePublication = { project_id?: string, id?: string, version_id?: string, type?: string, updated_at?: string, kind?: string, status?: string, slug?: string, title?: string, is_current?: boolean, is_async_publication?: boolean, has_mcp?: boolean | null, current_live_url?: string, current_preview_url?: string, deployment_url?: string, url?: string, error?: boolean, mcp_connection?: SiteMcpConnection, };
+
+// v2/SiteReceipt.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { SiteMcpConnection } from "./SiteMcpConnection";
+import type { SitePublication } from "./SitePublication";
+import type { SiteScheduleSuggestion } from "./SiteScheduleSuggestion";
+
+/**
+ * Sparse project and deployment fields retain the originating tool's snake_case names.
+ */
+export type SiteReceipt = { deployment?: SitePublication,
+/**
+ * Omission keeps the previous suggestion. Null clears it.
+ */
+schedule_suggestion?: SiteScheduleSuggestion | null, project_id?: string, id?: string, version_id?: string, type?: string, updated_at?: string, kind?: string, status?: string, slug?: string, title?: string, is_current?: boolean, is_async_publication?: boolean, has_mcp?: boolean | null, current_live_url?: string, current_preview_url?: string, deployment_url?: string, url?: string, error?: boolean, mcp_connection?: SiteMcpConnection, };
+
+// v2/SiteScheduleSuggestion.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+
+export type SiteScheduleSuggestion = { title: string, schedule: string | null, };
+
 // v2/SkillDependencies.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
 
@@ -9381,6 +9534,43 @@ usedRootEvidence?: boolean, callId: string, assessment: ThreadGuardianAssessment
 
 export type ThreadHistoryMode = "legacy" | "paginated";
 
+// v2/ThreadImageReadParams.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+
+export type ThreadImageReadParams = { threadId: string, turnId: string, itemId: string,
+/**
+ * Image position within user content. Generated images use zero.
+ */
+index: number,
+/**
+ * Identifies the expected image in this saved item.
+ */
+sourceKey?: string, };
+
+// v2/ThreadImageReadResponse.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+
+export type ThreadImageReadResponse = { url: string, } | { result: string, };
+
+// v2/ThreadImageRef.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+
+export type ThreadImageRef = { turnId: string, itemId: string,
+/**
+ * Position in the full user content array, or zero for a generated image.
+ */
+index: number, width: number | null, height: number | null,
+/**
+ * Client message ID and zero-based image attachment position, if available.
+ */
+sourceKey: string | null, };
+
 // v2/ThreadIncrementElicitationParams.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
 
@@ -9653,6 +9843,10 @@ import type { ThreadItemsListCursor } from "./ThreadItemsListCursor";
 
 export type ThreadItemsListParams = { threadId: string,
 /**
+ * Replace eligible inline images on this page with references. Defaults to false.
+ */
+deferImages?: boolean,
+/**
  * Optional turn id to filter by. When omitted, returns items across the thread.
  */
 turnId?: string | null,
@@ -9679,9 +9873,9 @@ deferOutput?: ThreadItemOutputDeferral | null, };
 // GENERATED CODE! DO NOT MODIFY BY HAND!
 
 // This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
-import type { ThreadItemEntry } from "./ThreadItemEntry";
+import type { ThreadListEntry } from "./ThreadListEntry";
 
-export type ThreadItemsListResponse = { data: Array<ThreadItemEntry>,
+export type ThreadItemsListResponse = { data: Array<ThreadListEntry>,
 /**
  * Opaque cursor to pass to the next call to continue after the last item.
  * if None, there are no more items to return.
@@ -9697,6 +9891,7 @@ backwardsCursor: string | null, };
 // GENERATED CODE! DO NOT MODIFY BY HAND!
 
 // This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { ThreadItemOutputDeferral } from "./ThreadItemOutputDeferral";
 
 /**
  * EXPERIMENTAL - retrieve a bounded set of persisted items from one turn.
@@ -9705,18 +9900,81 @@ export type ThreadItemsReadParams = { threadId: string, turnId: string,
 /**
  * Item IDs to retrieve. Supply 1 to 100 IDs.
  */
-itemIds: Array<string>, };
+itemIds: Array<string>,
+/**
+ * Replace eligible inline images with references. Defaults to false.
+ */
+deferImages?: boolean,
+/**
+ * Choose which saved outputs to omit. Leave unset to retrieve the full saved output.
+ */
+deferOutput?: ThreadItemOutputDeferral | null, };
 
 // v2/ThreadItemsReadResponse.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
 
 // This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
-import type { ThreadItemEntry } from "./ThreadItemEntry";
+import type { ThreadListEntry } from "./ThreadListEntry";
 
 /**
  * EXPERIMENTAL - persisted items returned in canonical stored order.
  */
-export type ThreadItemsReadResponse = { data: Array<ThreadItemEntry>, };
+export type ThreadItemsReadResponse = { data: Array<ThreadListEntry>, };
+
+// v2/ThreadListEntry.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { ThreadListItem } from "./ThreadListItem";
+
+export type ThreadListEntry = {
+/**
+ * Turn containing this item.
+ */
+turnId: string, item: ThreadListItem,
+/**
+ * The saved output was omitted. Fetch the complete item with `thread/items/read`.
+ */
+outputDeferred?: boolean,
+/**
+ * Unix timestamp (milliseconds) when the item started, if recorded by the producer.
+ */
+startedAtMs: number | null,
+/**
+ * Unix timestamp (milliseconds) when the item completed, if recorded by the producer.
+ */
+completedAtMs: number | null, };
+
+// v2/ThreadListInput.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { DeferredImageInput } from "./DeferredImageInput";
+import type { UserInput } from "./UserInput";
+
+export type ThreadListInput = UserInput | DeferredImageInput;
+
+// v2/ThreadListItem.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { AbsolutePathBuf } from "../AbsolutePathBuf";
+import type { ImageGenerationFailure } from "../ImageGenerationFailure";
+import type { ImageGenerationInputImage } from "../ImageGenerationInputImage";
+import type { JsonValue } from "../serde_json/JsonValue";
+import type { ThreadImageRef } from "./ThreadImageRef";
+import type { ThreadItem } from "./ThreadItem";
+import type { ThreadListInput } from "./ThreadListInput";
+
+export type ThreadListItem = ThreadItem | {
+/**
+ * Unix timestamp in milliseconds when the item started, if recorded.
+ */
+startedAtMs?: number | null,
+/**
+ * Unix timestamp in milliseconds when the item completed, if recorded.
+ */
+completedAtMs?: number | null, } & ({ "type": "userMessage", id: string, clientId: string | null, content: Array<ThreadListInput>, } | { "type": "imageGeneration", id: string, status: string, revisedPrompt: string | null, imageRef: ThreadImageRef, transparentBackground: boolean | null, failure: ImageGenerationFailure | null, savedPath?: AbsolutePathBuf, inputImages?: Array<ImageGenerationInputImage>, generationId: string | null, imageMetadata?: { [key in string]?: JsonValue }, });
 
 // v2/ThreadListParams.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
@@ -9849,6 +10107,60 @@ nextCursor: string | null,
  * at the start of the page timestamp so same-second updates are not skipped.
  */
 backwardsCursor: string | null, };
+
+// v2/ThreadListTurn.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { ThreadListItem } from "./ThreadListItem";
+import type { ThreadTurnMetadataPage } from "./ThreadTurnMetadataPage";
+import type { TurnError } from "./TurnError";
+import type { TurnItemsView } from "./TurnItemsView";
+import type { TurnStatus } from "./TurnStatus";
+
+export type ThreadListTurn = {
+/**
+ * First page of saved metadata, if available.
+ */
+metadata: ThreadTurnMetadataPage | null,
+/**
+ * Identifier for this turn. Codex-generated turn IDs are UUIDv7.
+ */
+id: string,
+/**
+ * Opaque identifier supplied by the caller when starting this turn, if any.
+ */
+clientTurnId: string | null,
+/**
+ * ID of the first turn in the chain of work that led to this turn.
+ * Pass this as `rootTurnId` when starting work on behalf of this turn.
+ * May be null in older history or a `review/start` response.
+ */
+rootTurnId: string | null,
+/**
+ * Thread items currently included in this turn payload.
+ */
+items: Array<ThreadListItem>,
+/**
+ * Describes how much of `items` has been loaded for this turn.
+ */
+itemsView: TurnItemsView, status: TurnStatus,
+/**
+ * Error associated with a failed or interrupted turn.
+ */
+error: TurnError | null,
+/**
+ * Unix timestamp (in seconds) when the turn started.
+ */
+startedAt: number | null,
+/**
+ * Unix timestamp (in seconds) when the turn completed.
+ */
+completedAt: number | null,
+/**
+ * Duration between turn start and completion in milliseconds, if known.
+ */
+durationMs: number | null, };
 
 // v2/ThreadLoadedListParams.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
@@ -10980,7 +11292,13 @@ turnsBackwardsCursor: string | null,
  * Pass this as `cursor` to `thread/items/list` with
  * `sortDirection: "desc"`. The first page includes the item identified by the cursor.
  */
-itemsBackwardsCursor: string | null, };
+itemsBackwardsCursor: string | null,
+/**
+ * Opaque revision of the thread's persisted items.
+ *
+ * See `thread/turns/list` for when you can reuse item pages across resume.
+ */
+itemsRevision?: string | null, };
 
 // v2/ThreadRevertParams.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
@@ -11929,6 +12247,33 @@ import type { ThreadTokenUsage } from "./ThreadTokenUsage";
 
 export type ThreadTokenUsageUpdatedNotification = { threadId: string, turnId: string, tokenUsage: ThreadTokenUsage, };
 
+// v2/ThreadTurnAgentActivity.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { CollabAgentStatus } from "./CollabAgentStatus";
+import type { CollabAgentTool } from "./CollabAgentTool";
+import type { CollabAgentToolCallStatus } from "./CollabAgentToolCallStatus";
+import type { SubAgentActivityKind } from "./SubAgentActivityKind";
+
+export type ThreadTurnAgentActivity = { "type": "lifecycle", kind: SubAgentActivityKind, agentThreadId: string, agentPath: string, model: string | null, } | { "type": "collaboration", tool: CollabAgentTool, status: CollabAgentToolCallStatus, senderThreadId: string, model: string | null,
+/**
+ * Bounded title input for each recipient. Null preserves the prior assignment unless deferred.
+ */
+assignmentPreview: string | null,
+/**
+ * The assignment changed. Read the source item to display its title.
+ */
+assignmentPreviewDeferred?: boolean, } | { "type": "participant", threadId: string, receiverIndex: number | null, status: CollabAgentStatus | null, };
+
+// v2/ThreadTurnMetadataAgent.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { ThreadTurnAgentActivity } from "./ThreadTurnAgentActivity";
+
+export type ThreadTurnMetadataAgent = { activity: ThreadTurnAgentActivity, };
+
 // v2/ThreadTurnMetadataAttachment.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
 
@@ -11936,6 +12281,70 @@ export type ThreadTokenUsageUpdatedNotification = { threadId: string, turnId: st
 import type { LegacyAppPathString } from "../LegacyAppPathString";
 
 export type ThreadTurnMetadataAttachment = { path: LegacyAppPathString, };
+
+// v2/ThreadTurnMetadataExternalResource.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { ThreadTurnMetadataResourceActivity } from "./ThreadTurnMetadataResourceActivity";
+
+export type ThreadTurnMetadataExternalResource = {
+/**
+ * Scoped to the call's provider.
+ */
+id: string, url: string, title?: string, mimeType?: string, activities: Array<ThreadTurnMetadataResourceActivity>, };
+
+// v2/ThreadTurnMetadataFileEdit.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { LegacyAppPathString } from "../LegacyAppPathString";
+
+/**
+ * One file in an original patch. Only the final occurrence carries net counts.
+ * Both counts are null for earlier occurrences and fully reverted edits.
+ */
+export type ThreadTurnMetadataFileEdit = { path: LegacyAppPathString, renamedTo: LegacyAppPathString | null, added: number | null, removed: number | null, };
+
+// v2/ThreadTurnMetadataGeneratedImage.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { ImageGenerationFailure } from "../ImageGenerationFailure";
+import type { LegacyAppPathString } from "../LegacyAppPathString";
+
+export type ThreadTurnMetadataGeneratedImage = { status: string, fileId: string | null, savedPath: LegacyAppPathString | null, hasPanoramaPrompt: boolean | null, failure: ImageGenerationFailure | null, transparentBackground: boolean | null, };
+
+// v2/ThreadTurnMetadataMcpToolCall.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { McpToolCallAppContext } from "./McpToolCallAppContext";
+import type { ThreadTurnMetadataExternalResource } from "./ThreadTurnMetadataExternalResource";
+import type { ThreadTurnProviderCredit } from "./ThreadTurnProviderCredit";
+import type { ThreadTurnToolCard } from "./ThreadTurnToolCard";
+
+export type ThreadTurnMetadataMcpToolCall = { server: string, tool: string, pluginId: string | null, appContext: McpToolCallAppContext | null,
+/**
+ * When absent, use the URI from appContext.
+ */
+resourceUri: string | null,
+/**
+ * Widgets and errors need the original item for display. Sources remain available.
+ */
+requiresFullItem?: boolean, card?: ThreadTurnToolCard,
+/**
+ * Null uses the tool's default attribution. An empty list explicitly suppresses it.
+ */
+providers: Array<ThreadTurnProviderCredit> | null,
+/**
+ * Use only declared resources when true, even if the declaration is empty.
+ */
+hasExplicitResourceActivities: boolean,
+/**
+ * Occurrences in source order, including repeated references to the same resource.
+ */
+resources: Array<ThreadTurnMetadataExternalResource>, };
 
 // v2/ThreadTurnMetadataPage.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
@@ -11956,15 +12365,28 @@ nextCursor: string | null, };
 // GENERATED CODE! DO NOT MODIFY BY HAND!
 
 // This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { LegacyAppPathString } from "../LegacyAppPathString";
+import type { ThreadTurnMetadataAgent } from "./ThreadTurnMetadataAgent";
 import type { ThreadTurnMetadataAttachment } from "./ThreadTurnMetadataAttachment";
+import type { ThreadTurnMetadataFileEdit } from "./ThreadTurnMetadataFileEdit";
+import type { ThreadTurnMetadataGeneratedImage } from "./ThreadTurnMetadataGeneratedImage";
+import type { ThreadTurnMetadataMcpToolCall } from "./ThreadTurnMetadataMcpToolCall";
 import type { ThreadTurnMetadataSteer } from "./ThreadTurnMetadataSteer";
 import type { ThreadTurnMetadataWebSearch } from "./ThreadTurnMetadataWebSearch";
+import type { ThreadTurnToolCard } from "./ThreadTurnToolCard";
 
-export type ThreadTurnMetadataRecord = { "type": "steer" } & ThreadTurnMetadataSteer | { "type": "steerInlineImage", contentIndex: number,
+export type ThreadTurnMetadataRecord = { "type": "fileEdits", cwd: LegacyAppPathString | null, files: Array<ThreadTurnMetadataFileEdit>, } | { "type": "toolCard", card: ThreadTurnToolCard, } | { "type": "mcpToolCall" } & ThreadTurnMetadataMcpToolCall | { "type": "agent" } & ThreadTurnMetadataAgent | { "type": "command" } | { "type": "reasoning" } | { "type": "commentary" } | { "type": "steer" } & ThreadTurnMetadataSteer | { "type": "steerInlineImage", contentIndex: number,
 /**
  * Original message ID supplied by the client, only at content index zero.
  */
-clientId?: string, } | { "type": "attachment" } & ThreadTurnMetadataAttachment | { "type": "webSearch" } & ThreadTurnMetadataWebSearch;
+clientId?: string, } | { "type": "attachment" } & ThreadTurnMetadataAttachment | { "type": "generatedImage" } & ThreadTurnMetadataGeneratedImage | { "type": "webSearch" } & ThreadTurnMetadataWebSearch;
+
+// v2/ThreadTurnMetadataResourceActivity.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+
+export type ThreadTurnMetadataResourceActivity = "read" | "created" | "updated";
 
 // v2/ThreadTurnMetadataSteer.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
@@ -11993,12 +12415,56 @@ export type ThreadTurnMetadataWebSearch = {
  */
 query: string | null, queries: Array<string>, viewedUrl: string | null, links: Array<ThreadTurnSearchLink>, };
 
+// v2/ThreadTurnProviderCredit.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { ThreadTurnProviderIcon } from "./ThreadTurnProviderIcon";
+
+export type ThreadTurnProviderCredit = { id: string, title: string, icons?: Array<ThreadTurnProviderIcon>, accessMode?: string, delayMinutes?: number, };
+
+// v2/ThreadTurnProviderIcon.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+
+export type ThreadTurnProviderIcon = { src: string, theme?: string, };
+
 // v2/ThreadTurnSearchLink.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
 
 // This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
 
 export type ThreadTurnSearchLink = { url: string, title: string | null, };
+
+// v2/ThreadTurnToolCard.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { AutomationDeleteStatus } from "./AutomationDeleteStatus";
+import type { AutomationSnapshot } from "./AutomationSnapshot";
+import type { SiteAutomation } from "./SiteAutomation";
+import type { SiteReceipt } from "./SiteReceipt";
+import type { ThreadTurnMetadataResourceActivity } from "./ThreadTurnMetadataResourceActivity";
+import type { ToolSurface } from "./ToolSurface";
+
+export type ThreadTurnToolCard = { "type": "page", pageId: string, title: string | null, activity: ThreadTurnMetadataResourceActivity, } | { "type": "drive", urls: Array<string>, title: string | null, mimeType: string | null, } | { "type": "siteSchedule", automation: SiteAutomation, } | { "type": "site",
+/**
+ * Project and deployment fields in the originating tool's schema.
+ */
+receipt: SiteReceipt,
+/**
+ * Argument fallback only. A result project ID belongs to the receipt.
+ */
+projectId?: string, } | { "type": "browserTool",
+/**
+ * Display fields from codex/toolSurface, with ordered WebMCP calls for this item.
+ */
+surface: ToolSurface | null, pageUrl: string | null, title: string | null, computerUseChrome: boolean, } | { "type": "environmentReview" } | { "type": "createdTask", kind: string, threadId: string | null, clientThreadId: string | null, hostId: string | null, target: string | null, } | { "type": "automationView", automationId: string, } | { "type": "automationDelete", automationId: string, status: AutomationDeleteStatus, snapshot: AutomationSnapshot | null, } | { "type": "environmentSetup", name: string, access: string, networkEnabled: boolean, success: boolean, repositories: Array<string>, secretNames: Array<string>,
+/**
+ * A missing domain list is distinct from an explicitly empty list.
+ */
+networkDomains: Array<string> | null, };
 
 // v2/ThreadTurnsListParams.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
@@ -12008,6 +12474,10 @@ import type { SortDirection } from "./SortDirection";
 import type { TurnItemsView } from "./TurnItemsView";
 
 export type ThreadTurnsListParams = { threadId: string,
+/**
+ * Replace inline images in paginated turn summaries with references. Defaults to false.
+ */
+deferImages?: boolean,
 /**
  * Opaque cursor to pass to the next call to continue after the last turn.
  */
@@ -12030,9 +12500,24 @@ itemsView?: TurnItemsView | null, };
 // GENERATED CODE! DO NOT MODIFY BY HAND!
 
 // This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
-import type { ThreadTurnsListTurn } from "./ThreadTurnsListTurn";
+import type { ThreadListTurn } from "./ThreadListTurn";
 
-export type ThreadTurnsListResponse = { data: Array<ThreadTurnsListTurn>,
+export type ThreadTurnsListResponse = { data: Array<ThreadListTurn>,
+/**
+ * Opaque revision of the thread's persisted items. Available on
+ * `notLoaded` pages and eligible local experimental `summary` pages.
+ *
+ * To reuse item pages across `thread/resume`, read this revision before
+ * fetching the items and again after both the item reads and resume finish.
+ * All three revisions, including the one returned by `thread/resume`,
+ * must be non-null and equal.
+ *
+ * The same check permits reusing completed turns' summary items and
+ * saved records. Finish metadata continuations before the last read.
+ * Use fresh turn headers and cursors, and reuse records only for turns
+ * that remain completed. Require the same ordered turn IDs and output options.
+ */
+itemsRevision?: string | null,
 /**
  * Opaque cursor to pass to the next call to continue after the last turn.
  * if None, there are no more turns to return.
@@ -12045,62 +12530,6 @@ nextCursor: string | null,
  * and catch updates to that turn.
  */
 backwardsCursor: string | null, };
-
-// v2/ThreadTurnsListTurn.ts
-// GENERATED CODE! DO NOT MODIFY BY HAND!
-
-// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
-import type { ThreadItem } from "./ThreadItem";
-import type { ThreadTurnMetadataPage } from "./ThreadTurnMetadataPage";
-import type { TurnError } from "./TurnError";
-import type { TurnItemsView } from "./TurnItemsView";
-import type { TurnStatus } from "./TurnStatus";
-
-export type ThreadTurnsListTurn = {
-/**
- * First page of metadata for this turn. Null means metadata is unavailable.
- * An empty page with no continuation means extraction found no records.
- * Continue via `thread/metadata/list` with this turn ID and the page's cursor.
- */
-metadata: ThreadTurnMetadataPage | null,
-/**
- * Identifier for this turn. Codex-generated turn IDs are UUIDv7.
- */
-id: string,
-/**
- * Opaque identifier supplied by the caller when starting this turn, if any.
- */
-clientTurnId: string | null,
-/**
- * ID of the first turn in the chain of work that led to this turn.
- * Pass this as `rootTurnId` when starting work on behalf of this turn.
- * May be null in older history or a `review/start` response.
- */
-rootTurnId: string | null,
-/**
- * Thread items currently included in this turn payload.
- */
-items: Array<ThreadItem>,
-/**
- * Describes how much of `items` has been loaded for this turn.
- */
-itemsView: TurnItemsView, status: TurnStatus,
-/**
- * Error associated with a failed or interrupted turn.
- */
-error: TurnError | null,
-/**
- * Unix timestamp (in seconds) when the turn started.
- */
-startedAt: number | null,
-/**
- * Unix timestamp (in seconds) when the turn completed.
- */
-completedAt: number | null,
-/**
- * Duration between turn start and completion in milliseconds, if known.
- */
-durationMs: number | null, };
 
 // v2/ThreadUnarchiveParams.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
@@ -12235,6 +12664,15 @@ import type { ToolRequestUserInputAnswer } from "./ToolRequestUserInputAnswer";
  * EXPERIMENTAL. Response payload mapping question ids to answers.
  */
 export type ToolRequestUserInputResponse = { answers: { [key in string]?: ToolRequestUserInputAnswer }, };
+
+// v2/ToolSurface.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { BrowserUseSurface } from "./BrowserUseSurface";
+import type { ComputerUseApp } from "./ComputerUseApp";
+
+export type ToolSurface = { "kind": "browserUse" } & BrowserUseSurface | { "kind": "computerUse", app: ComputerUseApp | null, };
 
 // v2/ToolsV2.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
@@ -12506,16 +12944,19 @@ rootTurnId?: string | null, toolOutput?: TurnToolOutput | null,
  * Optional metadata to enrich Codex's ResponsesAPI turn metadata.
  * Replaces unprotected client-provided entries when supplied; an empty map clears them.
  *
- * Entries are flattened into the JSON string sent as
- * `client_metadata["x-codex-turn-metadata"]` on ResponsesAPI HTTP and websocket requests.
+ * Ordinary entries are flattened into the JSON string sent as
+ * `client_metadata["x-codex-turn-metadata"]` on Responses API HTTP and WebSocket requests.
+ * Reserved keys such as `session_id`, `thread_id`, `turn_id`, and `window_id` cannot be overridden.
  *
- * They are not sent as top-level ResponsesAPI `client_metadata` keys, and reserved keys
- * such as `session_id`, `thread_id`, `turn_id`, and `window_id` cannot be overridden.
+ * `ws_request_header_oai_client_session` supplies client-session attribution when this request
+ * starts a turn. Core forwards it as a top-level `client_metadata` entry on eligible Responses
+ * API WebSocket requests. If both metadata maps supply the key, the patch value wins.
  */
 responsesapiClientMetadata?: { [key in string]?: string } | null,
 /**
  * Merge entries into the ResponsesAPI turn metadata without removing existing entries.
- * Applied after `responsesapiClientMetadata` if both are provided; reserved keys remain protected.
+ * Applied after `responsesapiClientMetadata` if both are provided.
+ * The same reserved-key rules and turn-start session attribution exception apply.
  */
 responsesapiClientMetadataPatch?: { [key in string]?: string } | null,
 /**
@@ -12912,6 +13353,21 @@ threadId: string | null,
  */
 message: string, };
 
+// v2/WebMcpCall.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+import type { WebMcpCallKind } from "./WebMcpCallKind";
+
+export type WebMcpCall = { kind: WebMcpCallKind, name: string, title?: string, sourceHostname?: string, hasDetails?: boolean, };
+
+// v2/WebMcpCallKind.ts
+// GENERATED CODE! DO NOT MODIFY BY HAND!
+
+// This file was generated by [ts-rs](https://github.com/Aleph-Alpha/ts-rs). Do not edit this file manually.
+
+export type WebMcpCallKind = "listTools" | "invokeTool";
+
 // v2/WebSearchAction.ts
 // GENERATED CODE! DO NOT MODIFY BY HAND!
 
@@ -13029,6 +13485,8 @@ export type { AccountSecuritySetupNotice } from "./AccountSecuritySetupNotice";
 export type { AccountSession } from "./AccountSession";
 export type { AccountSessionWorkspace } from "./AccountSessionWorkspace";
 export type { AccountSessionWorkspaceKind } from "./AccountSessionWorkspaceKind";
+export type { AccountSessionsAddParams } from "./AccountSessionsAddParams";
+export type { AccountSessionsAddResponse } from "./AccountSessionsAddResponse";
 export type { AccountSessionsListParams } from "./AccountSessionsListParams";
 export type { AccountSessionsResponse } from "./AccountSessionsResponse";
 export type { AccountSessionsSwitchParams } from "./AccountSessionsSwitchParams";
@@ -13090,6 +13548,9 @@ export type { AttestationGenerateResponse } from "./AttestationGenerateResponse"
 export type { AuthRecoveryNotification } from "./AuthRecoveryNotification";
 export type { AutoReviewDecisionSource } from "./AutoReviewDecisionSource";
 export type { AutoReviewRequirements } from "./AutoReviewRequirements";
+export type { AutomationDeleteStatus } from "./AutomationDeleteStatus";
+export type { AutomationKind } from "./AutomationKind";
+export type { AutomationSnapshot } from "./AutomationSnapshot";
 export type { AwsCredentialType } from "./AwsCredentialType";
 export type { BedrockAwsProfile } from "./BedrockAwsProfile";
 export type { BedrockCheckGovCloudRequirementsParams } from "./BedrockCheckGovCloudRequirementsParams";
@@ -13102,12 +13563,15 @@ export type { BedrockSettingsParams } from "./BedrockSettingsParams";
 export type { BedrockSetupParams } from "./BedrockSetupParams";
 export type { BedrockSetupResponse } from "./BedrockSetupResponse";
 export type { BlockReason } from "./BlockReason";
+export type { BrowserHistory } from "./BrowserHistory";
+export type { BrowserTab } from "./BrowserTab";
 export type { BrowserUseAccessApprovalLifetime } from "./BrowserUseAccessApprovalLifetime";
 export type { BrowserUseConfig } from "./BrowserUseConfig";
 export type { BrowserUseExtensionRequirements } from "./BrowserUseExtensionRequirements";
 export type { BrowserUseOriginPolicy } from "./BrowserUseOriginPolicy";
 export type { BrowserUseOriginPolicyConfig } from "./BrowserUseOriginPolicyConfig";
 export type { BrowserUseRequirements } from "./BrowserUseRequirements";
+export type { BrowserUseSurface } from "./BrowserUseSurface";
 export type { ByteRange } from "./ByteRange";
 export type { CancelLoginAccountParams } from "./CancelLoginAccountParams";
 export type { CancelLoginAccountResponse } from "./CancelLoginAccountResponse";
@@ -13145,6 +13609,7 @@ export type { CommandExecutionRequestApprovalResponse } from "./CommandExecution
 export type { CommandExecutionSource } from "./CommandExecutionSource";
 export type { CommandExecutionStatus } from "./CommandExecutionStatus";
 export type { CommandMigration } from "./CommandMigration";
+export type { ComputerUseApp } from "./ComputerUseApp";
 export type { ComputerUseConfig } from "./ComputerUseConfig";
 export type { ComputerUseMacosConfig } from "./ComputerUseMacosConfig";
 export type { ComputerUseMacosRequirements } from "./ComputerUseMacosRequirements";
@@ -13178,6 +13643,7 @@ export type { CreditsSnapshot } from "./CreditsSnapshot";
 export type { CustomGatewaySettingsParams } from "./CustomGatewaySettingsParams";
 export type { CyberAccessProgram } from "./CyberAccessProgram";
 export type { DaybreakAvailability } from "./DaybreakAvailability";
+export type { DeferredImageInput } from "./DeferredImageInput";
 export type { DeprecationNoticeNotification } from "./DeprecationNoticeNotification";
 export type { DesktopOnboardingEntrypoint } from "./DesktopOnboardingEntrypoint";
 export type { DynamicToolCallOutputContentItem } from "./DynamicToolCallOutputContentItem";
@@ -13598,6 +14064,11 @@ export type { ServerDiagnosticsResponse } from "./ServerDiagnosticsResponse";
 export type { ServerRequestResolvedNotification } from "./ServerRequestResolvedNotification";
 export type { SessionMigration } from "./SessionMigration";
 export type { SessionSource } from "./SessionSource";
+export type { SiteAutomation } from "./SiteAutomation";
+export type { SiteMcpConnection } from "./SiteMcpConnection";
+export type { SitePublication } from "./SitePublication";
+export type { SiteReceipt } from "./SiteReceipt";
+export type { SiteScheduleSuggestion } from "./SiteScheduleSuggestion";
 export type { SkillDependencies } from "./SkillDependencies";
 export type { SkillErrorInfo } from "./SkillErrorInfo";
 export type { SkillInterface } from "./SkillInterface";
@@ -13681,6 +14152,9 @@ export type { ThreadGuardianAssessment } from "./ThreadGuardianAssessment";
 export type { ThreadGuardianReviewParams } from "./ThreadGuardianReviewParams";
 export type { ThreadGuardianReviewResponse } from "./ThreadGuardianReviewResponse";
 export type { ThreadHistoryMode } from "./ThreadHistoryMode";
+export type { ThreadImageReadParams } from "./ThreadImageReadParams";
+export type { ThreadImageReadResponse } from "./ThreadImageReadResponse";
+export type { ThreadImageRef } from "./ThreadImageRef";
 export type { ThreadIncrementElicitationParams } from "./ThreadIncrementElicitationParams";
 export type { ThreadIncrementElicitationResponse } from "./ThreadIncrementElicitationResponse";
 export type { ThreadInjectItemsParams } from "./ThreadInjectItemsParams";
@@ -13694,8 +14168,12 @@ export type { ThreadItemsListParams } from "./ThreadItemsListParams";
 export type { ThreadItemsListResponse } from "./ThreadItemsListResponse";
 export type { ThreadItemsReadParams } from "./ThreadItemsReadParams";
 export type { ThreadItemsReadResponse } from "./ThreadItemsReadResponse";
+export type { ThreadListEntry } from "./ThreadListEntry";
+export type { ThreadListInput } from "./ThreadListInput";
+export type { ThreadListItem } from "./ThreadListItem";
 export type { ThreadListParams } from "./ThreadListParams";
 export type { ThreadListResponse } from "./ThreadListResponse";
+export type { ThreadListTurn } from "./ThreadListTurn";
 export type { ThreadLoadedListParams } from "./ThreadLoadedListParams";
 export type { ThreadLoadedListResponse } from "./ThreadLoadedListResponse";
 export type { ThreadMemoryModeSetParams } from "./ThreadMemoryModeSetParams";
@@ -13832,15 +14310,24 @@ export type { ThreadTimelineListParams } from "./ThreadTimelineListParams";
 export type { ThreadTimelineListResponse } from "./ThreadTimelineListResponse";
 export type { ThreadTokenUsage } from "./ThreadTokenUsage";
 export type { ThreadTokenUsageUpdatedNotification } from "./ThreadTokenUsageUpdatedNotification";
+export type { ThreadTurnAgentActivity } from "./ThreadTurnAgentActivity";
+export type { ThreadTurnMetadataAgent } from "./ThreadTurnMetadataAgent";
 export type { ThreadTurnMetadataAttachment } from "./ThreadTurnMetadataAttachment";
+export type { ThreadTurnMetadataExternalResource } from "./ThreadTurnMetadataExternalResource";
+export type { ThreadTurnMetadataFileEdit } from "./ThreadTurnMetadataFileEdit";
+export type { ThreadTurnMetadataGeneratedImage } from "./ThreadTurnMetadataGeneratedImage";
+export type { ThreadTurnMetadataMcpToolCall } from "./ThreadTurnMetadataMcpToolCall";
 export type { ThreadTurnMetadataPage } from "./ThreadTurnMetadataPage";
 export type { ThreadTurnMetadataRecord } from "./ThreadTurnMetadataRecord";
+export type { ThreadTurnMetadataResourceActivity } from "./ThreadTurnMetadataResourceActivity";
 export type { ThreadTurnMetadataSteer } from "./ThreadTurnMetadataSteer";
 export type { ThreadTurnMetadataWebSearch } from "./ThreadTurnMetadataWebSearch";
+export type { ThreadTurnProviderCredit } from "./ThreadTurnProviderCredit";
+export type { ThreadTurnProviderIcon } from "./ThreadTurnProviderIcon";
 export type { ThreadTurnSearchLink } from "./ThreadTurnSearchLink";
+export type { ThreadTurnToolCard } from "./ThreadTurnToolCard";
 export type { ThreadTurnsListParams } from "./ThreadTurnsListParams";
 export type { ThreadTurnsListResponse } from "./ThreadTurnsListResponse";
-export type { ThreadTurnsListTurn } from "./ThreadTurnsListTurn";
 export type { ThreadUnarchiveParams } from "./ThreadUnarchiveParams";
 export type { ThreadUnarchiveResponse } from "./ThreadUnarchiveResponse";
 export type { ThreadUnarchivedNotification } from "./ThreadUnarchivedNotification";
@@ -13856,6 +14343,7 @@ export type { ToolRequestUserInputOption } from "./ToolRequestUserInputOption";
 export type { ToolRequestUserInputParams } from "./ToolRequestUserInputParams";
 export type { ToolRequestUserInputQuestion } from "./ToolRequestUserInputQuestion";
 export type { ToolRequestUserInputResponse } from "./ToolRequestUserInputResponse";
+export type { ToolSurface } from "./ToolSurface";
 export type { ToolsV2 } from "./ToolsV2";
 export type { TrustedContacts } from "./TrustedContacts";
 export type { Turn } from "./Turn";
@@ -13901,6 +14389,8 @@ export type { UserVerificationUnavailableReason } from "./UserVerificationUnavai
 export type { UserVerificationVerifyParams } from "./UserVerificationVerifyParams";
 export type { UserVerificationVerifyResponse } from "./UserVerificationVerifyResponse";
 export type { WarningNotification } from "./WarningNotification";
+export type { WebMcpCall } from "./WebMcpCall";
+export type { WebMcpCallKind } from "./WebMcpCallKind";
 export type { WebSearchAction } from "./WebSearchAction";
 export type { WindowsSandboxImplementation } from "./WindowsSandboxImplementation";
 export type { WindowsSandboxReadiness } from "./WindowsSandboxReadiness";

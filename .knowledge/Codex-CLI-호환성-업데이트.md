@@ -72,7 +72,7 @@ Codex 0.x.y 기준으로 호환성 업데이트해
 - **반영 불필요**: UI가 사용하지 않는 새 기능이 추가됐거나 기존 동작이 호환됨.
 - **주의 필요**: app-server 스키마는 바뀌지 않았지만 Codex CLI의 사용자 경험·명령 의미가
   달라져 DevezCLI의 Codex 정렬 목표에 영향을 줌.
-- 0.175.0부터 `codex exec` 같은 하위 명령의 `-c`/`--config`는 legacy 키만 받고 목록 밖 키는 실행 전에 거절한다. `app-server`는 이 검사를 하지 않는다. `codex exec`에 새 `-c` 키를 넣기 전에 그 버전의 `codex-rs/utils/cli/src/legacy_fields.rs`에 있는지 확인한다.
+- 0.175.0부터 `codex exec` 같은 하위 명령의 `-c`/`--config`는 legacy 키만 받고 목록 밖 키는 실행 전에 거절한다. 0.178.0(#67348)부터 `app-server`도 같은 검사를 하며, 키 하나만 목록 밖이어도 종료 코드 1로 끝나 Codex 연결 전체가 실패한다. `app-server`나 `codex exec`에 새 `-c` 키를 넣기 전에 그 버전의 `codex-rs/utils/cli/src/legacy_fields.rs`에 있는지 확인한다. 이 목록은 고정되어 새 설정 키가 추가되지 않으므로, 목록 밖의 키는 스레드 요청의 `config`나 `config.toml`로 넘길 수 있는지 먼저 본다.
 - 0.176.0부터 `request_user_input`은 `message_user` 네임스페이스로 옮겨져 도구 검색이나 Code Mode `exec`로만 실린다. 그대로 두면 모델이 바로 보이는 `request_user_input_async`를 써서 질문 RPC 대기가 사라지므로, app-server 실행에 `features.code_mode.direct_only_tool_namespaces=['message_user']`를 넘긴다(`apply_question_tool_direct_override`, 사용자 설정에 같은 키가 있으면 존중). 이 키는 0.147.0부터 있다. 질문 도구 노출이 바뀌는 버전에서는 도구 이름을 지정하는 `live_codex_question_astra`로 RPC 경로를 실제로 확인한다.
 
 ## 다음 프롬프트 제안
@@ -85,6 +85,15 @@ Codex 0.x.y 기준으로 호환성 업데이트해
 - 버전 동기화 때 `thread/sample`이 그대로인지, `thread/prediction/request`가 구현됐는지 확인하고, 정식 API가 동작하면 그쪽으로 바꾼다.
 
 ## 확인 기록
+
+### 2026-12-17 Codex 0.178.0 기준 갱신, 코드 변경 없음, 1.11.84
+
+- 0.177.4에서 0.178.0까지 스키마는 `accountSession/add`와 `thread/images/read`, 기록 조회의 선택 `deferImages`와 `deferOutput`, `itemsRevision`, 턴 메타데이터 기록 종류, 오류 값 `gatewaySpendLimitExceeded` 추가와 `ThreadTurnsListTurn`의 `ThreadListTurn` 전환이다. `thread/turns/list`는 `deferImages`를 보내지 않으면 기존 항목을 그대로 돌려준다. 새 오류 값은 기존 지출 한도 오류처럼 원문 메시지로 표시한다.
+- `app-server`가 `-c` 키를 검사하기 시작했다(위 판단 기준). DevezVibe가 항상 넘기는 키 6개는 하나씩, 그리고 한꺼번에 넣어 모두 초기화에 성공했다. 관리자 권한에서 복제하는 `mcp_servers.cua_repl` 전체 설정도 통과했다. `mcp_servers.devez-browser.*` 키는 허용 목록에 있지만 이 PC 설정에 그 서버가 없어 실제 연결은 확인하지 않았다.
+- 실행 중인 스레드를 재개하면 끝나지 않은 항목의 `item/started`를 다시 보낸다(#67320). `start_item`이 항목 ID로 중복을 걸러 화면에 두 번 나오지 않는다(코드 확인, 실제 재연결은 미확인).
+- 새 채팅 기본 모델을 GPT-6.3 Astra로 바꾼 것은 자격 있는 계정의 TUI 기준이다. 이 계정의 app-server 목록은 9개, 기본 `gpt-6.2-sol`로 0.177.4와 같고 모두 단가 표에 있다.
+- `thread/prediction/request`는 여전히 `-32601 not implemented yet`이고, `thread/sample`은 같은 형식으로 제안을 돌려준다. 시험 스레드는 `thread/delete`로 지웠다.
+- 검증: Rust 전체 1,792개 통과와 38개 기본 제외, 실제 `live_codex_steer_cuts_the_answer_in_order`와 `live_codex_question_astra` 통과. 설치된 Codex는 이미 0.178.0이었다. Sol, Terra, Luna의 전체 질문 시험은 실행하지 않았다.
 
 ### 2026-12-13 Codex 0.177.4 기준 갱신 — 질문 도구 노출 복구, 단가 추가
 
