@@ -688,10 +688,15 @@ fn add_chrome_mcp(params: &mut Value, configured: &Value) -> bool {
     }
     if params["config"].is_null() { params["config"] = json!({}); }
     if let Some(config) = params["config"].as_object_mut() {
+        // --isolated gives each session a temporary profile. The default profile is
+        // shared by every session and any other chrome-devtools-mcp, but Chrome runs
+        // one process per profile: later sessions failed with "browser is already
+        // running", and a window one session resized reopened at that size. A killed
+        // backend leaves its temporary profile; child_process sweeps those.
         config.insert("mcp_servers.devez-chrome".to_owned(), json!({
             "command": "cmd.exe",
             "args": ["/d", "/s", "/c", "npx", "--yes", "chrome-devtools-mcp@1.12.0",
-                "--channel=stable", "--no-usage-statistics", "--no-performance-crux"],
+                "--channel=stable", "--isolated", "--no-usage-statistics", "--no-performance-crux"],
             "startup_timeout_sec": 120,
             "tool_timeout_sec": 180
         }));
@@ -2034,7 +2039,7 @@ mod tests {
         let chrome = &params["config"]["mcp_servers.devez-chrome"];
         assert_eq!(chrome["command"], "cmd.exe");
         let args = chrome["args"].as_array().unwrap();
-        assert!(!args.contains(&json!("--isolated")));
+        assert!(args.contains(&json!("--isolated")));
         assert!(args.contains(&json!("--channel=stable")));
         assert!(!args.contains(&json!("--autoConnect")));
         assert_eq!(chrome["tool_timeout_sec"], 180);
@@ -2120,10 +2125,10 @@ mod tests {
         let args = thread_params["config"]["mcp_servers.devez-chrome"]["args"].as_array_mut().unwrap();
         if existing {
             // Test access is limited to the owned page; other personal tabs are detached.
+            // chrome-devtools-mcp refuses --autoConnect together with --isolated.
+            args.retain(|arg| arg != "--isolated");
             args.push(json!("--autoConnect"));
             args.push(json!(format!("--allowed-url-pattern=http://{address}/*")));
-        } else {
-            args.push(json!("--isolated"));
         }
         let thread = server.request("thread/start", thread_params).await.unwrap();
         let open = if existing {

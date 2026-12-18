@@ -5909,7 +5909,8 @@ const DEVEZ_INSTRUCTIONS: &str = concat!(
     "- For Windows Computer Use on Codex, leave control-release reporting to Devez Vibe's post-turn Windows check.\n",
     "Browser use:\n",
     "- Use Google Chrome unless the user explicitly requests another browser. A Chrome connection failure does not authorize switching to DevezCode's embedded browser or bypassing browser access checks.\n",
-    "- When available, use the devez-chrome MCP tools for Chrome tasks. They launch a dedicated Google Chrome profile without connection approval; the user's own tabs and logins are not available there, so ask the user to sign in on that window when a page needs it.\n",
+    "- When available, use the devez-chrome MCP tools for Chrome tasks. They launch Google Chrome with a temporary profile for this session, without connection approval; the user's own tabs and logins are not available there, so ask the user to sign in on that window when a page needs it.\n",
+    "- The devez-chrome browser starts with one blank page: load the first URL there with navigate_page instead of new_page, and use isolatedContext only when separate cookies are needed, since it opens another window.\n",
     "Progress:\n",
     "- Name the target and action in a short notice without labels or headers. After that, report only new facts or scope changes that matter to the user's decision; do not announce repeated plans, empty progress lines, or internal tool or Skill procedures.\n",
     "- Name a subagent's task_name with lowercase English letters, digits, and underscores describing its target and action.\n",
@@ -5940,6 +5941,10 @@ const CLAUDE_DEVEZ_INSTRUCTIONS: &str = concat!(
     "- When reporting only from records you were given, say so in the first item (based on the provided records), and never claim you did what the records describe.\n",
     "- Separate the current implementation, past causes, and guesses; call anything without evidence unverified.\n",
     "- Do not claim external work completed, was cancelled, or failed before an actual response or error. If a question gets no answer, restate it in plain text and hold changes that depend on it.\n",
+    "Browser use:\n",
+    "- Show the user local HTML files in their default browser unless they name another browser.\n",
+    "- Keep browser windows within the screen: check tall or device layouts with emulate or a full-page screenshot, not a taller resize_page.\n",
+    "- A chrome-devtools browser starts with one blank page: load the first URL there with navigate_page instead of new_page, and use isolatedContext only when separate cookies are needed, since it opens another window.\n",
     "Progress:\n",
     "- Give short plain notices without labels or headers. During long work, post a one-line update when you learn something new or start a different phase; never repeat a waiting line or narrate internal tool or Skill procedures.\n",
     // 하위 에이전트 행은 순정처럼 name과 description을 함께 보이고, name은 영문 식별자만 받는다.
@@ -10021,7 +10026,11 @@ b");
         // call sets a longer timeout; the terminal CLI has no such limit.
         assert!(CLAUDE_DEVEZ_INSTRUCTIONS.contains("run_in_background"));
         assert!(!DEVEZ_INSTRUCTIONS.contains("run_in_background"));
+        // Drafts follow the user's browser, not one Devez Vibe picks for them.
+        assert!(CLAUDE_DEVEZ_INSTRUCTIONS.contains("in their default browser unless they name another"));
         for rules in [DEVEZ_INSTRUCTIONS, CLAUDE_DEVEZ_INSTRUCTIONS] {
+            // new_page leaves the launch's blank page beside the requested one.
+            assert!(rules.contains("load the first URL there with navigate_page"));
             assert!(!rules.contains("200자"));
         }
     }

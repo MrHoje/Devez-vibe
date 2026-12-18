@@ -34,6 +34,7 @@ pub fn adopt_backend(child: &tokio::process::Child) -> Option<BackendJob> {
         SetInformationJobObject,
     };
 
+    sweep_browser_profiles_once();
     let process = child.raw_handle()?;
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
@@ -59,6 +60,48 @@ pub fn adopt_backend(child: &tokio::process::Child) -> Option<BackendJob> {
 #[cfg(not(windows))]
 pub fn adopt_backend(_: &tokio::process::Child) -> Option<BackendJob> {
     None
+}
+
+/// Closing a backend job kills chrome-devtools-mcp before puppeteer deletes the
+/// `--isolated` profile it made in TEMP, about 15 MB per session. Sweep them once
+/// per run, off the UI thread, when the first backend starts.
+#[cfg(windows)]
+fn sweep_browser_profiles_once() {
+    static SWEEP: std::sync::Once = std::sync::Once::new();
+    // Unit tests start backends too and must not touch the developer's TEMP.
+    if cfg!(test) {
+        return;
+    }
+    SWEEP.call_once(|| {
+        std::thread::spawn(|| {
+            remove_orphaned_browser_profiles(&std::env::temp_dir(), std::time::Duration::from_secs(600));
+        });
+    });
+}
+
+/// A running Chrome, headless too, holds `lockfile` in its profile, and the file
+/// goes with the process. `min_age` spares a folder puppeteer has just made
+/// before Chrome takes that lock.
+#[cfg(windows)]
+fn remove_orphaned_browser_profiles(temp: &std::path::Path, min_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(temp) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let settled = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= min_age);
+        if settled
+            && entry.file_name().to_string_lossy().starts_with("puppeteer_dev_chrome_profile-")
+            && !path.join("lockfile").exists()
+        {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
 }
 
 pub fn isolate_backend(command: &mut Command) {
@@ -160,6 +203,30 @@ mod tests {
 
         let ended = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
         assert!(ended.is_ok(), "작업 개체를 닫았는데도 백엔드가 살아 있습니다.");
+    }
+
+    /// 잠금 파일이 없고 만든 지 충분히 지난 puppeteer 크롬 임시 프로필만 지운다.
+    #[cfg(windows)]
+    #[test]
+    fn only_orphaned_browser_profiles_are_removed() {
+        let root = std::env::temp_dir().join(format!("dvz profile sweep {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let orphan = root.join("puppeteer_dev_chrome_profile-orphan");
+        let running = root.join("puppeteer_dev_chrome_profile-running");
+        let other = root.join("chrome-profile");
+        for dir in [&orphan, &running, &other] {
+            std::fs::create_dir_all(dir.join("Default")).unwrap();
+        }
+        std::fs::write(running.join("lockfile"), "").unwrap();
+
+        super::remove_orphaned_browser_profiles(&root, std::time::Duration::from_secs(3600));
+        assert!(orphan.exists(), "방금 만든 폴더는 크롬이 잠그기 전일 수 있습니다.");
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        super::remove_orphaned_browser_profiles(&root, std::time::Duration::ZERO);
+        let left = (orphan.exists(), running.exists(), other.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(left, (false, true, true));
     }
 
     /// 자식(`cmd.exe`)이 손자(`ping`)를 띄우고 그동안 살아 있는 백엔드를 흉내 낸다.
