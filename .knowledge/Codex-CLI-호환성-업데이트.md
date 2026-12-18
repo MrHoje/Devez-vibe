@@ -86,7 +86,7 @@ Codex 0.x.y 기준으로 호환성 업데이트해
 
 ## 확인 기록
 
-### 2026-12-18 Codex 0.179.0 기준 갱신, 코드 변경 없음 — 미배포
+### 2026-12-18 Codex 0.179.0 기준 갱신, 코드 변경 없음, 1.11.85
 
 - 0.178.0에서 0.179.0까지 스키마는 `thread/start` 요청과 응답의 선택 `isolatedDynamicTools`, `ConfigRequirements.workspaceAnnouncements`와 `WorkspaceAnnouncement` 타입 추가, 명령 승인 요청의 `approvalId` 설명 변경뿐이다. DevezVibe는 `isolatedDynamicTools`를 보내지 않고 config requirements도 읽지 않는다.
 - 0.179.0(#67933)부터 샌드박스 명령을 샌드박스 밖에서 다시 실행할 때 같은 `itemId`에 새 `approvalId`로 승인을 다시 묻는다. 승인 카드는 JSON-RPC 요청 id로 관리하므로(`state.rs`의 `item/commandExecution/requestApproval`) 두 번째 요청도 새 카드로 뜬다. 코드로만 확인했고 실제 재시도 상황은 재현하지 않았다.
