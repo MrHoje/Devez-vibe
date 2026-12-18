@@ -23,14 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Codex 세션 여러 개가 동시에 크롬 작업을 해도 서로 막히지 않습니다. 크롬 작업 창은 세션마다 새로 열리고, 그 창의 로그인은 세션이 끝나면 지워집니다.",
-    "크롬 작업 창이 화면보다 커지지 않고, 첫 페이지를 시작 탭에 열어 빈 탭이 남지 않습니다.",
+    "Codex 크롬 작업 창에 자동화 안내 줄이 뜨지 않고, 사이트 로그인이 막히던 문제를 개선했습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Multiple Codex sessions can now use Chrome at the same time without blocking each other. Each session opens a fresh Chrome work window, and sign-ins there are cleared when the session ends.",
-    "The Chrome work window stays within the screen, and the first page opens in the starting tab so no extra blank tab is left.",
+    "The Codex Chrome work window no longer shows the automation banner, and sites are less likely to block sign-in there.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

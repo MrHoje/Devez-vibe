@@ -693,10 +693,16 @@ fn add_chrome_mcp(params: &mut Value, configured: &Value) -> bool {
         // one process per profile: later sessions failed with "browser is already
         // running", and a window one session resized reopened at that size. A killed
         // backend leaves its temporary profile; child_process sweeps those.
+        // Sites such as Cloudflare refuse sign-in in a browser marked as automated.
+        // --enable-automation shows Chrome's automation banner and sets
+        // navigator.webdriver; the debugging pipe sets it too, so AutomationControlled
+        // is turned off as well, and --test-type keeps Chrome from warning about that.
         config.insert("mcp_servers.devez-chrome".to_owned(), json!({
             "command": "cmd.exe",
             "args": ["/d", "/s", "/c", "npx", "--yes", "chrome-devtools-mcp@1.12.0",
-                "--channel=stable", "--isolated", "--no-usage-statistics", "--no-performance-crux"],
+                "--channel=stable", "--isolated", "--no-usage-statistics", "--no-performance-crux",
+                "--ignoreDefaultChromeArg=--enable-automation",
+                "--chromeArg=--disable-blink-features=AutomationControlled", "--chromeArg=--test-type"],
             "startup_timeout_sec": 120,
             "tool_timeout_sec": 180
         }));
@@ -2042,6 +2048,11 @@ mod tests {
         assert!(args.contains(&json!("--isolated")));
         assert!(args.contains(&json!("--channel=stable")));
         assert!(!args.contains(&json!("--autoConnect")));
+        // Sign-in pages block a browser that reports itself as automated.
+        for arg in ["--ignoreDefaultChromeArg=--enable-automation",
+            "--chromeArg=--disable-blink-features=AutomationControlled", "--chromeArg=--test-type"] {
+            assert!(args.contains(&json!(arg)), "{arg}");
+        }
         assert_eq!(chrome["tool_timeout_sec"], 180);
         assert_eq!(params["config"]["model_reasoning_effort"], "high");
         for servers in [
