@@ -13,7 +13,10 @@ const BACKEND_CREATION_FLAGS: u32 = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
 /// 제공자만 바꿔 닫을 때도 커널이 트리째 종료한다. dvz가 어떤 경로로 끝나든 핸들이
 /// 닫히므로 같은 정리가 일어난다.
 #[cfg(windows)]
-pub struct BackendJob(usize);
+pub struct BackendJob {
+    handle: usize,
+    chrome_temp: Option<std::path::PathBuf>,
+}
 
 #[cfg(not(windows))]
 pub struct BackendJob;
@@ -21,7 +24,37 @@ pub struct BackendJob;
 #[cfg(windows)]
 impl Drop for BackendJob {
     fn drop(&mut self) {
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0 as _) };
+        let mut sessions = self
+            .chrome_temp
+            .as_deref()
+            .map(|temp| closing_chrome_sessions(temp, self.handle))
+            .unwrap_or_default();
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle as _) };
+
+        // Windows releases the launcher and Chrome's lock asynchronously. Only this job's
+        // copies are waited for, together for at most 750 ms; an older orphan that is still
+        // locked or will not delete is left to the launcher's own sweep.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(750);
+        while !sessions.is_empty() {
+            sessions.retain(|(path, pid, in_job)| {
+                if !owner_exited_or_in_job(*pid, None)
+                    || !matches!(path.join("lockfile").try_exists(), Ok(false))
+                {
+                    return *in_job;
+                }
+                if chrome_session_owner(path) != Some(*pid) {
+                    return false;
+                }
+                match remove_chrome_session(path) {
+                    Ok(()) => false,
+                    Err(error) => *in_job && error.kind() != std::io::ErrorKind::NotFound,
+                }
+            });
+            if sessions.is_empty() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
     }
 }
 
@@ -53,13 +86,129 @@ pub fn adopt_backend(child: &tokio::process::Child) -> Option<BackendJob> {
             CloseHandle(job);
             return None;
         }
-        Some(BackendJob(job as usize))
+        Some(BackendJob {
+            handle: job as usize,
+            chrome_temp: None,
+        })
     }
 }
 
 #[cfg(not(windows))]
 pub fn adopt_backend(_: &tokio::process::Child) -> Option<BackendJob> {
     None
+}
+
+#[cfg(not(windows))]
+pub use self::adopt_backend as adopt_browser_backend;
+
+#[cfg(windows)]
+pub fn adopt_browser_backend(child: &tokio::process::Child) -> Option<BackendJob> {
+    let mut job = adopt_backend(child)?;
+    job.chrome_temp = if cfg!(test) { None } else { chrome_session_temp() };
+    Some(job)
+}
+
+// The copies come from a launcher kept outside this repository, at
+// %LOCALAPPDATA%\devez-chrome\launch.mjs (.knowledge/Claude-Codex-크롬-로그인과-프로필.md).
+// Without it there is nothing to clean, so other machines skip the TEMP scan. It writes
+// to Node's os.tmpdir(), which reads TEMP before TMP, unlike std::env::temp_dir().
+#[cfg(windows)]
+fn chrome_session_temp() -> Option<std::path::PathBuf> {
+    let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    local.join("devez-chrome").join("launch.mjs").is_file().then(|| {
+        std::env::var_os("TEMP").map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+    })
+}
+
+// Deletes devez-owner last, so a copy that a failed delete leaves behind still names its
+// owner for the next attempt and for the launcher's sweep.
+#[cfg(windows)]
+fn remove_chrome_session(path: &std::path::Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_name() == "devez-owner" {
+            continue;
+        }
+        let child = entry.path();
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(&child)?;
+        } else {
+            // A link is removed, never followed; a directory link needs remove_dir.
+            std::fs::remove_file(&child).or_else(|_| std::fs::remove_dir(&child))?;
+        }
+    }
+    std::fs::remove_file(path.join("devez-owner"))?;
+    std::fs::remove_dir(path)
+}
+
+// Codex can terminate the MCP launcher before its exit handler runs. A live
+// launcher owns its copy even before Chrome opens and creates a lockfile. The flag
+// marks copies owned inside this job, as opposed to orphans whose owner already exited.
+#[cfg(windows)]
+fn closing_chrome_sessions(temp: &std::path::Path, job: usize) -> Vec<(std::path::PathBuf, u32, bool)> {
+    let mut sessions = Vec::new();
+    let Ok(entries) = std::fs::read_dir(temp) else {
+        return sessions;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|s| s.strip_prefix("devez_chrome_session-")) else {
+            continue;
+        };
+        if id.len() != 6 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let path = entry.path();
+        if let Some(pid) = chrome_session_owner(&path) {
+            let exited = owner_exited_or_in_job(pid, None);
+            if exited || owner_exited_or_in_job(pid, Some(job)) {
+                sessions.push((path, pid, !exited));
+            }
+        }
+    }
+    sessions
+}
+
+#[cfg(windows)]
+fn chrome_session_owner(path: &std::path::Path) -> Option<u32> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let dir = path.symlink_metadata().ok()?;
+    if !dir.is_dir() || dir.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return None;
+    }
+    let owner = path.join("devez-owner");
+    let file = owner.symlink_metadata().ok()?;
+    if !file.is_file() || file.len() > 10 || file.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return None;
+    }
+    let pid = std::fs::read_to_string(owner).ok()?.parse::<u32>().ok()?;
+    (pid != 0).then_some(pid)
+}
+
+#[cfg(windows)]
+fn owner_exited_or_in_job(pid: u32, job: Option<usize>) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return GetLastError() == ERROR_INVALID_PARAMETER;
+        }
+        let mut member = 0;
+        let closing = WaitForSingleObject(process, 0) == WAIT_OBJECT_0
+            || job.is_some_and(|handle| {
+                IsProcessInJob(process, handle as _, &mut member) != 0 && member != 0
+            });
+        CloseHandle(process);
+        closing
+    }
 }
 
 /// Closing a backend job kills chrome-devtools-mcp before puppeteer deletes the
@@ -175,7 +324,7 @@ mod tests {
             let mut list: JOBOBJECT_BASIC_PROCESS_ID_LIST = unsafe { std::mem::zeroed() };
             unsafe {
                 QueryInformationJobObject(
-                    job.0 as _,
+                    job.handle as _,
                     JobObjectBasicProcessIdList,
                     std::ptr::from_mut(&mut list).cast(),
                     size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() as u32,
@@ -203,6 +352,86 @@ mod tests {
 
         let ended = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
         assert!(ended.is_ok(), "작업 개체를 닫았는데도 백엔드가 살아 있습니다.");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn chrome_session_cleanup_protects_idle_and_locked_profiles() {
+        use std::fs;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!("dvz-chrome-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        let _cleanup = Cleanup(root.clone());
+
+        let mut child = spawn_backend_with_a_child();
+        let mut job = super::adopt_browser_backend(&child).unwrap();
+        job.chrome_temp = Some(root.clone());
+        let owner = child.id().unwrap().to_string();
+        // A launcher Codex killed earlier: its process is gone, not merely signalled.
+        let exited = {
+            let mut gone = std::process::Command::new("cmd").args(["/d", "/c", "exit"]).spawn().unwrap();
+            gone.wait().unwrap();
+            gone.id().to_string()
+        };
+        let create = |name: &str, pid: &str| {
+            let path = root.join(format!("devez_chrome_session-{name}"));
+            fs::create_dir_all(path.join("Default")).unwrap();
+            fs::write(path.join("Default").join("Cookies"), "signed in").unwrap();
+            fs::write(path.join("devez-owner"), pid).unwrap();
+            path
+        };
+        let session = create("ABC123", &owner);
+        let locked = create("Locked", &owner);
+        fs::write(locked.join("lockfile"), "").unwrap();
+        let held = create("HeldOp", &owner);
+        let orphan = create("Exited", &exited);
+        let orphan_locked = create("ExLock", &exited);
+        fs::write(orphan_locked.join("lockfile"), "").unwrap();
+        let live = create("Active", &std::process::id().to_string());
+        let invalid = create("BadPid", "invalid");
+        let unrelated = create("unrelated", &owner);
+        let target = root.join("junction-target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("devez-owner"), &exited).unwrap();
+        let junction = root.join("devez_chrome_session-Juncti");
+        let linked = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(linked.status.success(), "정션을 만들지 못했습니다.");
+
+        let mut found: Vec<_> = super::closing_chrome_sessions(&root, job.handle)
+            .into_iter()
+            .map(|(path, _, in_job)| (path.file_name().unwrap().to_string_lossy().into_owned(), in_job))
+            .collect();
+        found.sort();
+        let expected = [("ABC123", true), ("Exited", false), ("ExLock", false), ("HeldOp", true), ("Locked", true)];
+        let mut expected: Vec<_> = expected.iter().map(|(id, in_job)| (format!("devez_chrome_session-{id}"), *in_job)).collect();
+        expected.sort();
+        assert_eq!(found, expected);
+
+        // An open file that blocks the delete must not take the owner record with it.
+        let busy = fs::OpenOptions::new().read(true).share_mode(0).open(held.join("Default").join("Cookies")).unwrap();
+        drop(job);
+        child.wait().await.unwrap();
+        assert!(!session.exists());
+        assert!(!orphan.exists());
+        assert!(held.join("devez-owner").exists(), "삭제가 막힌 복사본의 소유 기록이 사라졌습니다.");
+        for path in [&locked, &orphan_locked, &live, &invalid, &unrelated, &junction] {
+            assert!(path.exists(), "{}", path.display());
+        }
+        assert!(target.join("devez-owner").exists(), "정션 너머의 폴더를 지웠습니다.");
+        drop(busy);
     }
 
     /// 잠금 파일이 없고 만든 지 충분히 지난 puppeteer 크롬 임시 프로필만 지운다.

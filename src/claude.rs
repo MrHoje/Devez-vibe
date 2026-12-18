@@ -191,7 +191,7 @@ impl ClaudeClient {
                 format!("Couldn't start the Claude Agent SDK bridge: {bridge}"),
             )
         })?;
-        let job = crate::child_process::adopt_backend(&child);
+        let job = crate::child_process::adopt_browser_backend(&child);
         let stdin = child.stdin.take().context(tr("Claude SDK stdin 연결 실패", "Claude SDK stdin connection failed"))?;
         let stdout = child.stdout.take().context(tr("Claude SDK stdout 연결 실패", "Claude SDK stdout connection failed"))?;
         let stderr = child.stderr.take().context(tr("Claude SDK stderr 연결 실패", "Claude SDK stderr connection failed"))?;

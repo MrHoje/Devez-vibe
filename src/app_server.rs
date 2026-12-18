@@ -230,7 +230,7 @@ impl AppServer {
                 )
             })?;
 
-        let job = crate::child_process::adopt_backend(&child);
+        let job = crate::child_process::adopt_browser_backend(&child);
         let stdin = child.stdin.take().context(tr("app-server stdin 연결 실패", "app-server stdin connection failed"))?;
         let stdout = child.stdout.take().context(tr("app-server stdout 연결 실패", "app-server stdout connection failed"))?;
         let stderr = child.stderr.take().context(tr("app-server stderr 연결 실패", "app-server stderr connection failed"))?;
