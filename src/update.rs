@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Claude Code 2.1.351을 적용하고 Codex 0.178.0 호환을 확인했습니다.",
+    "Claude Code 2.1.352를 적용하고 Codex 0.179.0 호환을 확인했습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Updated to Claude Code 2.1.351 and confirmed compatibility with Codex 0.178.0.",
+    "Updated to Claude Code 2.1.352 and confirmed compatibility with Codex 0.179.0.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
