@@ -197,6 +197,14 @@ TUI를 띄우지 않고 실제 에이전트 동작을 확인할 때는 브리지
 
 ## 확인 기록
 
+### 2026-12-18 SDK 0.3.352(Claude Code 2.1.352) 상향, 브리지 코드 변경 없음 — 미배포
+
+- 0.3.351에서 0.3.352까지 `sdk.d.ts` 차이는 샌드박스 네트워크 요청 규칙(`allowRead`, `allowWrite`, `askRead`, `askWrite`, `denyRead`, `denyWrite`, `default`, `appliesTo`, `trustGitOverSsh`), `allowLocalPorts`, `tlsTerminate`의 `excludeDomains`, `onlyWhereNeeded`, `extraCaCertPaths`, 파일 시스템 `default`, 관리 설정 `pluginRedirects`, `/context` 항목의 `id`, `client_composed` 설명 보강(본문의 `/name`을 사용자가 입력한 것으로 보지 않음)과 주석 변경이다. `sdk-tools.d.ts`는 `ReportFindings`의 `branch`, `ExitPlanMode` 출력의 `reportsToCaller`, `ScheduleWakeup` 출력의 `endsTurnWhenAlone` 추가다. 브리지는 샌드박스 설정과 `client_composed`를 쓰지 않고, `/context` 항목과 위 도구 출력도 해석하지 않는다.
+- CHANGELOG의 수정 가운데 브리지 경로와 겹치는 것은 SDK 세션 재개 때 이전 대화 유실(빈 메시지나 백그라운드 작업 보고 뒤), 시작된 명령이나 편집을 Esc로 멈추면 거절로 전달돼 같은 작업을 다시 하던 문제, SDK의 백그라운드 하위 에이전트가 명령이나 Monitor가 끝난 뒤 첫 턴이 끝날 때까지 재개되지 않던 문제, 멈춘 하위 에이전트가 거절로 오해해 이어가지 못하던 문제, 긴 세션 기록이 수 GB까지 커지던 문제다. 모두 CLI 내부 수정이라 버전 상향으로 들어오며 실제 재현은 하지 않았다. 한글 입력 때 `/` 메뉴가 닫히던 수정은 순정 TUI 입력창 문제라 DevezVibe 컴포저와 무관하다.
+- 2.1.352에 Anthropic API 신모델은 없고, 새 브리지로 조회한 실제 모델 목록 12개(기본 Opus 5.5)도 이전과 같아 예비 목록과 단가 표는 그대로 둔다.
+- 설치된 `claude`도 2.1.352로 올려 번들과 같다.
+- 검증: 브리지 자체 검사, Rust 전체 1,792개 통과와 38개 기본 제외, 실제 `live_claude_auto_permission_mode`와 `live_claude_released_session_restores_saved_turn` 통과.
+
 ### 2026-12-17 SDK 0.3.351(Claude Code 2.1.351) 상향, 브리지 코드 변경 없음, 1.11.84
 
 - 0.3.346에서 0.3.351까지 `sdk.d.ts` 차이는 API 재시도의 `usage_limit`, `get_task_output` 응답의 `task_id`, 되돌리기의 `skippedForFailedBackup`, `UserPromptSubmit` 훅 입력의 `attachments`, 관리 설정 `inferenceIdpOidc`와 `managedSettingsOverride` 추가, `registryPolicyFingerprint` 제거, 주석 변경이다. `sdk-tools.d.ts`는 `SendFeedback` 도구 제거와 Artifact 목록의 `search` 추가다. 브리지가 호출하거나 해석하는 항목은 없고 시작 실패 사유도 늘지 않았다.

@@ -86,6 +86,16 @@ Codex 0.x.y 기준으로 호환성 업데이트해
 
 ## 확인 기록
 
+### 2026-12-18 Codex 0.179.0 기준 갱신, 코드 변경 없음 — 미배포
+
+- 0.178.0에서 0.179.0까지 스키마는 `thread/start` 요청과 응답의 선택 `isolatedDynamicTools`, `ConfigRequirements.workspaceAnnouncements`와 `WorkspaceAnnouncement` 타입 추가, 명령 승인 요청의 `approvalId` 설명 변경뿐이다. DevezVibe는 `isolatedDynamicTools`를 보내지 않고 config requirements도 읽지 않는다.
+- 0.179.0(#67933)부터 샌드박스 명령을 샌드박스 밖에서 다시 실행할 때 같은 `itemId`에 새 `approvalId`로 승인을 다시 묻는다. 승인 카드는 JSON-RPC 요청 id로 관리하므로(`state.rs`의 `item/commandExecution/requestApproval`) 두 번째 요청도 새 카드로 뜬다. 코드로만 확인했고 실제 재시도 상황은 재현하지 않았다.
+- 나머지 기능 항목(사이드바, Vim 모션, 사이드 챗의 persistent 추론 상속 해제 #67983 등)은 TUI 전용이라 해당 없다. MCP HTTP 시작 실패 뒤 다음 턴 복구(#67948)는 app-server 내부 수정이다.
+- 실제 모델 목록은 9개, 기본 `gpt-6.2-sol`로 0.178.0과 같고 모두 단가 표에 있다.
+- `thread/prediction/request`는 `experimentalApi`로 불러도 여전히 `-32601 not implemented yet`이라 제안은 `thread/sample`을 그대로 쓴다. `thread/sample` 스키마는 바뀌지 않았다.
+- 설치된 Codex를 0.179.0으로 올렸고 `scripts/check-codex-compatibility.mjs --mode fixed --version 0.179.0 --update-baseline`으로 기준을 갱신했다.
+- 검증: Rust 전체 1,792개 통과와 38개 기본 제외, 실제 `live_codex_steer_cuts_the_answer_in_order`와 `live_codex_question_astra` 통과.
+
 ### 2026-12-17 Codex 0.178.0 기준 갱신, 코드 변경 없음, 1.11.84
 
 - 0.177.4에서 0.178.0까지 스키마는 `accountSession/add`와 `thread/images/read`, 기록 조회의 선택 `deferImages`와 `deferOutput`, `itemsRevision`, 턴 메타데이터 기록 종류, 오류 값 `gatewaySpendLimitExceeded` 추가와 `ThreadTurnsListTurn`의 `ThreadListTurn` 전환이다. `thread/turns/list`는 `deferImages`를 보내지 않으면 기존 항목을 그대로 돌려준다. 새 오류 값은 기존 지출 한도 오류처럼 원문 메시지로 표시한다.
