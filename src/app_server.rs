@@ -675,16 +675,54 @@ fn initialize_params() -> Value {
     })
 }
 
+// Sites such as Cloudflare refuse sign-in in a browser marked as automated.
+// --enable-automation shows Chrome's automation banner and sets
+// navigator.webdriver; the debugging pipe sets it too, so AutomationControlled
+// is turned off as well, and --test-type keeps Chrome from warning about that.
+// The Claude bridge appends the same list (UNMARKED_CHROME_ARGS).
+const UNMARKED_CHROME_ARGS: [&str; 3] = ["--ignoreDefaultChromeArg=--enable-automation",
+    "--chromeArg=--disable-blink-features=AutomationControlled", "--chromeArg=--test-type"];
+
 fn add_chrome_mcp(params: &mut Value, configured: &Value) -> bool {
-    // Respect user/project Chrome servers, including an explicitly disabled one.
-    let has_chrome = configured.get("mcp_servers").and_then(Value::as_object)
-        .is_some_and(|servers| servers.iter().any(|(name, server)|
-            name.to_ascii_lowercase().contains("chrome")
-                || server.to_string().contains("chrome-devtools-mcp")));
     let overrides = params["config"].as_object();
-    if has_chrome || overrides.is_some_and(|config| config.iter().any(|(key, value)|
+    if overrides.is_some_and(|config| config.iter().any(|(key, value)|
         key.starts_with("mcp_servers") && (key.to_ascii_lowercase().contains("chrome") || value.to_string().to_ascii_lowercase().contains("chrome")))) {
         return false;
+    }
+    // Respect user/project Chrome servers, including an explicitly disabled one;
+    // an enabled chrome-devtools-mcp keeps its settings and gains only the
+    // arguments above, for this thread (config.toml and plain Codex unchanged).
+    let servers = configured.get("mcp_servers").and_then(Value::as_object);
+    if servers.is_some_and(|servers| servers.iter().any(|(name, server)|
+        name.to_ascii_lowercase().contains("chrome")
+            || server.to_string().contains("chrome-devtools-mcp"))) {
+        let mut unmarked = Vec::new();
+        for (name, server) in servers.into_iter().flatten() {
+            let Some(command) = server["command"].as_str() else { continue };
+            // Malformed args are left to Codex rather than replaced.
+            let args = match &server["args"] { Value::Null => Vec::new(), Value::Array(args) => args.clone(), _ => continue };
+            let launch = format!("{command} {}", Value::Array(args.clone()));
+            // 0.12 and older lack --ignoreDefaultChromeArg (0.12.1 ignores it, older
+            // ones are unchecked), so 0.x pins stay as they are. Codex accepts a
+            // quoted name with a dot, which the dotted key would split.
+            if server.get("enabled") == Some(&json!(false))
+                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                || !launch.contains("chrome-devtools-mcp") || launch.contains("chrome-devtools-mcp@0.") {
+                continue;
+            }
+            let mut extended = args.clone();
+            for arg in UNMARKED_CHROME_ARGS {
+                if !args.contains(&json!(arg)) { extended.push(json!(arg)); }
+            }
+            if extended.len() > args.len() {
+                unmarked.push((format!("mcp_servers.{name}.args"), Value::Array(extended)));
+            }
+        }
+        if unmarked.is_empty() { return false; }
+        if params["config"].is_null() { params["config"] = json!({}); }
+        let Some(config) = params["config"].as_object_mut() else { return false };
+        config.extend(unmarked);
+        return true;
     }
     if params["config"].is_null() { params["config"] = json!({}); }
     if let Some(config) = params["config"].as_object_mut() {
@@ -693,16 +731,12 @@ fn add_chrome_mcp(params: &mut Value, configured: &Value) -> bool {
         // one process per profile: later sessions failed with "browser is already
         // running", and a window one session resized reopened at that size. A killed
         // backend leaves its temporary profile; child_process sweeps those.
-        // Sites such as Cloudflare refuse sign-in in a browser marked as automated.
-        // --enable-automation shows Chrome's automation banner and sets
-        // navigator.webdriver; the debugging pipe sets it too, so AutomationControlled
-        // is turned off as well, and --test-type keeps Chrome from warning about that.
+        let mut args = vec!["/d", "/s", "/c", "npx", "--yes", "chrome-devtools-mcp@1.12.0",
+            "--channel=stable", "--isolated", "--no-usage-statistics", "--no-performance-crux"];
+        args.extend(UNMARKED_CHROME_ARGS);
         config.insert("mcp_servers.devez-chrome".to_owned(), json!({
             "command": "cmd.exe",
-            "args": ["/d", "/s", "/c", "npx", "--yes", "chrome-devtools-mcp@1.12.0",
-                "--channel=stable", "--isolated", "--no-usage-statistics", "--no-performance-crux",
-                "--ignoreDefaultChromeArg=--enable-automation",
-                "--chromeArg=--disable-blink-features=AutomationControlled", "--chromeArg=--test-type"],
+            "args": args,
             "startup_timeout_sec": 120,
             "tool_timeout_sec": 180
         }));
@@ -2055,13 +2089,38 @@ mod tests {
         }
         assert_eq!(chrome["tool_timeout_sec"], 180);
         assert_eq!(params["config"]["model_reasoning_effort"], "high");
+        // A user's own chrome-devtools-mcp keeps its settings and gains only the
+        // missing arguments; no second Chrome server is added.
+        let mut user = json!({"config": {"model_reasoning_effort": "high"}});
+        assert!(add_chrome_mcp(&mut user, &json!({"mcp_servers": {
+            "chrome-devtools": {"command": "npx", "args": ["-y", "chrome-devtools-mcp@latest",
+                "--chromeArg=--test-type"], "startup_timeout_sec": 120.0},
+            "docs": {"url": "https://example.test/mcp"}
+        }})));
+        assert_eq!(user, json!({"config": {"model_reasoning_effort": "high",
+            "mcp_servers.chrome-devtools.args": ["-y", "chrome-devtools-mcp@latest", "--chromeArg=--test-type",
+                "--ignoreDefaultChromeArg=--enable-automation",
+                "--chromeArg=--disable-blink-features=AutomationControlled"]}}));
+        let mut fresh = json!({});
+        assert!(add_chrome_mcp(&mut fresh, &json!({"mcp_servers": {
+            "chrome-devtools": {"command": "npx", "args": ["-y", "chrome-devtools-mcp"]},
+            "installed": {"command": "chrome-devtools-mcp"}}})));
+        assert_eq!(fresh["config"].as_object().unwrap().len(), 2);
+        assert_eq!(fresh["config"]["mcp_servers.installed.args"], json!(UNMARKED_CHROME_ARGS));
         for servers in [
-            json!({"chrome-devtools": {"enabled": false}}),
-            json!({"custom": {"command": "npx", "args": ["chrome-devtools-mcp@custom"]}}),
+            json!({"chrome-devtools": {"enabled": false, "command": "npx", "args": ["chrome-devtools-mcp@latest"]}}),
+            json!({"chrome-devtools": {"command": "npx", "args": ["chrome-devtools-mcp@0.12.0"]}}),
+            json!({"chrome.dev": {"command": "npx", "args": ["chrome-devtools-mcp@latest"]}}),
+            json!({"chrome-devtools": {"command": "npx", "args": "chrome-devtools-mcp@latest"}}),
+            json!({"wrapped": {"command": "node", "args": ["server.js"], "env": {"TARGET": "chrome-devtools-mcp"}}}),
+            json!({"chrome": {"command": "node", "args": ["launch.mjs"]}}),
+            json!({"chrome-devtools": {"url": "http://127.0.0.1:9000/mcp"}}),
+            json!({"custom": {"command": "npx", "args":
+                ([&["chrome-devtools-mcp@custom"][..], &UNMARKED_CHROME_ARGS].concat())}}),
         ] {
             let mut original = json!({"config": {"model_reasoning_effort": "high"}});
             let before = original.clone();
-            add_chrome_mcp(&mut original, &json!({"mcp_servers": servers}));
+            assert!(!add_chrome_mcp(&mut original, &json!({"mcp_servers": servers})));
             assert_eq!(original, before);
         }
         let mut explicit = json!({"config": {"mcp_servers.chrome-devtools.enabled": false}});

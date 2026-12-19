@@ -815,6 +815,66 @@ function styleShippingPlugins() {
   return disabled;
 }
 
+// Sites such as Cloudflare refuse sign-in in a browser marked as automated
+// (reasons at UNMARKED_CHROME_ARGS in app_server.rs, which Codex uses).
+const UNMARKED_CHROME_ARGS = [
+  "--ignoreDefaultChromeArg=--enable-automation",
+  "--chromeArg=--disable-blink-features=AutomationControlled",
+  "--chromeArg=--test-type",
+];
+
+// Claude Code keys local-scope settings by the main checkout of the git
+// repository, also from a subfolder or a linked worktree (checked on 2.1.353).
+function claudeProjectKey(cwd) {
+  for (let dir = resolvePath(cwd); ; dir = dirname(dir)) {
+    const dotGit = join(dir, ".git");
+    if (existsSync(dotGit)) {
+      try {
+        const gitdir = resolvePath(dir, /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"))[1].trim());
+        return dirname(resolvePath(gitdir, readFileSync(join(gitdir, "commondir"), "utf8").trim()));
+      } catch { return dir; /* a .git folder, or a submodule */ }
+    }
+    if (dirname(dir) === dir) return resolvePath(cwd);
+  }
+}
+
+// The user's own chrome-devtools-mcp from user or local scope, with the missing
+// arguments added. Passed as an SDK server of the same name it replaces that
+// entry for this session only (checked on Claude Code 2.1.353: one server,
+// scope dynamic, and a name the project turned off stays off), so the settings
+// file and plain Claude Code stay unchanged. A name a .mcp.json also defines is
+// left alone: its approval stays with Claude Code. Packages 0.12 and older lack
+// --ignoreDefaultChromeArg (0.12.1 ignores it, older ones are unchecked), so 0.x
+// pins stay as they are, and malformed args are left to Claude Code.
+function unmarkedChromeServers(cwd, configFile = join(process.env.CLAUDE_CONFIG_DIR || homedir(), ".claude.json")) {
+  let config;
+  try { config = JSON.parse(readFileSync(configFile, "utf8")); }
+  catch (error) {
+    // The session still starts with the user's entry, only without the arguments.
+    if (error?.code !== "ENOENT") process.stderr.write(`Chrome MCP arguments skipped: ${error?.message}\n`);
+    return {};
+  }
+  const key = claudeProjectKey(cwd);
+  const project = Object.entries(config?.projects || {}).find(([path]) => sameCwd(path, key))?.[1] || {};
+  const shared = new Set();
+  for (let dir = resolvePath(cwd); ; dir = dirname(dir)) {
+    try { Object.keys(JSON.parse(readFileSync(join(dir, ".mcp.json"), "utf8")).mcpServers || {}).forEach((name) => shared.add(name)); }
+    catch { /* no project servers here */ }
+    if (dirname(dir) === dir) break;
+  }
+  const servers = {};
+  for (const [name, server] of Object.entries({ ...config?.mcpServers, ...project.mcpServers })) {
+    if (shared.has(name) || typeof server?.command !== "string" || (server.type && server.type !== "stdio")
+      || (server.args !== undefined && !Array.isArray(server.args))) continue;
+    const args = server.args || [];
+    const launch = JSON.stringify([server.command, ...args]);
+    if (!launch.includes("chrome-devtools-mcp") || launch.includes("chrome-devtools-mcp@0.")) continue;
+    const missing = UNMARKED_CHROME_ARGS.filter((arg) => !args.includes(arg));
+    if (missing.length) servers[name] = { ...server, args: [...args, ...missing] };
+  }
+  return servers;
+}
+
 // `currentId` follows the live conversation id: /clear moves the same query to a
 // new id with no alias back, so callbacks holding the start id lost the session.
 function makeOptions(params, sessionId, resume, currentId = () => sessionId) {
@@ -886,9 +946,13 @@ function makeOptions(params, sessionId, resume, currentId = () => sessionId) {
   options.hooks = {
     PreToolUse: [{ onFailure: "block", hooks: [(input) => toolPolicyHook(currentId(), input)] }],
   };
+  // Windows only, as for Codex: elsewhere an installed Claude Code older than
+  // 2.1.326 is used as is, and it fails to start when given mcpServers.
+  const mcpServers = process.platform === "win32" ? unmarkedChromeServers(options.cwd) : {};
   if (process.platform === "win32" && z) {
-    options.mcpServers = { [COMPUTER_SERVER]: computerServer(currentId) };
+    mcpServers[COMPUTER_SERVER] = computerServer(currentId);
   }
+  if (Object.keys(mcpServers).length) options.mcpServers = mcpServers;
   return options;
 }
 
@@ -5950,6 +6014,57 @@ async function runSystemWarningSelfTest() {
   }
 }
 
+// Only the user's runnable chrome-devtools-mcp entries gain the arguments; the
+// rest keep their settings, and project-approved names stay put. Local scope is
+// read under the main checkout's key, as Claude Code does from a worktree.
+async function runChromeArgsSelfTest() {
+  const root = join(tmpdir(), `devez-chrome-args-${randomUUID()}`);
+  const main = join(root, "main");
+  const gitdir = join(main, ".git", "worktrees", "wt");
+  const worktree = join(root, "wt");
+  const cwd = join(worktree, "sub");
+  const configFile = join(root, ".claude.json");
+  const plain = { command: "npx", args: ["chrome-devtools-mcp"] };
+  try {
+    await mkdir(gitdir, { recursive: true });
+    await mkdir(join(main, "src"), { recursive: true });
+    await mkdir(cwd, { recursive: true });
+    await writeFile(join(gitdir, "commondir"), "../..\n");
+    await writeFile(join(worktree, ".git"), `gitdir: ${gitdir}\n`);
+    await writeFile(join(worktree, ".mcp.json"), JSON.stringify({ mcpServers: { shared: plain } }));
+    await writeFile(configFile, JSON.stringify({
+      mcpServers: {
+        "chrome-devtools": { command: "npx", args: ["-y", "chrome-devtools-mcp@latest"] },
+        old: { command: "npx", args: ["chrome-devtools-mcp@0.12.0"] },
+        web: { type: "http", url: "https://example.test/chrome-devtools-mcp" },
+        shared: plain,
+        done: { command: "npx", args: ["chrome-devtools-mcp", ...UNMARKED_CHROME_ARGS] },
+        other: { command: "node", args: ["server.js"] },
+        wrapped: { command: "node", args: ["server.js"], env: { TARGET: "chrome-devtools-mcp" } },
+        malformed: { command: "npx", args: "chrome-devtools-mcp" },
+      },
+      projects: {
+        [main.replaceAll("\\", "/")]: {
+          mcpServers: { local: { type: "stdio", command: "chrome-devtools-mcp", env: { A: "1" } } },
+        },
+        [cwd]: { mcpServers: { unused: plain } },
+      },
+    }));
+    const servers = unmarkedChromeServers(cwd, configFile);
+    const expected = {
+      "chrome-devtools": { command: "npx", args: ["-y", "chrome-devtools-mcp@latest", ...UNMARKED_CHROME_ARGS] },
+      local: { type: "stdio", command: "chrome-devtools-mcp", env: { A: "1" }, args: UNMARKED_CHROME_ARGS },
+    };
+    if (JSON.stringify(servers) !== JSON.stringify(expected)
+      || !sameCwd(claudeProjectKey(join(main, "src")), main)
+      || Object.keys(unmarkedChromeServers(cwd, join(root, "missing.json"))).length) {
+      throw new Error(`Claude Chrome arguments self-test failed: ${JSON.stringify(servers)}`);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
 async function runSelfTest() {
   const startupGaps = startupFailureGuideGaps();
   if (startupGaps.length) {
@@ -5960,6 +6075,7 @@ async function runSelfTest() {
   await runGuardedPermissionSelfTest();
   await runPromptSuggestionSelfTest();
   runToolPolicySelfTest();
+  await runChromeArgsSelfTest();
   await runComputerSelfTest();
   await runCommandTimeoutSelfTest();
   // A turn that ends with no answer must reach the user: refusal as an error
