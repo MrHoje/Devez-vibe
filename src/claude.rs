@@ -183,6 +183,10 @@ impl ClaudeClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // The bridge registers Devez Vibe's shared Chrome window (chrome.rs) with this command.
+        if let Some(chrome) = crate::chrome::mcp_server() {
+            command.env("DEVEZ_CHROME_MCP", chrome.to_string());
+        }
         crate::child_process::isolate_backend(&mut command);
         let mut child = command.spawn().with_context(|| {
             let bridge = self.bridge_path.display();

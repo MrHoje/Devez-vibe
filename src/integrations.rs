@@ -269,6 +269,8 @@ impl McpServerInfo {
             (IntegrationItemState::Inactive, "Tool lookup failed".to_owned())
         } else if matches!(self.connection_status.as_deref(), Some("pending" | "starting")) {
             (IntegrationItemState::Pending, "Connecting".to_owned())
+        } else if self.connection_status.as_deref() == Some("Next session") {
+            (IntegrationItemState::Inactive, "Next session".to_owned())
         } else if self.connection_status.as_deref() == Some("notStarted") {
             (IntegrationItemState::Inactive, "Not started".to_owned())
         } else if self.connection_status.as_deref() == Some("cancelled") {
@@ -525,6 +527,13 @@ impl McpPicker {
 
     pub fn apply_enabled(&mut self, name: &str, enabled: bool, notice: impl Into<String>) {
         self.set_enabled_state(name, enabled, false, notice);
+    }
+
+    // Reopening the picker after a toggle lost the filter and selected another server.
+    pub fn refresh_entry(&mut self, server: McpServerInfo) {
+        if let Some(previous) = self.servers.iter_mut().find(|s| s.name == server.name) {
+            *previous = server;
+        }
     }
 
     fn set_enabled_state(
@@ -2390,6 +2399,15 @@ mod tests {
         ));
         mcp.apply_enabled("browser", false, "Saving");
         assert!(mcp.overlay_view().lines[0].text.starts_with("[ ] browser"));
+
+        let mut mcp = McpPicker::new(vec![McpServerInfo::probe("alpha", "unsupported", 1),
+            McpServerInfo::probe("devez-chrome", "unsupported", 32)]);
+        mcp.handle_paste("chrome");
+        let mut next = McpServerInfo::probe("devez-chrome", "unsupported", 0);
+        next.connection_status = Some("Next session".to_owned());
+        mcp.refresh_entry(next);
+        assert!(mcp.overlay_view().lines[0].text.contains("Next session"));
+        assert_eq!(mcp.selected_server().unwrap().name, "devez-chrome");
 
         let mut plugins = PluginPicker::new(
             PluginCatalog::from_value(&plugin_response()),

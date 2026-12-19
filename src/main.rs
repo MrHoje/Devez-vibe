@@ -3,6 +3,7 @@ mod alt_code;
 mod app_server;
 mod backend;
 mod child_process;
+mod chrome;
 mod claude;
 mod completion;
 mod computer_use;
@@ -155,6 +156,16 @@ enum Command {
     Update,
     /// Print the Devez Vibe version.
     Version,
+    /// Relay a session's Chrome MCP server to Devez Vibe's shared Chrome window.
+    #[command(name = "chrome-mcp", hide = true)]
+    ChromeMcp {
+        /// Pipe of the dvz main process that starts the shared Chrome.
+        #[arg(long)]
+        launcher: Option<String>,
+    },
+    #[cfg(windows)]
+    #[command(name = "chrome-cleanup", hide = true)]
+    ChromeCleanup { browser: String },
 }
 
 fn main() -> Result<()> {
@@ -188,6 +199,9 @@ async fn run_cli() -> Result<()> {
                 println!("Devez Vibe v{}", update::CURRENT_VERSION);
                 return Ok(());
             }
+            Command::ChromeMcp { launcher } => std::process::exit(chrome::run_mcp(launcher.as_deref())),
+            #[cfg(windows)]
+            Command::ChromeCleanup { browser } => return Ok(chrome::finish_after_confirmation(browser)),
         }
     }
     let selected_theme = theme::load(cli.theme.as_deref())?;
@@ -204,11 +218,20 @@ async fn run_cli() -> Result<()> {
     }
     theme::set_skin(state::read_vibe_setting(theme::SKIN_KEY).and_then(|value| theme::Skin::parse(&value)));
     let cwd = resolve_cwd(cli.cwd.as_deref())?;
+    // Backends register Chrome MCP servers that ask this process to start Chrome.
+    if let Err(error) = chrome::serve_launcher() {
+        eprintln!("{}", tr(
+            format!("공유 크롬 실행기를 시작하지 못했습니다. Devez Vibe를 다시 시작하세요. {error}"),
+            format!("Couldn't start the shared Chrome launcher. Restart Devez Vibe. {error}"),
+        ));
+    }
     let mut server =
         BackendServer::spawn(&cli.codex, &cli.open_code, &cli.node, &cli.claude, &cwd).await?;
 
     let result = run(&cli, &mut server).await;
     server.shutdown().await;
+    // With no other Devez Vibe left, the shared Chrome window closes with this one.
+    chrome::close_when_last();
     devezcode::finish();
     result
 }
@@ -4058,6 +4081,29 @@ async fn run_action(
                 );
                 return Ok(false);
             };
+            // A thread-only server has no transport in Codex's config.toml.
+            // Writing just its enabled key there creates an invalid registration.
+            if name == "devez-chrome" && let IntegrationClient::Codex(codex) = &client
+                && let Some(id) = integration_mcp_thread_id(server, state)
+                && let Some(started) = codex.default_chrome_at_start(&id)
+            {
+                let saved = state::write_vibe_config_value(chrome::DEFAULT_CODEX_KEY, &enabled.to_string());
+                if let Err(error) = saved {
+                    state.apply_mcp_enabled(provider, &name, started && chrome::default_codex_enabled(),
+                        tr(format!("{name} · 변경 실패: {error}"), format!("{name} · change failed: {error}")));
+                    return Ok(false);
+                }
+                let notice = if enabled && !started {
+                    tr("새 세션부터 크롬을 사용할 수 있습니다.", "Chrome will be available in new sessions.").to_owned()
+                } else {
+                    format!("{name} · {}", if enabled { "On" } else { "Off" })
+                };
+                state.apply_mcp_enabled(provider, &name, enabled, notice);
+                if let Ok(response) = await_integration_panel(state, renderer, list_mcp_servers(server, state)).await? {
+                    state.refresh_mcp_entry(provider, &name, &response);
+                }
+                return Ok(false);
+            }
             let thread_id = if provider == SkillProvider::Claude {
                 let Some(id) = server.claude_thread_id(&state.thread_id) else {
                     state.apply_mcp_enabled(
@@ -5909,8 +5955,8 @@ const DEVEZ_INSTRUCTIONS: &str = concat!(
     "- For Windows Computer Use on Codex, leave control-release reporting to Devez Vibe's post-turn Windows check.\n",
     "Browser use:\n",
     "- Use Google Chrome unless the user explicitly requests another browser. A Chrome connection failure does not authorize switching to DevezCode's embedded browser or bypassing browser access checks.\n",
-    "- When available, use the devez-chrome MCP tools for Chrome tasks. They launch Google Chrome with a temporary profile for this session, without connection approval; the user's own tabs and logins are not available there, so ask the user to sign in on that window when a page needs it.\n",
-    "- The devez-chrome browser starts with one blank page: load the first URL there with navigate_page instead of new_page, and use isolatedContext only when separate cookies are needed, since it opens another window.\n",
+    "- For Chrome tasks, use the devez-chrome or chrome-devtools MCP tools when available. They normally drive Devez Vibe's own Chrome window without connection approval; every session shares it and its sign-ins, which stay for later sessions, but the user's personal tabs and logins are not there, so ask the user to sign in on that window when a page needs it.\n",
+    "- Open your own tab with new_page and work only in tabs you opened. Pass the task URL directly on the first call, even when list_pages is empty. After reconnecting, call list_pages and verify your tab's URL before using its new pageId. Leave other sessions' tabs alone and avoid isolatedContext, which drops the shared sign-ins. Check other sizes with emulate, which changes only your tab, never resize_page, which resizes the window every session shares.\n",
     "Progress:\n",
     "- Name the target and action in a short notice without labels or headers. After that, report only new facts or scope changes that matter to the user's decision; do not announce repeated plans, empty progress lines, or internal tool or Skill procedures.\n",
     "- Name a subagent's task_name with lowercase English letters, digits, and underscores describing its target and action.\n",
@@ -5943,8 +5989,8 @@ const CLAUDE_DEVEZ_INSTRUCTIONS: &str = concat!(
     "- Do not claim external work completed, was cancelled, or failed before an actual response or error. If a question gets no answer, restate it in plain text and hold changes that depend on it.\n",
     "Browser use:\n",
     "- Show the user local HTML files in their default browser unless they name another browser.\n",
-    "- Keep browser windows within the screen: check tall or device layouts with emulate or a full-page screenshot, not a taller resize_page.\n",
-    "- A chrome-devtools browser starts with one blank page: load the first URL there with navigate_page instead of new_page, and use isolatedContext only when separate cookies are needed, since it opens another window.\n",
+    "- The devez-chrome or chrome-devtools MCP tools normally drive Devez Vibe's own Chrome window, which every session shares and which keeps its sign-ins. Open your own tab with new_page and work only in tabs you opened. Pass the task URL directly on the first call, even when list_pages is empty. After reconnecting, call list_pages and verify your tab's URL before using its new pageId. Leave other sessions' tabs alone and avoid isolatedContext, which drops the shared sign-ins.\n",
+    "- Check tall or device layouts with emulate, which changes only your tab, or a full-page screenshot, never resize_page, which resizes the window every session shares.\n",
     "Progress:\n",
     "- Give short plain notices without labels or headers. During long work, post a one-line update when you learn something new or start a different phase; never repeat a waiting line or narrate internal tool or Skill procedures.\n",
     // 하위 에이전트 행은 순정처럼 name과 description을 함께 보이고, name은 영문 식별자만 받는다.
@@ -10029,8 +10075,11 @@ b");
         // Drafts follow the user's browser, not one Devez Vibe picks for them.
         assert!(CLAUDE_DEVEZ_INSTRUCTIONS.contains("in their default browser unless they name another"));
         for rules in [DEVEZ_INSTRUCTIONS, CLAUDE_DEVEZ_INSTRUCTIONS] {
-            // new_page leaves the launch's blank page beside the requested one.
-            assert!(rules.contains("load the first URL there with navigate_page"));
+            // Every session opens its own work URL. No spare tab is available.
+            assert!(rules.contains("Open your own tab with new_page and work only in tabs you opened"));
+            assert!(rules.contains("Pass the task URL directly on the first call"));
+            assert!(!rules.contains("start tab"));
+            assert!(rules.contains("never resize_page"));
             assert!(!rules.contains("200자"));
         }
     }

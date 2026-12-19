@@ -7965,6 +7965,16 @@ impl AppState {
         false
     }
 
+    pub fn refresh_mcp_entry(&mut self, provider: SkillProvider, name: &str, response: &Value) {
+        self.update_mcp_servers_for_model(response, provider.model_hint());
+        if SkillProvider::from_model(self.selected_model_name()) == provider
+            && let Some(PendingInteraction::McpPicker(picker)) = self.pending.as_mut()
+            && let Some(server) = McpServerInfo::list_from_value(response).into_iter().find(|s| s.name == name)
+        {
+            picker.refresh_entry(server);
+        }
+    }
+
     pub fn finish_mcp_reconnect(
         &mut self,
         provider: SkillProvider,
@@ -21676,6 +21686,20 @@ pub(crate) fn read_vibe_setting(key: &str) -> Option<String> {
         .and_then(|config| config_value(&config, key))
 }
 
+// Missing settings are normal on first use. Unreadable settings must never
+// become defaults for a permission or an empty replacement file.
+pub(crate) fn read_vibe_settings_at(path: &Path) -> std::io::Result<(String, toml::Table)> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((String::new(), toml::Table::new())),
+        Err(error) => return Err(error),
+    };
+    // Parser diagnostics can include private values from the file.
+    let parsed = text.parse::<toml::Table>().map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData,
+        tr("settings.toml 형식이 올바르지 않습니다.", "Invalid settings.toml syntax.")))?;
+    Ok((text, parsed))
+}
+
 /// 전역 설정에 저장해 둔 패널 폭. 머리글의 [◀]/[▶]로 정한 값이며, 설정이 없으면
 /// 가장 좁은 폭으로 시작한다.
 fn read_default_side_panel_width() -> usize {
@@ -21985,7 +22009,7 @@ pub(crate) fn write_project_auto_knowledge(cwd: &str, enabled: bool) -> std::io:
 }
 
 fn write_project_auto_knowledge_at(path: &Path, cwd: &str, enabled: bool) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind, Write};
+    use std::io::{Error, ErrorKind};
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -22000,11 +22024,15 @@ fn write_project_auto_knowledge_at(path: &Path, cwd: &str, enabled: bool) -> std
         Err(error) => return Err(error),
     };
     settings.insert(project_settings_key(cwd), enabled);
-    let text = serde_json::to_vec_pretty(&settings)?;
-    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    replace_settings_file(path, &serde_json::to_vec_pretty(&settings)?)
+}
+
+fn replace_settings_file(path: &Path, text: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let temporary = path.with_extension(format!("{}.{}.tmp", path.extension().unwrap_or_default().to_string_lossy(), std::process::id()));
     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
     let result = (|| {
-        file.write_all(&text)?;
+        file.write_all(text)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temporary, path)
@@ -22119,11 +22147,24 @@ pub(crate) fn write_vibe_config_value(key: &str, value: &str) -> std::io::Result
             tr("Devez Vibe 설정 경로를 찾을 수 없습니다.", "Can't find the Devez Vibe settings path."),
         )
     })?;
+    write_vibe_config_value_at(&path, key, value)
+}
+
+fn write_vibe_config_value_at(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    fs::write(path, upsert_vibe_config_value(&existing, key, value))
+    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    let (existing, mut expected) = read_vibe_settings_at(path)?;
+    let updated = upsert_vibe_config_value(&existing, key, value);
+    expected.insert(key.to_owned(), toml::Value::String(value.to_owned()));
+    if updated.parse::<toml::Table>().as_ref().ok() != Some(&expected) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+            tr("기존 설정을 보존할 수 없어 변경하지 않았습니다.", "Can't preserve existing settings. No changes were saved.")));
+    }
+    replace_settings_file(path, updated.as_bytes())
 }
 
 fn upsert_vibe_config_value(existing: &str, key: &str, value: &str) -> String {
@@ -22132,10 +22173,12 @@ fn upsert_vibe_config_value(existing: &str, key: &str, value: &str) -> String {
         serde_json::to_string(value).unwrap_or_default()
     );
     let mut found = false;
+    let mut root = true;
     let mut lines = existing
         .lines()
         .map(|line| {
-            let matches = line
+            if line.trim_start().starts_with('[') { root = false; }
+            let matches = root && line
                 .split('#')
                 .next()
                 .and_then(|line| line.split_once('='))
@@ -22149,7 +22192,7 @@ fn upsert_vibe_config_value(existing: &str, key: &str, value: &str) -> String {
         })
         .collect::<Vec<_>>();
     if !found {
-        lines.push(replacement);
+        lines.insert(0, replacement);
     }
     format!("{}\n", lines.join("\n"))
 }
@@ -29693,6 +29736,34 @@ mod tests {
         assert_eq!(state.welcome_view().plan, "—");
         assert_eq!(state.welcome_view().credits, ["none available".to_owned()]);
         assert!(state.account.contains("signed out"));
+    }
+
+    #[test]
+    fn unreadable_vibe_settings_are_not_replaced_or_enabled() {
+        let root = env::temp_dir().join(format!("dvz-chrome-settings-{}", std::process::id()));
+        let path = root.join("settings.toml");
+        let key = crate::chrome::DEFAULT_CODEX_KEY;
+        assert!(crate::chrome::default_codex_enabled_at(&path));
+        write_vibe_config_value_at(&path, "other", "keep").unwrap();
+        write_vibe_config_value_at(&path, key, "false").unwrap();
+        assert!(!crate::chrome::default_codex_enabled_at(&path));
+        assert_eq!(config_value(&fs::read_to_string(&path).unwrap(), "other").as_deref(), Some("keep"));
+        fs::write(&path, "[other]\ncodex_default_chrome = true\n").unwrap();
+        write_vibe_config_value_at(&path, key, "false").unwrap();
+        let (_, table) = read_vibe_settings_at(&path).unwrap();
+        assert_eq!(table["other"][key].as_bool(), Some(true));
+        assert!(!crate::chrome::default_codex_enabled_at(&path));
+        for invalid in [&b"other = \"keep\"\n#\xff"[..], b"other = \"keep\"\nbroken = ["] {
+            fs::write(&path, invalid).unwrap();
+            assert!(!crate::chrome::default_codex_enabled_at(&path));
+            assert!(write_vibe_config_value_at(&path, key, "true").is_err());
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+        }
+        fs::write(&path, "codex_default_chrome = \"invalid\"").unwrap();
+        assert!(!crate::chrome::default_codex_enabled_at(&path));
+        write_vibe_config_value_at(&path, key, "true").unwrap();
+        assert!(crate::chrome::default_codex_enabled_at(&path));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

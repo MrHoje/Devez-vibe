@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Windows에서 Claude와 Codex에 직접 등록한 크롬 MCP도 자동화 표시 없이 크롬을 열어, 사이트 로그인이 막히던 문제를 개선했습니다.",
+    "윈도우에서 Claude와 Codex가 로그인 상태가 유지되는 전용 크롬 창을 공유하고, 여러 세션이 각자의 탭에서 동시에 작업할 수 있도록 개선했습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "On Windows, Chrome MCP servers you registered yourself for Claude and Codex now open Chrome without the automation flag, so sites are less likely to block sign-in.",
+    "On Windows, Claude and Codex now share a dedicated Chrome window that keeps you signed in across sessions. Multiple sessions can work in separate tabs at the same time.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

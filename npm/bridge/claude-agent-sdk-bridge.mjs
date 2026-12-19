@@ -838,40 +838,88 @@ function claudeProjectKey(cwd) {
   }
 }
 
-// The user's own chrome-devtools-mcp from user or local scope, with the missing
-// arguments added. Passed as an SDK server of the same name it replaces that
-// entry for this session only (checked on Claude Code 2.1.353: one server,
-// scope dynamic, and a name the project turned off stays off), so the settings
-// file and plain Claude Code stay unchanged. A name a .mcp.json also defines is
-// left alone: its approval stays with Claude Code. Packages 0.12 and older lack
-// --ignoreDefaultChromeArg (0.12.1 ignores it, older ones are unchecked), so 0.x
-// pins stay as they are, and malformed args are left to Claude Code.
-function unmarkedChromeServers(cwd, configFile = join(process.env.CLAUDE_CONFIG_DIR || homedir(), ".claude.json")) {
-  let config;
+// Devez Vibe's shared Chrome window (src/chrome.rs): `dvz chrome-mcp` joins every
+// session to one Chrome that keeps its sign-ins. dvz passes its command on Windows.
+const SHARED_CHROME = (() => {
+  try {
+    const server = JSON.parse(process.env.DEVEZ_CHROME_MCP || "null");
+    return typeof server?.command === "string" && Array.isArray(server.args) ? server : null;
+  } catch { return null; }
+})();
+
+// Options that keep chrome-devtools-mcp on its own default profile, which one session
+// at a time can hold (DEFAULT_PROFILE_OPTIONS in app_server.rs).
+const DEFAULT_PROFILE_OPTIONS = ["--no-usage-statistics", "--no-performance-crux", "--channel=stable"];
+
+// Match chrome_options in app_server.rs. A shell string can contain its own
+// profile selection, so only inspect an executable and separate argument tokens.
+function chromeOptions(command, args) {
+  const executable = (word) => word.split(/[\\/]/).at(-1).toLowerCase().replace(/\.(exe|cmd|bat)$/, "");
+  if (!args.every((arg) => typeof arg === "string")) return null;
+  let runner = executable(command);
+  if (runner === "cmd") {
+    while (/^\/[ds]$/i.test(args[0])) args = args.slice(1);
+    if (args[0]?.toLowerCase() !== "/c" || !args[1] || /\s/.test(args[1])) return null;
+    runner = executable(args[1]);
+    args = args.slice(2);
+  }
+  if (runner === "chrome-devtools-mcp") return args;
+  if (runner !== "npx") return null;
+  if (args[0] === "-y" || args[0] === "--yes") args = args.slice(1);
+  return /^chrome-devtools-mcp(?:@[a-zA-Z0-9._-]+)?$/.test(args[0]) ? args.slice(1) : null;
+}
+
+function usesDefaultProfile(options) {
+  return options.every((arg) => DEFAULT_PROFILE_OPTIONS.includes(arg) || UNMARKED_CHROME_ARGS.includes(arg));
+}
+
+// Chrome MCP servers for this session, passed as SDK servers: one with the name of a
+// user or local entry replaces it for this session only (checked on Claude Code
+// 2.1.353: one server, scope dynamic, and a name the project turned off stays off), so
+// the settings file and plain Claude Code stay unchanged. An entry on the default
+// profile joins the shared Chrome; any other keeps its browser and gains the missing
+// arguments. Without any Chrome server, `devez-chrome` is added, as for Codex. A name
+// a .mcp.json defines is left alone: its approval stays with Claude Code. Packages
+// 0.12 and older lack --ignoreDefaultChromeArg (0.12.1 ignores it, older ones are
+// unchecked), so 0.x pins keep their arguments, and malformed args are left as they are.
+function chromeServers(cwd, shared = SHARED_CHROME, configFile = join(process.env.CLAUDE_CONFIG_DIR || homedir(), ".claude.json")) {
+  let config = {};
   try { config = JSON.parse(readFileSync(configFile, "utf8")); }
   catch (error) {
-    // The session still starts with the user's entry, only without the arguments.
-    if (error?.code !== "ENOENT") process.stderr.write(`Chrome MCP arguments skipped: ${error?.message}\n`);
-    return {};
+    // Unread settings may hold a Chrome server, so nothing is added beside them.
+    if (error?.code !== "ENOENT") {
+      process.stderr.write(`Chrome MCP settings skipped: ${error?.message}\n`);
+      return {};
+    }
   }
   const key = claudeProjectKey(cwd);
   const project = Object.entries(config?.projects || {}).find(([path]) => sameCwd(path, key))?.[1] || {};
-  const shared = new Set();
+  const approved = {};
   for (let dir = resolvePath(cwd); ; dir = dirname(dir)) {
-    try { Object.keys(JSON.parse(readFileSync(join(dir, ".mcp.json"), "utf8")).mcpServers || {}).forEach((name) => shared.add(name)); }
+    try { Object.assign(approved, JSON.parse(readFileSync(join(dir, ".mcp.json"), "utf8")).mcpServers); }
     catch { /* no project servers here */ }
     if (dirname(dir) === dir) break;
   }
+  const registered = { ...config?.mcpServers, ...project.mcpServers };
   const servers = {};
-  for (const [name, server] of Object.entries({ ...config?.mcpServers, ...project.mcpServers })) {
-    if (shared.has(name) || typeof server?.command !== "string" || (server.type && server.type !== "stdio")
+  for (const [name, server] of Object.entries(registered)) {
+    if (Object.hasOwn(approved, name) || typeof server?.command !== "string" || (server.type && server.type !== "stdio")
       || (server.args !== undefined && !Array.isArray(server.args))) continue;
     const args = server.args || [];
-    const launch = JSON.stringify([server.command, ...args]);
-    if (!launch.includes("chrome-devtools-mcp") || launch.includes("chrome-devtools-mcp@0.")) continue;
+    const options = chromeOptions(server.command, args);
+    if (!options) continue;
+    if (shared && usesDefaultProfile(options)) {
+      // Its env stays; only the process it starts changes.
+      servers[name] = { ...server, type: "stdio", command: shared.command, args: shared.args };
+      continue;
+    }
+    if (args.some((arg) => arg.startsWith("chrome-devtools-mcp@0."))) continue;
     const missing = UNMARKED_CHROME_ARGS.filter((arg) => !args.includes(arg));
     if (missing.length) servers[name] = { ...server, args: [...args, ...missing] };
   }
+  const hasChrome = [...Object.entries(registered), ...Object.entries(approved)].some(([name, server]) =>
+    name.toLowerCase().includes("chrome") || JSON.stringify(server ?? null).includes("chrome-devtools-mcp"));
+  if (shared && !hasChrome) servers["devez-chrome"] = { type: "stdio", command: shared.command, args: shared.args };
   return servers;
 }
 
@@ -948,7 +996,7 @@ function makeOptions(params, sessionId, resume, currentId = () => sessionId) {
   };
   // Windows only, as for Codex: elsewhere an installed Claude Code older than
   // 2.1.326 is used as is, and it fails to start when given mcpServers.
-  const mcpServers = process.platform === "win32" ? unmarkedChromeServers(options.cwd) : {};
+  const mcpServers = process.platform === "win32" ? chromeServers(options.cwd) : {};
   if (process.platform === "win32" && z) {
     mcpServers[COMPUTER_SERVER] = computerServer(currentId);
   }
@@ -6014,9 +6062,9 @@ async function runSystemWarningSelfTest() {
   }
 }
 
-// Only the user's runnable chrome-devtools-mcp entries gain the arguments; the
-// rest keep their settings, and project-approved names stay put. Local scope is
-// read under the main checkout's key, as Claude Code does from a worktree.
+// Only the user's runnable chrome-devtools-mcp entries change; the rest keep their
+// settings, and project-approved names stay put. Local scope is read under the main
+// checkout's key, as Claude Code does from a worktree.
 async function runChromeArgsSelfTest() {
   const root = join(tmpdir(), `devez-chrome-args-${randomUUID()}`);
   const main = join(root, "main");
@@ -6042,6 +6090,10 @@ async function runChromeArgsSelfTest() {
         other: { command: "node", args: ["server.js"] },
         wrapped: { command: "node", args: ["server.js"], env: { TARGET: "chrome-devtools-mcp" } },
         malformed: { command: "npx", args: "chrome-devtools-mcp" },
+        shell: { command: "cmd.exe", args: ["/d", "/s", "/c", "npx -y chrome-devtools-mcp@latest --isolated"] },
+        profile: { command: "cmd", args: ["/c", "npx chrome-devtools-mcp --userDataDir=C:\\alternate"] },
+        sameName: { command: "cmd", args: ["/c", "npx chrome-devtools-mcp --userDataDir=C:\\chrome-devtools-mcp"] },
+        custom: { command: "node", args: ["C:\\bin\\chrome-devtools-mcp-wrapper.mjs"] },
       },
       projects: {
         [main.replaceAll("\\", "/")]: {
@@ -6050,15 +6102,39 @@ async function runChromeArgsSelfTest() {
         [cwd]: { mcpServers: { unused: plain } },
       },
     }));
-    const servers = unmarkedChromeServers(cwd, configFile);
+    // Without the shared Chrome, a registration keeps its browser and gains arguments.
+    const servers = chromeServers(cwd, null, configFile);
     const expected = {
       "chrome-devtools": { command: "npx", args: ["-y", "chrome-devtools-mcp@latest", ...UNMARKED_CHROME_ARGS] },
       local: { type: "stdio", command: "chrome-devtools-mcp", env: { A: "1" }, args: UNMARKED_CHROME_ARGS },
     };
+    // With it, the default-profile ones join it, keeping their env; nothing is added
+    // beside an existing Chrome server.
+    const shared = { command: "C:\\dvz.exe", args: ["chrome-mcp", "--launcher", "pipe"] };
+    const joined = chromeServers(cwd, shared, configFile);
+    const sharedEntry = { type: "stdio", ...shared };
+    const expectedJoined = {
+      "chrome-devtools": sharedEntry,
+      old: sharedEntry,
+      done: sharedEntry,
+      local: { ...sharedEntry, env: { A: "1" } },
+    };
+    const lone = join(root, "lone.json");
+    await writeFile(lone, JSON.stringify({ mcpServers: { other: { command: "node", args: ["server.js"] } } }));
     if (JSON.stringify(servers) !== JSON.stringify(expected)
+      || JSON.stringify(Object.keys(joined).sort()) !== JSON.stringify(Object.keys(expectedJoined).sort())
+      || Object.entries(expectedJoined).some(([name, server]) => JSON.stringify(joined[name]) !== JSON.stringify({ ...joined[name], ...server }))
+      || joined.local.env?.A !== "1" || joined["chrome-devtools"].args !== shared.args
+      || JSON.stringify(chromeServers(join(main, "src"), shared, lone)) !== JSON.stringify({ "devez-chrome": sharedEntry })
+      || JSON.stringify(chromeServers(join(main, "src"), shared, join(root, "missing.json"))) !== JSON.stringify({ "devez-chrome": sharedEntry })
+      || Object.keys(chromeServers(cwd, shared, lone)).length
+      || !usesDefaultProfile(chromeOptions("cmd", ["/c", "npx", "-y", "chrome-devtools-mcp", "--channel=stable"]))
+      || !usesDefaultProfile(chromeOptions("C:\\node\\npx.cmd", ["--yes", "chrome-devtools-mcp@1.12.0"]))
+      || usesDefaultProfile(chromeOptions("npx", ["chrome-devtools-mcp", "--isolated"]))
+      || usesDefaultProfile(chromeOptions("npx", ["chrome-devtools-mcp", "--browserUrl=http://127.0.0.1:9222"]))
       || !sameCwd(claudeProjectKey(join(main, "src")), main)
-      || Object.keys(unmarkedChromeServers(cwd, join(root, "missing.json"))).length) {
-      throw new Error(`Claude Chrome arguments self-test failed: ${JSON.stringify(servers)}`);
+      || Object.keys(chromeServers(cwd, null, join(root, "missing.json"))).length) {
+      throw new Error(`Claude Chrome servers self-test failed: ${JSON.stringify({ servers, joined })}`);
     }
   } finally {
     await rm(root, { recursive: true, force: true });

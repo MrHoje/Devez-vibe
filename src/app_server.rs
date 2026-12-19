@@ -52,9 +52,16 @@ pub struct AppServerClient {
     pending: PendingMap,
     next_id: Arc<AtomicU64>,
     closed: watch::Sender<bool>,
+    // Only threads with the injected server use Devez Vibe's toggle. A user
+    // registration of the same name still belongs to Codex.
+    default_chrome: Arc<StdMutex<HashMap<String, bool>>>,
 }
 
 impl AppServerClient {
+    pub fn default_chrome_at_start(&self, thread: &str) -> Option<bool> {
+        self.default_chrome.lock().unwrap().get(thread).copied()
+    }
+
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
         let mut closed = self.closed.subscribe();
         if *closed.borrow() { bail!("The app-server connection has already closed."); }
@@ -81,7 +88,26 @@ impl AppServerClient {
             response = timeout(deadline, response_rx) => response,
         };
         match response {
-            Ok(Ok(Ok(result))) => Ok(result),
+            Ok(Ok(Ok(mut result))) => {
+                if matches!(method, "thread/start" | "thread/resume" | "thread/fork")
+                    && let Some(id) = result["thread"]["id"].as_str().or_else(|| params["threadId"].as_str())
+                {
+                    let server = &params["config"]["mcp_servers.devez-chrome"];
+                    let mut defaults = self.default_chrome.lock().unwrap();
+                    if server["env"][crate::chrome::DEFAULT_CODEX_ENV] == "1" {
+                        defaults.insert(id.to_owned(), server["enabled"] != false);
+                    } else {
+                        defaults.remove(id);
+                    }
+                } else if method == "thread/unsubscribe" && let Some(id) = params["threadId"].as_str() {
+                    self.default_chrome.lock().unwrap().remove(id);
+                } else if method == "mcpServerStatus/list" && let Some(id) = params["threadId"].as_str()
+                    && let Some(started) = self.default_chrome_at_start(id)
+                {
+                    default_chrome_status(&mut result, started, crate::chrome::default_codex_enabled());
+                }
+                Ok(result)
+            }
             Ok(Ok(Err(error))) => bail!("{method}: {error}"),
             Ok(Err(_)) => bail!(tr(
                 format!("{method}: app-server 응답 채널이 종료되었습니다."),
@@ -243,6 +269,7 @@ impl AppServer {
 
         let client = AppServerClient {
             outbound: Arc::new(StdMutex::new(Some(outbound_tx))),
+            default_chrome: Default::default(),
             pending: Arc::clone(&pending),
             next_id: Arc::new(AtomicU64::new(1)),
             closed: watch::channel(false).0,
@@ -357,29 +384,8 @@ impl AppServer {
             if method == "turn/start" {
                 self.computer_use.observer().begin_turn_request(thread.as_ref().and_then(Value::as_str), cwd.as_deref());
             }
-            if cfg!(windows) && matches!(method, "thread/start" | "thread/resume" | "thread/fork") {
-                let saved = if let Some(thread) = params.get("threadId") {
-                    Some(self.client.request("thread/read", json!({"threadId": thread, "includeTurns": false})).await?["thread"].clone())
-                } else { None };
-                let mut config_cwd = params.get("cwd").cloned().filter(|cwd| !cwd.is_null());
-                if config_cwd.is_none() && let Some(saved) = &saved {
-                    config_cwd = saved.get("cwd").cloned();
-                }
-                let configured = self.client.request("config/read", json!({
-                    "cwd": config_cwd, "includeLayers": false
-                })).await?;
-                // A resume config override otherwise replaces the recorded model/effort.
-                if saved.as_ref().is_none_or(|thread| thread["model"].is_string())
-                    && add_chrome_mcp(&mut params, &configured["config"])
-                    && let Some(saved) = saved
-                {
-                    if params["model"].is_null() { params["model"] = saved["model"].clone(); }
-                    let effort = params.get("effort").filter(|effort| !effort.is_null())
-                        .or_else(|| saved.get("reasoningEffort").filter(|effort| !effort.is_null())).cloned();
-                    if let Some(effort) = effort {
-                        params["config"].as_object_mut().unwrap().entry("model_reasoning_effort").or_insert(effort);
-                    }
-                }
+            if matches!(method, "thread/start" | "thread/resume" | "thread/fork") {
+                add_chrome_to_thread(&self.client, &mut params).await?;
             }
             let response = request_with_permissions(&self.client, method, params).await;
             if method == "turn/start" {
@@ -683,31 +689,96 @@ fn initialize_params() -> Value {
 const UNMARKED_CHROME_ARGS: [&str; 3] = ["--ignoreDefaultChromeArg=--enable-automation",
     "--chromeArg=--disable-blink-features=AutomationControlled", "--chromeArg=--test-type"];
 
-fn add_chrome_mcp(params: &mut Value, configured: &Value) -> bool {
+// Options that keep chrome-devtools-mcp on its own default profile, which one session
+// at a time can hold. The Claude bridge keeps the same list (DEFAULT_PROFILE_OPTIONS).
+const DEFAULT_PROFILE_OPTIONS: [&str; 3] = ["--no-usage-statistics", "--no-performance-crux", "--channel=stable"];
+
+// Only tokenized commands are unambiguous. A single cmd /c string may also
+// contain --isolated or --userDataDir; never replace or append to that string.
+fn chrome_options<'a>(command: &str, mut args: &'a [Value]) -> Option<&'a [Value]> {
+    fn executable(command: &str) -> String {
+        let name = command.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+        [".cmd", ".exe", ".bat"].iter().find_map(|suffix| name.strip_suffix(suffix)).unwrap_or(&name).to_owned()
+    }
+    if !args.iter().all(Value::is_string) { return None; }
+    let mut runner = executable(command);
+    if runner == "cmd" {
+        while matches!(args.first()?.as_str()?, "/d" | "/D" | "/s" | "/S") { args = &args[1..]; }
+        if !args.first()?.as_str()?.eq_ignore_ascii_case("/c") { return None; }
+        let program = args.get(1)?.as_str()?;
+        if program.contains(char::is_whitespace) { return None; }
+        runner = executable(program);
+        args = &args[2..];
+    }
+    match runner.as_str() {
+        "chrome-devtools-mcp" => Some(args),
+        "npx" => {
+            if matches!(args.first()?.as_str()?, "-y" | "--yes") { args = &args[1..]; }
+            let package = args.first()?.as_str()?;
+            if package != "chrome-devtools-mcp" {
+                let version = package.strip_prefix("chrome-devtools-mcp@")?;
+                if version.is_empty() || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)) {
+                    return None;
+                }
+            }
+            Some(&args[1..])
+        }
+        _ => None,
+    }
+}
+
+fn uses_default_profile(options: &[Value]) -> bool {
+    options.iter().all(|arg| arg.as_str().is_some_and(|arg|
+        DEFAULT_PROFILE_OPTIONS.contains(&arg) || UNMARKED_CHROME_ARGS.contains(&arg)))
+}
+
+fn default_chrome_status(response: &mut Value, started: bool, enabled: bool) {
+    if (!started || !enabled) && let Some(server) = response.get_mut("data").and_then(Value::as_array_mut)
+        .and_then(|servers| servers.iter_mut().find(|s| s["name"] == "devez-chrome"))
+    {
+        server["runtimeStatus"] = json!(if enabled { "Next session" } else { "disabled" });
+        server["tools"] = json!({});
+    }
+}
+
+/// `shared` is Devez Vibe's shared Chrome server (chrome.rs): the default for a thread,
+/// and the replacement for a registration on the default profile, so every session
+/// joins one window that keeps its sign-ins. config.toml and plain Codex are unchanged.
+fn add_chrome_mcp(params: &mut Value, configured: &Value, shared: Option<&Value>) -> bool {
     let overrides = params["config"].as_object();
     if overrides.is_some_and(|config| config.iter().any(|(key, value)|
         key.starts_with("mcp_servers") && (key.to_ascii_lowercase().contains("chrome") || value.to_string().to_ascii_lowercase().contains("chrome")))) {
         return false;
     }
-    // Respect user/project Chrome servers, including an explicitly disabled one;
-    // an enabled chrome-devtools-mcp keeps its settings and gains only the
-    // arguments above, for this thread (config.toml and plain Codex unchanged).
+    // Preserve the enabled flag. An initially disabled server also needs its
+    // command override when Codex reloads it after the user enables it.
     let servers = configured.get("mcp_servers").and_then(Value::as_object);
     if servers.is_some_and(|servers| servers.iter().any(|(name, server)|
         name.to_ascii_lowercase().contains("chrome")
             || server.to_string().contains("chrome-devtools-mcp"))) {
-        let mut unmarked = Vec::new();
+        let mut changes = Vec::new();
         for (name, server) in servers.into_iter().flatten() {
             let Some(command) = server["command"].as_str() else { continue };
             // Malformed args are left to Codex rather than replaced.
             let args = match &server["args"] { Value::Null => Vec::new(), Value::Array(args) => args.clone(), _ => continue };
-            let launch = format!("{command} {}", Value::Array(args.clone()));
+            let Some(options) = chrome_options(command, &args) else { continue };
+            // Codex accepts a quoted name with a dot, which the dotted key would split.
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                continue;
+            }
+            if let Some(shared) = shared && uses_default_profile(options) {
+                // Its env stays; only the process it starts changes. Codex's default 10 s
+                // startup can't cover the first npx download of the pinned package.
+                changes.push((format!("mcp_servers.{name}.command"), shared["command"].clone()));
+                changes.push((format!("mcp_servers.{name}.args"), shared["args"].clone()));
+                if server["startup_timeout_sec"].as_f64().is_none_or(|seconds| seconds < 120.0) {
+                    changes.push((format!("mcp_servers.{name}.startup_timeout_sec"), json!(120)));
+                }
+                continue;
+            }
             // 0.12 and older lack --ignoreDefaultChromeArg (0.12.1 ignores it, older
-            // ones are unchecked), so 0.x pins stay as they are. Codex accepts a
-            // quoted name with a dot, which the dotted key would split.
-            if server.get("enabled") == Some(&json!(false))
-                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                || !launch.contains("chrome-devtools-mcp") || launch.contains("chrome-devtools-mcp@0.") {
+            // ones are unchecked), so 0.x pins stay as they are.
+            if server["enabled"] == false || args.iter().any(|arg| arg.as_str().is_some_and(|s| s.starts_with("chrome-devtools-mcp@0."))) {
                 continue;
             }
             let mut extended = args.clone();
@@ -715,31 +786,34 @@ fn add_chrome_mcp(params: &mut Value, configured: &Value) -> bool {
                 if !args.contains(&json!(arg)) { extended.push(json!(arg)); }
             }
             if extended.len() > args.len() {
-                unmarked.push((format!("mcp_servers.{name}.args"), Value::Array(extended)));
+                changes.push((format!("mcp_servers.{name}.args"), Value::Array(extended)));
             }
         }
-        if unmarked.is_empty() { return false; }
+        if changes.is_empty() { return false; }
         if params["config"].is_null() { params["config"] = json!({}); }
         let Some(config) = params["config"].as_object_mut() else { return false };
-        config.extend(unmarked);
+        config.extend(changes);
         return true;
     }
     if params["config"].is_null() { params["config"] = json!({}); }
     if let Some(config) = params["config"].as_object_mut() {
-        // --isolated gives each session a temporary profile. The default profile is
-        // shared by every session and any other chrome-devtools-mcp, but Chrome runs
-        // one process per profile: later sessions failed with "browser is already
-        // running", and a window one session resized reopened at that size. A killed
-        // backend leaves its temporary profile; child_process sweeps those.
-        let mut args = vec!["/d", "/s", "/c", "npx", "--yes", "chrome-devtools-mcp@1.12.0",
-            "--channel=stable", "--isolated", "--no-usage-statistics", "--no-performance-crux"];
-        args.extend(UNMARKED_CHROME_ARGS);
-        config.insert("mcp_servers.devez-chrome".to_owned(), json!({
-            "command": "cmd.exe",
-            "args": args,
-            "startup_timeout_sec": 120,
-            "tool_timeout_sec": 180
-        }));
+        let mut server = if let Some(shared) = shared {
+            json!({"command": shared["command"], "args": shared["args"],
+                "enabled": crate::chrome::default_codex_enabled(),
+                "env": {(crate::chrome::DEFAULT_CODEX_ENV): "1"}})
+        } else {
+            // Without the shared Chrome, --isolated gives each session a temporary
+            // profile: the default one allows one session at a time ("browser is
+            // already running"). A killed backend leaves its temporary profile;
+            // child_process sweeps those.
+            let mut args = vec!["/d", "/s", "/c", "npx", "--yes", "chrome-devtools-mcp@1.12.0",
+                "--channel=stable", "--isolated", "--no-usage-statistics", "--no-performance-crux"];
+            args.extend(UNMARKED_CHROME_ARGS);
+            json!({"command": "cmd.exe", "args": args})
+        };
+        server["startup_timeout_sec"] = json!(120);
+        server["tool_timeout_sec"] = json!(180);
+        config.insert("mcp_servers.devez-chrome".to_owned(), server);
         return true;
     }
     false
@@ -1195,6 +1269,36 @@ pub(crate) fn resolve_command(command: &Path) -> PathBuf {
     command.to_path_buf()
 }
 
+/// Codex takes the Chrome MCP server (add_chrome_mcp) only from a thread request,
+/// so every Windows thread/start, resume and fork carries it, the router's own
+/// resume after an app-server restart included.
+async fn add_chrome_to_thread(client: &AppServerClient, params: &mut Value) -> Result<()> {
+    if !cfg!(windows) { return Ok(()); }
+    let saved = if let Some(thread) = params.get("threadId") {
+        Some(client.request("thread/read", json!({"threadId": thread, "includeTurns": false})).await?["thread"].clone())
+    } else { None };
+    let mut config_cwd = params.get("cwd").cloned().filter(|cwd| !cwd.is_null());
+    if config_cwd.is_none() && let Some(saved) = &saved {
+        config_cwd = saved.get("cwd").cloned();
+    }
+    let configured = client.request("config/read", json!({
+        "cwd": config_cwd, "includeLayers": false
+    })).await?;
+    // A resume config override otherwise replaces the recorded model/effort.
+    if saved.as_ref().is_none_or(|thread| thread["model"].is_string())
+        && add_chrome_mcp(params, &configured["config"], crate::chrome::mcp_server().as_ref())
+        && let Some(saved) = saved
+    {
+        if params["model"].is_null() { params["model"] = saved["model"].clone(); }
+        let effort = params.get("effort").filter(|effort| !effort.is_null())
+            .or_else(|| saved.get("reasoningEffort").filter(|effort| !effort.is_null())).cloned();
+        if let Some(effort) = effort {
+            params["config"].as_object_mut().unwrap().entry("model_reasoning_effort").or_insert(effort);
+        }
+    }
+    Ok(())
+}
+
 async fn request_with_permissions(
     client: &AppServerClient,
     method: &str,
@@ -1233,6 +1337,8 @@ async fn request_with_permissions(
                     resume[key] = value.clone();
                 }
             }
+            // A failed lookup leaves this resume as it was, without Chrome.
+            let _ = add_chrome_to_thread(client, &mut resume).await;
             response = match client.request("thread/resume", resume).await {
                 Ok(_) => client.request(method, attempt).await,
                 Err(error) => Err(error),
@@ -1599,6 +1705,7 @@ mod tests {
         let (outbound, messages) = mpsc::unbounded_channel();
         (AppServerClient {
             outbound: Arc::new(StdMutex::new(Some(outbound))),
+            default_chrome: Default::default(),
             pending: Arc::new(StdMutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(1)),
             closed: watch::channel(false).0,
@@ -1855,6 +1962,7 @@ mod tests {
         let pending = Arc::new(StdMutex::new(HashMap::new()));
         let client = AppServerClient {
             outbound: Arc::new(StdMutex::new(Some(outbound))),
+            default_chrome: Default::default(),
             pending: pending.clone(), next_id: Arc::new(AtomicU64::new(1)),
             closed: watch::channel(false).0,
         };
@@ -1912,6 +2020,7 @@ mod tests {
         let (outbound, _inbox) = mpsc::unbounded_channel();
         let client = AppServerClient {
             outbound: Arc::new(StdMutex::new(Some(outbound))),
+            default_chrome: Default::default(),
             pending: Arc::new(StdMutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(1)),
             closed: watch::channel(false).0,
@@ -1950,6 +2059,7 @@ mod tests {
             let pending = Arc::new(StdMutex::new(HashMap::new()));
             let client = AppServerClient {
                 outbound: Arc::new(StdMutex::new(Some(outbound))),
+                default_chrome: Default::default(),
                 pending: pending.clone(), next_id: Arc::new(AtomicU64::new(1)),
             closed: watch::channel(false).0,
             };
@@ -1995,11 +2105,29 @@ mod tests {
         }});
         let first = messages.recv().await.unwrap();
         route_message(json!({"id":first["id"],"error":{"code":-32600,"message":"thread not found: saved-thread"}}), &client.pending, &events).await;
+        if cfg!(windows) {
+            // The router's resume carries the user's Chrome MCP arguments too.
+            let read = timeout(Duration::from_secs(1), messages.recv()).await.unwrap().unwrap();
+            assert_eq!(read["method"], "thread/read");
+            route_message(json!({"id":read["id"],"result":{"thread":{"model":"gpt-6-luna","reasoningEffort":"low","cwd":"C:\\work"}}}),
+                &client.pending, &events).await;
+            let config = timeout(Duration::from_secs(1), messages.recv()).await.unwrap().unwrap();
+            assert_eq!((config["method"].as_str(), config["params"]["cwd"].as_str()), (Some("config/read"), Some("C:\\work")));
+            route_message(json!({"id":config["id"],"result":{"config":{"mcp_servers":{
+                "chrome-devtools":{"command":"npx","args":["-y","chrome-devtools-mcp@latest"]}}}}}), &client.pending, &events).await;
+        }
         let resume = timeout(Duration::from_secs(1), messages.recv()).await.unwrap().unwrap();
         assert_eq!(resume["method"], "thread/resume");
         assert_eq!(resume["params"]["threadId"], "saved-thread");
         assert_eq!(resume["params"]["permissions"], ":read-only");
         assert!(resume["params"].get("input").is_none());
+        if cfg!(windows) {
+            // The registration on the default profile joins the shared Chrome.
+            let shared = crate::chrome::mcp_server().unwrap();
+            assert_eq!(resume["params"]["config"]["mcp_servers.chrome-devtools.args"], shared["args"]);
+            assert_eq!(resume["params"]["model"], "gpt-6-luna");
+            assert_eq!(resume["params"]["config"]["model_reasoning_effort"], "low");
+        }
         route_message(json!({"id":resume["id"],"result":{"thread":{"id":"saved-thread"}}}), &client.pending, &events).await;
         let retry = messages.recv().await.unwrap();
         assert_eq!(retry["method"], "turn/start");
@@ -2007,6 +2135,28 @@ mod tests {
         route_message(json!({"id":retry["id"],"result":{"turn":{"id":"next"}}}), &client.pending, &events).await;
         assert!(task.await.unwrap().is_ok());
         assert!(messages.try_recv().is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_failed_chrome_lookup_still_resumes_an_unloaded_codex_turn() {
+        let (client, mut messages) = computer_test_client();
+        let (events, _) = mpsc::unbounded_channel();
+        let task = tokio::spawn({ let client = client.clone(); async move {
+            request_with_permissions(&client, "turn/start", json!({"threadId":"saved-thread"})).await
+        }});
+        let first = messages.recv().await.unwrap();
+        route_message(json!({"id":first["id"],"error":{"code":-32600,"message":"thread not found: saved-thread"}}), &client.pending, &events).await;
+        let read = timeout(Duration::from_secs(1), messages.recv()).await.unwrap().unwrap();
+        assert_eq!(read["method"], "thread/read");
+        route_message(json!({"id":read["id"],"error":{"code":-32603,"message":"unavailable"}}), &client.pending, &events).await;
+        let resume = timeout(Duration::from_secs(1), messages.recv()).await.unwrap().unwrap();
+        assert_eq!(resume["method"], "thread/resume");
+        assert!(resume["params"].get("config").is_none());
+        route_message(json!({"id":resume["id"],"result":{"thread":{"id":"saved-thread"}}}), &client.pending, &events).await;
+        let retry = messages.recv().await.unwrap();
+        route_message(json!({"id":retry["id"],"result":{"turn":{"id":"next"}}}), &client.pending, &events).await;
+        assert!(task.await.unwrap().is_ok());
     }
 
     #[tokio::test(start_paused = true)]
@@ -2074,8 +2224,19 @@ mod tests {
 
     #[test]
     fn chrome_mcp_preserves_user_servers_and_thread_options() {
+        let shared = json!({"command": "C:\\dvz.exe", "args": ["chrome-mcp", "--launcher", r"\\.\pipe\devez-chrome-1"]});
+        // A thread without a Chrome server joins the shared Chrome window.
         let mut params = json!({"config": {"model_reasoning_effort": "high"}});
-        add_chrome_mcp(&mut params, &json!({}));
+        assert!(add_chrome_mcp(&mut params, &json!({}), Some(&shared)));
+        let chrome = &params["config"]["mcp_servers.devez-chrome"];
+        assert_eq!((&chrome["command"], &chrome["args"]), (&shared["command"], &shared["args"]));
+        assert_eq!(chrome["tool_timeout_sec"], 180);
+        assert_eq!(chrome["env"][crate::chrome::DEFAULT_CODEX_ENV], "1");
+        assert_eq!(chrome["enabled"], true);
+        assert_eq!(params["config"]["model_reasoning_effort"], "high");
+        // Without it, each session gets a temporary profile.
+        let mut params = json!({"config": {"model_reasoning_effort": "high"}});
+        assert!(add_chrome_mcp(&mut params, &json!({}), None));
         let chrome = &params["config"]["mcp_servers.devez-chrome"];
         assert_eq!(chrome["command"], "cmd.exe");
         let args = chrome["args"].as_array().unwrap();
@@ -2088,49 +2249,113 @@ mod tests {
             assert!(args.contains(&json!(arg)), "{arg}");
         }
         assert_eq!(chrome["tool_timeout_sec"], 180);
-        assert_eq!(params["config"]["model_reasoning_effort"], "high");
-        // A user's own chrome-devtools-mcp keeps its settings and gains only the
-        // missing arguments; no second Chrome server is added.
-        let mut user = json!({"config": {"model_reasoning_effort": "high"}});
-        assert!(add_chrome_mcp(&mut user, &json!({"mcp_servers": {
-            "chrome-devtools": {"command": "npx", "args": ["-y", "chrome-devtools-mcp@latest",
-                "--chromeArg=--test-type"], "startup_timeout_sec": 120.0},
+        // A registration on the default profile joins the shared Chrome under its own
+        // name, keeping its env and timeouts; no second Chrome server is added.
+        let registered = json!({"mcp_servers": {
+            "chrome-devtools": {"command": "npx", "args": ["-y", "chrome-devtools-mcp@latest", "--no-usage-statistics"],
+                "env": {"A": "1"}, "startup_timeout_sec": 120.0},
             "docs": {"url": "https://example.test/mcp"}
-        }})));
+        }});
+        let mut user = json!({"config": {"model_reasoning_effort": "high"}});
+        assert!(add_chrome_mcp(&mut user, &registered, Some(&shared)));
         assert_eq!(user, json!({"config": {"model_reasoning_effort": "high",
-            "mcp_servers.chrome-devtools.args": ["-y", "chrome-devtools-mcp@latest", "--chromeArg=--test-type",
-                "--ignoreDefaultChromeArg=--enable-automation",
-                "--chromeArg=--disable-blink-features=AutomationControlled"]}}));
-        let mut fresh = json!({});
-        assert!(add_chrome_mcp(&mut fresh, &json!({"mcp_servers": {
-            "chrome-devtools": {"command": "npx", "args": ["-y", "chrome-devtools-mcp"]},
-            "installed": {"command": "chrome-devtools-mcp"}}})));
-        assert_eq!(fresh["config"].as_object().unwrap().len(), 2);
-        assert_eq!(fresh["config"]["mcp_servers.installed.args"], json!(UNMARKED_CHROME_ARGS));
-        for servers in [
-            json!({"chrome-devtools": {"enabled": false, "command": "npx", "args": ["chrome-devtools-mcp@latest"]}}),
-            json!({"chrome-devtools": {"command": "npx", "args": ["chrome-devtools-mcp@0.12.0"]}}),
-            json!({"chrome.dev": {"command": "npx", "args": ["chrome-devtools-mcp@latest"]}}),
-            json!({"chrome-devtools": {"command": "npx", "args": "chrome-devtools-mcp@latest"}}),
-            json!({"wrapped": {"command": "node", "args": ["server.js"], "env": {"TARGET": "chrome-devtools-mcp"}}}),
-            json!({"chrome": {"command": "node", "args": ["launch.mjs"]}}),
-            json!({"chrome-devtools": {"url": "http://127.0.0.1:9000/mcp"}}),
-            json!({"custom": {"command": "npx", "args":
-                ([&["chrome-devtools-mcp@custom"][..], &UNMARKED_CHROME_ARGS].concat())}}),
-        ] {
-            let mut original = json!({"config": {"model_reasoning_effort": "high"}});
-            let before = original.clone();
-            assert!(!add_chrome_mcp(&mut original, &json!({"mcp_servers": servers})));
-            assert_eq!(original, before);
+            "mcp_servers.chrome-devtools.command": shared["command"],
+            "mcp_servers.chrome-devtools.args": shared["args"]}}));
+        // Without a long enough startup timeout, the first npx download would fail it.
+        let mut quick = json!({});
+        assert!(add_chrome_mcp(&mut quick, &json!({"mcp_servers": {
+            "chrome-devtools": {"command": "npx", "args": ["chrome-devtools-mcp"], "startup_timeout_sec": 10}}}), Some(&shared)));
+        assert_eq!(quick["config"]["mcp_servers.chrome-devtools.startup_timeout_sec"], 120);
+        let mut disabled = json!({});
+        let off = json!({"mcp_servers":{"chrome-devtools": {"enabled": false, "command": "npx", "args": ["chrome-devtools-mcp@latest"]}}});
+        assert!(add_chrome_mcp(&mut disabled, &off, Some(&shared)));
+        assert_eq!(disabled["config"]["mcp_servers.chrome-devtools.command"], shared["command"]);
+        assert!(disabled["config"].get("mcp_servers.chrome-devtools.enabled").is_none());
+        assert!(!add_chrome_mcp(&mut json!({}), &off, None));
+        // Without the shared Chrome, or when it picks its own browser, a registration
+        // keeps its process and gains only the missing arguments.
+        let mut user = json!({"config": {}});
+        assert!(add_chrome_mcp(&mut user, &registered, None));
+        assert_eq!(user["config"]["mcp_servers.chrome-devtools.args"], json!(["-y", "chrome-devtools-mcp@latest",
+            "--no-usage-statistics", "--ignoreDefaultChromeArg=--enable-automation",
+            "--chromeArg=--disable-blink-features=AutomationControlled", "--chromeArg=--test-type"]));
+        let mut custom = json!({});
+        assert!(add_chrome_mcp(&mut custom, &json!({"mcp_servers": {
+            "chrome-devtools": {"command": "npx", "args": ["-y", "chrome-devtools-mcp@latest", "--chromeArg=--test-type", "--headless"]},
+            "installed": {"command": "chrome-devtools-mcp", "args": ["--isolated"]}}}), Some(&shared)));
+        assert_eq!(custom["config"].as_object().unwrap().len(), 2);
+        assert_eq!(custom["config"]["mcp_servers.chrome-devtools.args"], json!(["-y", "chrome-devtools-mcp@latest",
+            "--chromeArg=--test-type", "--headless", "--ignoreDefaultChromeArg=--enable-automation",
+            "--chromeArg=--disable-blink-features=AutomationControlled"]));
+        assert_eq!(custom["config"]["mcp_servers.installed.args"], json!([&["--isolated"][..], &UNMARKED_CHROME_ARGS].concat()));
+        for shared in [None, Some(&shared)] {
+            for servers in [
+                json!({"shell": {"command": "cmd.exe", "args": ["/d", "/s", "/c", "npx -y chrome-devtools-mcp@latest --isolated"]}}),
+                json!({"profile": {"command": "cmd", "args": ["/c", "npx chrome-devtools-mcp --userDataDir=C:\\alternate"]}}),
+                json!({"profile": {"command": "cmd", "args": ["/c", "npx chrome-devtools-mcp --userDataDir=C:\\chrome-devtools-mcp"]}}),
+                json!({"custom": {"command": "node", "args": ["C:\\bin\\chrome-devtools-mcp-wrapper.mjs"]}}),
+                json!({"chrome-devtools": {"command": "npx", "args": ["chrome-devtools-mcp@0.12.0", "--headless"]}}),
+                json!({"chrome.dev": {"command": "npx", "args": ["chrome-devtools-mcp@latest"]}}),
+                json!({"chrome-devtools": {"command": "npx", "args": "chrome-devtools-mcp@latest"}}),
+                json!({"wrapped": {"command": "node", "args": ["server.js"], "env": {"TARGET": "chrome-devtools-mcp"}}}),
+                json!({"chrome": {"command": "node", "args": ["launch.mjs"]}}),
+                json!({"chrome-devtools": {"url": "http://127.0.0.1:9000/mcp"}}),
+                json!({"custom": {"command": "npx", "args":
+                    ([&["chrome-devtools-mcp@custom", "--headless"][..], &UNMARKED_CHROME_ARGS].concat())}}),
+            ] {
+                let mut original = json!({"config": {"model_reasoning_effort": "high"}});
+                let before = original.clone();
+                assert!(!add_chrome_mcp(&mut original, &json!({"mcp_servers": servers}), shared));
+                assert_eq!(original, before);
+            }
+            let mut explicit = json!({"config": {"mcp_servers.chrome-devtools.enabled": false}});
+            let before = explicit.clone();
+            add_chrome_mcp(&mut explicit, &json!({}), shared);
+            assert_eq!(explicit, before);
+            let mut nested = json!({"config": {"mcp_servers": {"devez-chrome": {"enabled": false}}}});
+            let before = nested.clone();
+            assert!(!add_chrome_mcp(&mut nested, &json!({}), shared));
+            assert_eq!(nested, before);
         }
-        let mut explicit = json!({"config": {"mcp_servers.chrome-devtools.enabled": false}});
-        let before = explicit.clone();
-        add_chrome_mcp(&mut explicit, &json!({}));
-        assert_eq!(explicit, before);
-        let mut nested = json!({"config": {"mcp_servers": {"devez-chrome": {"enabled": false}}}});
-        let before = nested.clone();
-        assert!(!add_chrome_mcp(&mut nested, &json!({})));
-        assert_eq!(nested, before);
+        let words = |args: &[&str]| args.iter().map(|arg| json!(arg)).collect::<Vec<_>>();
+        let default_profile = |command, args: &[&str]| chrome_options(command, &words(args)).is_some_and(uses_default_profile);
+        assert!(default_profile("npx", &["-y", "chrome-devtools-mcp@latest"]));
+        assert!(default_profile("cmd", &["/c", "npx", "chrome-devtools-mcp", "--no-usage-statistics", "--channel=stable"]));
+        assert!(default_profile("C:\\node\\npx.cmd", &["--yes", "chrome-devtools-mcp@1.12.0"]));
+        assert!(default_profile("chrome-devtools-mcp", &[]));
+        for args in [["chrome-devtools-mcp", "--isolated"], ["chrome-devtools-mcp", "--userDataDir=C:\\p"],
+            ["chrome-devtools-mcp", "--browserUrl=http://127.0.0.1:9222"], ["chrome-devtools-mcp", "--channel=beta"]] {
+            assert!(!default_profile("npx", &args), "{args:?}");
+        }
+        assert!(!default_profile("node", &["server.js"]));
+    }
+
+    #[tokio::test]
+    async fn only_auto_registered_chrome_uses_the_vibe_toggle() {
+        let (client, mut messages) = computer_test_client();
+        let (events, _) = mpsc::unbounded_channel();
+        let shared = json!({"command":"dvz.exe","args":["chrome-mcp","--launcher","pipe"]});
+        for (id, configured, expected) in [
+            ("auto", json!({}), Some(true)),
+            ("user", json!({"mcp_servers":{"devez-chrome":{"command":"npx","args":["chrome-devtools-mcp"]}}}), None),
+        ] {
+            let mut params = json!({});
+            assert!(add_chrome_mcp(&mut params, &configured, Some(&shared)));
+            let (reply, ()) = tokio::join!(client.request("thread/start", params), async {
+                let sent = messages.recv().await.unwrap();
+                route_message(json!({"id":sent["id"],"result":{"thread":{"id":id}}}), &client.pending, &events).await;
+            });
+            reply.unwrap();
+            assert_eq!(client.default_chrome_at_start(id), expected);
+        }
+        for (started, enabled, status) in [(true, false, "disabled"), (false, true, "Next session"), (true, true, "connected")] {
+            let mut listing = json!({"data":[{"name":"devez-chrome","runtimeStatus":"connected","tools":{"list_pages":{}}},
+                {"name":"other","runtimeStatus":"connected"}]});
+            default_chrome_status(&mut listing, started, enabled);
+            assert_eq!(listing["data"][0]["runtimeStatus"], status);
+            assert_eq!(listing["data"][0]["tools"]["list_pages"].is_object(), started && enabled);
+            assert_eq!(listing["data"][1]["runtimeStatus"], "connected");
+        }
     }
 
     #[tokio::test]
@@ -2191,7 +2416,7 @@ mod tests {
             "config": {"model_reasoning_effort": "low"},
             "developerInstructions": "Use only devez-chrome MCP tools for this browser test. Do not use Computer Use, shell, or another browser. If a tool denies access, stop and report it."
         });
-        add_chrome_mcp(&mut thread_params, &json!({}));
+        add_chrome_mcp(&mut thread_params, &json!({}), None);
         let args = thread_params["config"]["mcp_servers.devez-chrome"]["args"].as_array_mut().unwrap();
         if existing {
             // Test access is limited to the owned page; other personal tabs are detached.
@@ -2719,6 +2944,7 @@ mod tests {
         let pending = Arc::new(StdMutex::new(HashMap::new()));
         let client = AppServerClient {
             outbound: Arc::new(std::sync::Mutex::new(Some(outbound))),
+            default_chrome: Default::default(),
             pending: pending.clone(),
             next_id: Arc::new(AtomicU64::new(1)),
             closed: watch::channel(false).0,

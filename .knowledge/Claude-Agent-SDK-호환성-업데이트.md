@@ -119,7 +119,7 @@ TUI를 띄우지 않고 실제 에이전트 동작을 확인할 때는 브리지
 - SDK는 MCP 서버를 세션 시작 뒤 비동기로 연결한다. Codex의 `mcpServer/startupStatus/updated` 같은 알림이 없고, 실패 사유는 `mcpServerStatus()`의 `failed`+`error`로만 알 수 있다. 매 턴 `system/init`의 `mcp_servers`에는 상태만 있고 오류 문구가 없다.
 - 인증이 필요하거나 만료된 서버는 `error` 없이 `needs-auth`로 온다. claude.ai 커넥터는 `scope`/`source`가 `claudeai`이며, claude.ai 설정에서만 승인할 수 있다.
 - SDK `Query`에는 MCP OAuth 메서드가 없다. DevezVibe의 Claude `/mcp login`은 `reconnectMcpServer`만 호출하며, 이 호출로 로그인이 실제로 진행되는지는 확인하지 않았다.
-- Windows의 브리지는 사용자가 등록한 `chrome-devtools-mcp`를 같은 이름의 SDK `mcpServers`로 다시 넘겨 크롬 표시 인자를 붙인다. 이 방식은 Claude Code의 세 가지 동작에 기댄다. 첫째, 같은 이름의 SDK 서버가 user·local 등록을 대체하고 하나만 뜬다. 둘째, 프로젝트에서 끈 이름(`disabledMcpServers`)이 SDK 서버에도 적용된다. 셋째, local 범위 키가 원본 저장소 루트다. SDK를 올릴 때마다 이 세 가지를 다시 확인한다. 2.1.353 실측과 재현 방법은 [크롬 작업 창 로그인과 프로필 관리](Claude-Codex-크롬-로그인과-프로필.md)에 있다.
+- 윈도우에서 브리지는 기본 프로필을 쓰는 `chrome-devtools-mcp`를 같은 이름의 SDK `mcpServers`로 넘겨 공유 창에 연결한다. SDK를 올릴 때는 사용자·로컬 등록이 각각 하나만 뜨는지, 프로젝트에서 끈 이름(`disabledMcpServers`)이 꺼진 상태를 유지하는지, 워크트리와 하위 폴더의 로컬 등록을 원본 저장소 루트로 찾는지 확인한다. 격리 옵션을 포함한 한 줄 셸 명령은 원래 등록으로 남고 별도 서버가 생기지 않아야 한다. 실측 기록은 [크롬 작업 창 로그인과 프로필 관리](Claude-Codex-크롬-로그인과-프로필.md)에 있다.
 - MCP 시작 실패는 사용자 요청(2026-10-02)으로 채팅 경고를 띄우지 않고 `/mcp` 목록에만 표시한다. 1.9.36에서 브리지가 세션 시작 후 상태를 조회해 경고를 보내게 했지만, claude.ai 커넥터마다 경고가 떠서 제거했다. Claude `/mcp` 목록은 실패·인증 필요 서버를 직접 포함하므로 별도 감시가 필요 없다.
 
 ## 턴 오류 종류
