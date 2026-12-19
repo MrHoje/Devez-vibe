@@ -1,6 +1,6 @@
 # 크롬 작업 창 로그인과 프로필 관리 (Claude, Codex)
 
-## 공유 크롬 창 (1.11.90 다음 배포부터, Windows)
+## 공유 크롬 창 (1.11.91부터, Windows)
 
 윈도우에서 Claude와 Codex가 전용 크롬 창과 저장된 로그인을 함께 쓴다. 이 절은 현재 동작을 설명한다. 아래의 원본·복사본 절에는 예전 로컬 실행기 동작을 기록했다.
 
@@ -21,7 +21,7 @@
 | Claude 주입 | 본 프로세스가 브리지에 `DEVEZ_CHROME_MCP`로 실행 명령을 넘긴다. 브리지의 `chromeOptions`와 `chromeServers`는 Codex와 같은 규칙으로 user·local 등록을 같은 이름의 SDK 서버로 대체한다. 크롬 등록이 하나도 없으면 `devez-chrome`을 더한다. `.mcp.json` 이름은 건드리지 않고, 그 이름이 크롬이면 기본 서버도 더하지 않는다. [브리지](../npm/bridge/claude-agent-sdk-bridge.mjs#L885), [환경 변수](../src/claude.rs#L188) |
 | 지침 | 두 제공자 모두 첫 `new_page` 호출에 작업 주소를 직접 넘긴다. 기존 탭을 선점하지 않고 자기가 연 탭만 다룬다. 크기 검사는 `emulate`로 한다. 공유 창을 바꾸는 `resize_page`와 공유 로그인을 사용하지 않는 `isolatedContext`는 피한다. [Codex 지침](../src/main.rs#L5959), [Claude 지침](../src/main.rs#L5992) |
 
-- **보안** 공유 창을 쓰는 동안 `127.0.0.1`의 인증 없는 디버깅 포트가 열린다. 같은 PC에서 실행 중인 다른 프로그램도 공유 창과 로그인에 접근할 수 있다. 브라우저 주소 대조는 다른 창을 잘못 닫는 문제를 막기 위한 검사다. 외부 프로그램의 연결을 인증하는 기능은 없다. 미저장 확인을 기다리는 동안 포트가 열려 있다. 본 프로세스를 강제 종료하면 창이 보이지 않아도 포트가 남을 수 있다. 개인 크롬과는 프로필이 분리돼 있다. 파이프는 원격 클라이언트를 거부한다. 남은 위험의 수용은 배포 전에 다시 확인한다.
+- **보안** 공유 창을 쓰는 동안 `127.0.0.1`의 인증 없는 디버깅 포트가 열린다. 같은 PC에서 실행 중인 다른 프로그램도 공유 창과 로그인에 접근할 수 있다. 브라우저 주소 대조는 다른 창을 잘못 닫는 문제를 막기 위한 검사다. 외부 프로그램의 연결을 인증하는 기능은 없다. 미저장 확인을 기다리는 동안 포트가 열려 있다. 본 프로세스를 강제 종료하면 창이 보이지 않아도 포트가 남을 수 있다. 개인 크롬과는 프로필이 분리돼 있다. 파이프는 원격 클라이언트를 거부한다. 배포 전 사용자에게 같은 PC의 다른 프로그램이 접근할 수 있다는 점과 강제 종료 때 포트가 남는 경우를 안내했다.
 
 - **알려진 한계** 세션마다 탭 번호가 달라도 공유 창의 탭 목록과 로그인은 공유한다. 기존 번호의 오용은 차단하지만 접근 권한을 분리하는 기능은 아니다. 사이트가 나가기 확인을 제공하지 않으면 브라우저가 미저장 여부를 판단할 수 없다. 윈도우 전용이며 플러그인 제공 크롬 MCP와 기본 서버가 함께 표시될 수 있다. 크롬 MCP를 갱신할 때는 `McpContext`의 탭 처리, `StdioServerTransport`의 도구 설명과 버전 검사를 함께 점검하고 `cargo build` 후 `node scripts/test-chrome-tabs.mjs`를 실행한다.
 
@@ -76,11 +76,11 @@
 
 공통 실행기는 `%LOCALAPPDATA%\devez-chrome\launch.mjs`이고 바로 옆의 `master`가 원본이다. 양쪽 설정은 각각 이 실행기를 지정한다. 한쪽 설정 변경은 다른 쪽에 전파되지 않는다. 다른 PC에 패키지만 설치하면 배포 기본값이 적용된다.
 
-- 윈도우용 Codex는 `thread/start`, `thread/resume`, `thread/fork` 요청 시 작업 디렉터리 기준으로 `config/read`를 호출한다. 저장된 스레드를 사용할 때는 저장 모델 정보도 확인한다. 이 처리는 `add_chrome_to_thread`에 있다. 앱 서버가 재시작되면 라우터가 `turn/start`의 `thread not found` 뒤 스레드를 스스로 다시 연다. 1.11.90까지는 이 자동 재개가 `config` 없이 나가서, 사용자 등록 크롬은 인자 없이, 기본 `devez-chrome`은 빠진 채 열렸다. 다음 배포부터는 이 경로도 같은 함수를 거친다. 조회가 실패하면 예전처럼 크롬 설정 없이 재개한다. [요청 처리](../src/app_server.rs#L1275), [자동 재개](../src/app_server.rs#L1341)
+- 윈도우용 Codex는 `thread/start`, `thread/resume`, `thread/fork` 요청 시 작업 디렉터리 기준으로 `config/read`를 호출한다. 저장된 스레드를 사용할 때는 저장 모델 정보도 확인한다. 이 처리는 `add_chrome_to_thread`에 있다. 앱 서버가 재시작되면 라우터가 `turn/start`의 `thread not found` 뒤 스레드를 스스로 다시 연다. 1.11.90까지는 이 자동 재개가 `config` 없이 나가서, 사용자 등록 크롬은 인자 없이, 기본 `devez-chrome`은 빠진 채 열렸다. 버전 1.11.91부터는 이 경로도 같은 함수를 거친다. 조회가 실패하면 예전처럼 크롬 설정 없이 재개한다. [요청 처리](../src/app_server.rs#L1275), [자동 재개](../src/app_server.rs#L1341)
 - 함수 `add_chrome_mcp`는 기존 서버 이름에 `chrome`이 있거나 서버 설정에 `chrome-devtools-mcp`가 있으면 기본 서버를 추가하지 않는다. 명시적 비활성화와 요청별 크롬 설정도 존중한다. 1.11.89까지는 이 경우 사용자 등록을 그대로 썼다. 그래서 1.11.87의 표시 관련 인자가 적용되지 않았고, 크롬이 `--enable-automation`으로 떴다. 1.11.90에서는 켜져 있고 `command`나 `args`에 `chrome-devtools-mcp`가 있는 등록에 빠진 인자만 스레드 설정 `mcp_servers.<이름>.args`로 붙인다. `env` 같은 다른 값에만 그 문자열이 있는 등록은 대상이 아니다. `args`가 배열이 아닌 잘못된 등록은 바꾸지 않는다. `@0.` 버전 고정도 건너뛴다. 0.12.0 이하에는 `--ignoreDefaultChromeArg`가 없고 0.13.0부터 있다. 검토자가 실행해 보니 0.12.1은 이 인자를 무시했다. 그보다 오래된 버전은 확인하지 않아 0.x 전체를 그대로 둔다. 영문, 숫자, `-`, `_` 밖의 문자가 든 이름도 건너뛴다. Codex는 따옴표로 감싼 `"chrome.dev"` 같은 이름도 받아들이는데, 점이 있으면 점 경로 키가 다른 위치를 가리키기 때문이다. 이 함수는 Windows에서만 호출된다. 인자를 붙였으면 `true`를 돌려준다. 그래서 재개할 때 저장된 모델과 추론 강도를 보존하는 처리도 기본 서버 주입 때와 같게 탄다. [기본 서버 주입](../src/app_server.rs#L747), [인자 목록](../src/app_server.rs#L689)
 - 프로젝트의 Claude 브리지에서 `makeOptions`는 사용자, 프로젝트, 로컬 설정을 읽는다. 이 PC의 `chrome-devtools` 등록은 사용자 설정에 있다. 당시 1.11.90의 Windows에서는 `unmarkedChromeServers`가 Claude 설정 파일(`CLAUDE_CONFIG_DIR` 또는 홈의 `.claude.json`)에서 사용자 범위와 로컬 범위 등록을 읽는다. 그중 `command`나 `args`에 `chrome-devtools-mcp`가 있는 stdio 등록에 인자를 붙여 같은 이름의 SDK 서버로 넘긴다. 설정 파일이 없지 않은데 읽지 못하면 표시 인자 없이 사용자 등록으로 시작한다. 이때 브리지 표준 오류에 `Chrome MCP arguments skipped`를 남긴다. 로컬 범위의 키는 `claudeProjectKey`가 Claude Code와 같게 계산한다. 하위 폴더에서는 git 루트를, 연결된 워크트리에서는 `.git` 파일의 `gitdir`와 `commondir`를 따라간 원본 저장소 루트를 쓴다. 작업 폴더와 상위 폴더 `.mcp.json`에 있는 이름과 `@0.` 고정은 건너뛴다. `.mcp.json` 이름을 건너뛰는 이유는 그 서버의 승인 절차를 Claude Code에 맡기기 위해서다. 프로젝트에서 끈 이름(`disabledMcpServers`)은 같은 이름의 SDK 서버에도 Claude Code가 적용하므로 따로 거르지 않는다. Windows가 아닌 환경에서는 사용자가 설치한 Claude Code를 버전과 관계없이 쓴다. 그래서 2.1.326보다 오래된 CLI가 `mcpServers`를 받고 시작에 실패하지 않도록 이 경로를 적용하지 않는다. [키 계산](../npm/bridge/claude-agent-sdk-bridge.mjs#L828), [브리지 설정](../npm/bridge/claude-agent-sdk-bridge.mjs#L885), [적용 위치](../npm/bridge/claude-agent-sdk-bridge.mjs#L999)
 - SDK에 넘긴 같은 이름 서버는 사용자 등록을 대체한다. 2026-12-19 SDK 0.3.353(Claude Code 2.1.353)에서 서버가 하나만 연결됐고, 범위는 `dynamic`이었다. 그래서 Devez Vibe MCP 상세 화면의 출처가 `User settings` 대신 `Set at runtime`으로 보인다. Codex의 스레드 설정 덮어쓰기는 실제 0.179.0에서 `command`를 유지한 채 `args`만 바꿨다. `config/mcpServer/reload` 뒤에도 같은 프로세스가 인자를 유지했다.
-- 1.11.90까지의 기본 브라우저 지침은 일반 임시 프로필을 전제로 했다. 최초 주소는 시작 탭에 `navigate_page`로 열고, 별도 쿠키 공간이 필요할 때만 `isolatedContext`를 썼다. 다음 배포부터는 공유 크롬 창 절의 지침을 따른다. [Codex 지침](../src/main.rs#L5958), [Claude 지침](../src/main.rs#L5992)
+- 1.11.90까지의 기본 브라우저 지침은 일반 임시 프로필을 전제로 했다. 최초 주소는 시작 탭에 `navigate_page`로 열고, 별도 쿠키 공간이 필요할 때만 `isolatedContext`를 썼다. 버전 1.11.91부터는 공유 크롬 창 절의 지침을 따른다. [Codex 지침](../src/main.rs#L5958), [Claude 지침](../src/main.rs#L5992)
 
 ## 원본과 복사본의 수명
 
@@ -164,7 +164,7 @@ node "$env:LOCALAPPDATA\devez-chrome\launch.mjs" --self-test
 
 | 경로 | 결과 |
 |---|---|
-| Codex 앱 서버 재시작 뒤 자동 재개 | 크롬 설정이 빠지는 결함이 있어 고쳤다(다음 배포). `an_unloaded_codex_turn_resumes_once_before_retrying`가 재개 요청에 인자와 저장 모델, 추론 강도가 실리는지, `a_failed_chrome_lookup_still_resumes_an_unloaded_codex_turn`가 조회 실패에도 재개되는지 검사한다. |
+| Codex 앱 서버 재시작 뒤 자동 재개 | 크롬 설정이 빠지는 결함이 있어 고쳤다(1.11.91). `an_unloaded_codex_turn_resumes_once_before_retrying`가 재개 요청에 인자와 저장 모델, 추론 강도가 실리는지, `a_failed_chrome_lookup_still_resumes_an_unloaded_codex_turn`가 조회 실패에도 재개되는지 검사한다. |
 | Codex 요청 `config` | 호스트는 `model_reasoning_effort`, `model_verbosity`만 넣는다. 크롬 문자열 때문에 주입을 건너뛰는 경로는 없다. 관리자 권한의 `cua_repl` 복제는 앱 서버 실행 인자(`-c`)라 해당하지 않는다. |
 | Claude 다른 `query` | 제목 생성 같은 경로는 `settingSources: []`라 사용자 MCP를 읽지 않는다. 스킬 목록 조회는 설정을 읽지만 `tools: []`라 크롬을 띄우지 않는다. 하위 에이전트는 부모의 대체된 서버를 이름으로 쓴다. |
 | Claude 플러그인, 관리 설정, 에이전트 파일 | 이 PC에는 크롬, Playwright, Puppeteer MCP를 담은 플러그인이 없다. `managed-mcp.json`과 사용자 에이전트 파일의 MCP 정의도 없다. 생기면 대상이 아니다. |
