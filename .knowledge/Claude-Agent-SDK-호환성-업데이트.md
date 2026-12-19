@@ -197,6 +197,13 @@ TUI를 띄우지 않고 실제 에이전트 동작을 확인할 때는 브리지
 
 ## 확인 기록
 
+### 2026-12-19 SDK 0.3.353(Claude Code 2.1.353) 상향, 브리지 코드 변경 없음
+
+- 0.3.352에서 0.3.353까지 `sdk.d.ts` 차이는 샌드박스 네트워크·파일 규칙의 이름 변경(`allowRead`류와 `default`/`appliesTo`를 `covers`, `allow`, `ask`, `deny`와 `domain`/`access`로, 파일 시스템 `allow`/`deny`), `limits`, `TerminalReason`의 `conversation_ended` 추가와 주석 변경이다. `sdk-tools.d.ts`는 Artifact `origin`, TaskUpdate 출력 `openBlockers` 추가다. 브리지는 샌드박스 설정과 종료 사유를 쓰지 않는다.
+- 이 세션은 처음에 0.3.346 기준으로 `api_retry.usage_limit` 대기 경고를 붙였으나, 위 0.3.351 기록대로 그 재시도는 `CLAUDE_CODE_RETRY_WATCHDOG_*`를 켜야만 오고 브리지는 켜지 않아 원격을 받은 뒤 뺐다.
+- CHANGELOG 2.1.353 중 브리지 경로와 겹치는 것은 SDK가 답변 도중 대체 모델로 바뀌면 빈 결과를 돌려주던 문제, 대기 중 메시지나 백그라운드 보고가 멈춘 작업을 다시 시작하던 문제(텔레메트리 꺼짐 등), 메시지로 턴을 끊어도 Bash가 계속 돌던 문제, 하나를 거절하면 대기 중인 모든 도구를 거절한 것으로 전하던 문제, 자동 모드 안전 검사가 Opus 5에서 실패하던 문제의 수정이다. 모두 CLI 내부 수정이라 버전 상향으로 들어오며 재현하지 않았다. Anthropic API 신모델과 목록 단가 변경은 없고 Opus 4.1 폐기 경고만 추가됐다. 브리지로 조회한 실제 모델 목록 12개(기본 Opus 5.5)는 이전과 같다.
+- 설치된 `claude`가 이미 2.1.353이라 번들과 같다.
+
 ### 2026-12-18 SDK 0.3.352(Claude Code 2.1.352) 상향, 브리지 코드 변경 없음, 1.11.85
 
 - 0.3.351에서 0.3.352까지 `sdk.d.ts` 차이는 샌드박스 네트워크 요청 규칙(`allowRead`, `allowWrite`, `askRead`, `askWrite`, `denyRead`, `denyWrite`, `default`, `appliesTo`, `trustGitOverSsh`), `allowLocalPorts`, `tlsTerminate`의 `excludeDomains`, `onlyWhereNeeded`, `extraCaCertPaths`, 파일 시스템 `default`, 관리 설정 `pluginRedirects`, `/context` 항목의 `id`, `client_composed` 설명 보강(본문의 `/name`을 사용자가 입력한 것으로 보지 않음)과 주석 변경이다. `sdk-tools.d.ts`는 `ReportFindings`의 `branch`, `ExitPlanMode` 출력의 `reportsToCaller`, `ScheduleWakeup` 출력의 `endsTurnWhenAlone` 추가다. 브리지는 샌드박스 설정과 `client_composed`를 쓰지 않고, `/context` 항목과 위 도구 출력도 해석하지 않는다.

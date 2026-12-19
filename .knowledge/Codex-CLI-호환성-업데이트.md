@@ -86,6 +86,11 @@ Codex 0.x.y 기준으로 호환성 업데이트해
 
 ## 확인 기록
 
+### 2026-12-19 Codex 0.179.0 재확인, 코드 변경 없음
+
+- 최신 정식은 여전히 0.179.0이고 기준 스키마도 같다. 실제 모델 목록은 9개 그대로지만 `isDefault`가 `gpt-6.2-sol`에서 `gpt-6.3-astra`로 옮겨졌다(0.178.0의 자격 계정 기본값 변경이 이 계정에 적용됨). DevezVibe는 Codex 기본 모델을 고정하지 않아 그대로 따르고, 단가·색상·별칭은 이미 있다.
+- Skydive는 Codex CLI가 아니라 ChatGPT 데스크톱 앱(macOS 26 이상, Windows 10 2004 이상, Windows는 단계적 노출)의 음성·화면 조작 기능이다(learn.chatgpt.com/codex/features/skydive, 2026-12-19 확인). 0.179.0 실행 파일, 음성 호스트, app-server 스키마 어디에도 `skydive` 문자열이 없어 DevezVibe에서 연동할 경로가 없다.
+
 ### 2026-12-18 Codex 0.179.0 기준 갱신, 코드 변경 없음, 1.11.85
 
 - 0.178.0에서 0.179.0까지 스키마는 `thread/start` 요청과 응답의 선택 `isolatedDynamicTools`, `ConfigRequirements.workspaceAnnouncements`와 `WorkspaceAnnouncement` 타입 추가, 명령 승인 요청의 `approvalId` 설명 변경뿐이다. DevezVibe는 `isolatedDynamicTools`를 보내지 않고 config requirements도 읽지 않는다.

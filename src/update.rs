@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Codex 크롬 작업 창에 자동화 안내 줄이 뜨지 않고, 사이트 로그인이 막히던 문제를 개선했습니다.",
+    "Claude Code 2.1.353을 적용했습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "The Codex Chrome work window no longer shows the automation banner, and sites are less likely to block sign-in there.",
+    "Applied Claude Code 2.1.353.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
