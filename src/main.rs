@@ -512,11 +512,8 @@ async fn start_session(
         .unwrap_or_else(|| cwd.to_str().unwrap_or("."))
         .to_owned();
 
-    let rollout_id = server
-        .active_codex_thread_id(&thread_id)
-        .unwrap_or_else(|| thread_id.clone());
     let rollout = is_resuming
-        .then(|| state::codex_home().and_then(|home| rollout::load(&home, &rollout_id)))
+        .then(|| load_resumed_rollout(server, &thread_id))
         .flatten();
     state.attach_thread(thread_id, actual_cwd, &actual_model, Some(&actual_effort));
     // A thread whose turns already moved to another runtime resumes from that
@@ -531,6 +528,19 @@ async fn start_session(
     }
     state.set_host_loading(false);
     run_after_startup(server, state, renderer, queued).await
+}
+
+/// 재개할 세션의 로컬 Codex rollout. rollout의 계획은 스크립트에 직접 적힌
+/// `tools.update_plan` 호출만 담으므로, 계획이 바뀔 때마다 저장한 기록이 더 늦으면 그것을 쓴다.
+fn load_resumed_rollout(server: &BackendServer, thread_id: &str) -> Option<rollout::Rollout> {
+    let rollout_id = server
+        .active_codex_thread_id(thread_id)
+        .unwrap_or_else(|| thread_id.to_owned());
+    let mut rollout = state::codex_home().and_then(|home| rollout::load(&home, &rollout_id))?;
+    if let Some(record) = server.saved_plan_record(thread_id) {
+        state::prefer_saved_plan(&mut rollout, &record);
+    }
+    Some(rollout)
 }
 
 /// The screen is live and the session is either bound or still waiting for the first
@@ -821,15 +831,23 @@ async fn await_thread(
             }
             event = input_hub::next_event() => {
                 match event {
-                    // Once the session exists, Esc takes back the prompt being sent
-                    // at once, as it does while any other turn opens.
+                    // 아직 turn/start 전이면 보류한 요청만 거둔다. 입력 중인 새 초안이 우선이다.
+                    Some(Ok(Event::Key(key)))
+                        if held.as_ref().is_some_and(Vec::is_empty)
+                            && state.thread_pending() && state.busy
+                            && is_wait_interrupt_key(&key) && state.esc_takes_back_prompt() =>
+                    {
+                        flush_composer_paste_now(state, &mut composer_paste);
+                        state.handle_key(key)
+                    }
                     Some(Ok(Event::Key(key)))
                         if held.as_ref().is_some_and(Vec::is_empty)
                             && is_wait_interrupt_key(&key)
                             && state.esc_takes_back_prompt()
-                            && state.note_interrupt_while_sending() =>
+                            && state.turn_id.is_none() && !state.thread_pending() =>
                     {
-                        Action::Tick(true)
+                        flush_composer_paste_now(state, &mut composer_paste);
+                        Action::Tick(state.note_interrupt_while_sending())
                     }
                     Some(event)
                         if held.as_ref().is_some_and(|held| {
@@ -909,7 +927,8 @@ async fn await_thread(
                             &key,
                             Instant::now(),
                             None,
-                        ) || (is_clipboard_image_shortcut(&key) && attach_clipboard_image(state))
+                        ) || (is_clipboard_image_shortcut(&key)
+                            && attach_clipboard_image(state, &mut composer_paste, None))
                         {
                             Action::None
                         } else if expand_collapsed_paste_shortcut(
@@ -951,15 +970,7 @@ async fn await_thread(
                             // payload stands for.
                             Action::Tick(true)
                         } else {
-                        flush_composer_paste(state, &mut composer_paste, Instant::now());
-                        if let Some(action) = state.paste_as_prompt_answer(&text) {
-                            action
-                        } else {
-                            if !attach_clipboard_image(state) {
-                                apply_direct_paste(state, &text);
-                            }
-                            Action::None
-                        }
+                            apply_terminal_paste(state, &mut composer_paste, &text)
                         }
                     }
                     Some(Ok(Event::Resize(columns, rows))) => {
@@ -990,7 +1001,7 @@ async fn await_thread(
             // or with the session the user already picked to switch to.
             Action::Steer(text) if held.is_some() => {
                 if state.has_deferred_resume() {
-                    state.defer_prompt(&text);
+                    state.defer_prompt();
                 } else {
                     state.defer_steer(text);
                 }
@@ -1169,8 +1180,8 @@ fn hold_until_thread(
         // session being started is about to be walked away from, and `prepare_resume`
         // forgets a turn id rather than interrupting it, so a turn begun here would
         // keep running with nothing watching it.
-        Action::Submit(text) | Action::Steer(text) if state.has_deferred_resume() => {
-            state.defer_prompt(&text);
+        Action::Submit(_) | Action::Steer(_) if state.has_deferred_resume() => {
+            state.defer_prompt();
             None
         }
         // The composer already committed the prompt and went busy, so hold the text
@@ -1195,7 +1206,6 @@ fn hold_until_thread(
         // an owed resume survives it.
         Action::Interrupt => {
             *queued = None;
-            state.cancel_deferred_prompt();
             state.cancel_queued_prompt();
             None
         }
@@ -1745,7 +1755,7 @@ async fn start_split_turn(
     let effort = state.selected_effort().to_owned();
     state.note_pending_turn_model(&model);
     state.note_pending_turn_effort(&effort);
-    let input = state.turn_input(text.clone());
+    let Some(input) = state.checked_turn_input(text.clone(), false) else { return };
     let agent_mode = state.agent_mode();
     let mut params = json!({
         "threadId": state.thread_id,
@@ -1868,7 +1878,7 @@ async fn execute_split_conversation_action(
                 state.defer_steer(text);
                 return Ok(false);
             };
-            let input = state.turn_input(text.clone());
+            let Some(input) = state.checked_turn_input(text.clone(), true) else { return Ok(false) };
             if !steer_turn(server, state, turn_id, &text, input, false).await {
                 state.restore_unsent_steer();
             }
@@ -2001,7 +2011,7 @@ async fn event_loop(
             // Sent after the switch settles, so it lands on the session now bound. A
             // failed resume rolls back to the one on screen, which is still the right
             // place for it.
-            if let Some(text) = deferred.prompt {
+            if let Some(text) = state.start_deferred_prompts(deferred.prompts) {
                 draw(state, renderer)?;
                 send_queued_prompt(server, state, renderer, text).await?;
             }
@@ -2142,9 +2152,9 @@ async fn event_loop(
                                 &mut composer_paste,
                                 &key,
                                 Instant::now(),
-                                paste_selection,
+                                paste_selection.clone(),
                             ) || (is_clipboard_image_shortcut(&key)
-                                && attach_clipboard_image(input_state))
+                                && attach_clipboard_image(input_state, &mut composer_paste, paste_selection))
                             {
                                 renderer.clear_selection();
                                 Action::None
@@ -2303,19 +2313,7 @@ async fn event_loop(
                             // payload stands for.
                             Action::Tick(true)
                         } else {
-                            flush_composer_paste(
-                                input_state,
-                                &mut composer_paste,
-                                Instant::now(),
-                            );
-                            if let Some(action) = input_state.paste_as_prompt_answer(&text) {
-                                action
-                            } else {
-                                if !attach_clipboard_image(input_state) {
-                                    apply_direct_paste(input_state, &text);
-                                }
-                                Action::None
-                            }
+                            apply_terminal_paste(input_state, &mut composer_paste, &text)
                         }
                     }
                     Some(Ok(Event::Resize(columns, rows))) => {
@@ -2355,6 +2353,13 @@ async fn event_loop(
                             action
                         } else {
                             target.handle_notification(&method, &params);
+                            // 턴 도중 종료돼도 재개 때 마지막 계획이 돌아오도록 바뀔 때마다 남긴다.
+                            if method == "turn/plan/updated"
+                                && !target_is_btw
+                                && let Some(record) = target.plan_record()
+                            {
+                                server.persist_plan_record(&target.thread_id, &record);
+                            }
                             // 알림 상태는 바로 반영하고, 연속된 알림은 다음 화면 틱에서 함께 그린다.
                             notification_redraw |= !is_paced_text_delta(&method);
                             if method == "turn/completed" && !target_is_btw {
@@ -3440,7 +3445,7 @@ async fn run_action(
                 state.defer_steer(text);
                 return Ok(false);
             };
-            let input = state.turn_input(text.clone());
+            let Some(input) = state.checked_turn_input(text.clone(), true) else { return Ok(false) };
             if !steer_turn(server, state, turn_id, &text, input, true).await {
                 state.restore_unsent_steer();
             }
@@ -5392,10 +5397,7 @@ async fn resume_into_state(
             return Ok(Switched::Failed);
         }
     };
-    let rollout_id = server
-        .active_codex_thread_id(&resumed.id)
-        .unwrap_or_else(|| resumed.id.clone());
-    let rollout = state::codex_home().and_then(|home| rollout::load(&home, &rollout_id));
+    let rollout = load_resumed_rollout(server, &resumed.id);
     state.attach_thread(
         resumed.id,
         resumed.cwd,
@@ -5578,8 +5580,8 @@ async fn send_queued_prompt(
     let Some(turn_id) = state.turn_id.clone() else {
         return start_turn(server, state, renderer, text, None).await;
     };
+    let Some(input) = state.checked_turn_input(text.clone(), true) else { return Ok(()) };
     devezcode::note_prompt(&text);
-    let input = state.turn_input(text);
     let params = steer_turn_params(state, &turn_id, input, true);
     if let Err(error) =
         await_with_activity(state, renderer, server.request("turn/steer", params)).await?
@@ -7103,10 +7105,10 @@ async fn start_turn(
 ) -> Result<()> {
     // Fixed before a session is built for it: the screen stays live while it
     // opens, and nothing typed meanwhile may reach this prompt's attachments.
-    let input = state.turn_input(text.clone());
+    let Some(input) = state.checked_turn_input(text.clone(), false) else { return Ok(()) };
     // A session that does not exist yet is built here, by the prompt that needs
     // it, so it is named after the runtime this prompt runs on.
-    if state.thread_pending() && !open_pending_thread(server, state, renderer).await? {
+    if state.thread_pending() && (!open_pending_thread(server, state, renderer).await? || !state.busy) {
         return Ok(());
     }
     let model = state.selected_model_name().to_owned();
@@ -7233,7 +7235,14 @@ async fn send_early_steers(
     true
 }
 
-fn attach_clipboard_image(state: &mut AppState) -> bool {
+fn attach_clipboard_image(
+    state: &mut AppState,
+    buffer: &mut ComposerPasteBuffer,
+    selection: Option<std::ops::Range<usize>>,
+) -> bool {
+    if state.has_pending_interaction() {
+        return false;
+    }
     let Ok(mut clipboard) = Clipboard::new() else {
         return false;
     };
@@ -7243,6 +7252,10 @@ fn attach_clipboard_image(state: &mut AppState) -> bool {
     let Ok(path) = write_clipboard_bmp(&image) else {
         return false;
     };
+    flush_composer_paste_now(state, buffer);
+    if let Some(range) = selection {
+        state.delete_composer_selection(range);
+    }
     state.attach_local_image(path.to_string_lossy().into_owned());
     true
 }
@@ -7306,6 +7319,7 @@ fn paste_clipboard_text_shortcut(
     let Some(text) = clipboard_text().filter(|text| !text.is_empty()) else {
         return false;
     };
+    flush_composer_paste_now(state, buffer);
     // A paste replaces the selection the way typing does. The clipboard is read
     // first, so a paste that never arrives leaves the selected text in place.
     if let Some(range) = selection {
@@ -7438,10 +7452,21 @@ fn is_selection_replace_key(key: &KeyEvent) -> bool {
 }
 
 fn attach_pasted_local_image(state: &mut AppState, text: &str) -> bool {
-    let Some(path) = local_attachment_path_from_paste(text) else {
+    if let Some(path) = local_attachment_path_from_paste(text) {
+        state.attach_local_image(path.to_string_lossy().into_owned());
+        return true;
+    }
+    // 파일 목록에 일반 글자가 섞였으면 일부만 첨부하면서 나머지 글자를 버리지 않는다.
+    let text = text.trim();
+    if !text.contains(['\r', '\n']) && !text.contains(" @") && !text.contains("\" \"") {
         return false;
-    };
-    state.attach_local_image(path.to_string_lossy().into_owned());
+    }
+    let paths = text.lines().flat_map(|line| line.split(" @"))
+        .flat_map(|part| part.split("\" \""))
+        .map(|part| local_attachment_path_from_paste(part.trim_start_matches('@').trim_matches('"')))
+        .collect::<Option<Vec<_>>>();
+    let Some(paths) = paths.filter(|paths| paths.len() > 1) else { return false };
+    state.attach_local_images(paths.into_iter().map(|path| path.to_string_lossy().into_owned()));
     true
 }
 
@@ -7453,7 +7478,7 @@ fn apply_composer_text(state: &mut AppState, text: BufferedText) {
         BufferedTextTarget::Composer if !text.pasted => {
             state.handle_buffered_composer_text(&text.text, false);
         }
-        BufferedTextTarget::Composer if !attach_pasted_local_image(state, &text.text) => {
+        BufferedTextTarget::Composer if text.text.len() == 1 || !attach_pasted_local_image(state, &text.text) => {
             let before = state.editor.chars().len();
             state.handle_buffered_composer_text(&text.text, true);
             let inserted = state.editor.chars().len().saturating_sub(before);
@@ -7489,22 +7514,19 @@ fn attach_split_image_path(state: &mut AppState, piece_start: usize) {
         .iter()
         .collect::<String>()
         .to_ascii_lowercase();
-    if ![
-        ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".mp4", ".mov", ".webm", ".mkv", ".avi",
-        ".m4v",
-    ]
-        .iter()
-        .any(|extension| line.ends_with(extension))
+    if !line.trim_end_matches(['"', '\'']).rsplit_once('.')
+        .is_some_and(|(_, extension)| paste::ATTACHMENT_EXTENSIONS.contains(&extension))
     {
         return;
     }
     let found = (line_start..piece_start).find_map(|start| {
         let head = &chars[start..end];
         let head = head.strip_prefix(&['@']).unwrap_or(head);
+        let path = head.strip_prefix(&['"']).or_else(|| head.strip_prefix(&['\''])).unwrap_or(head);
         let bounded = start == line_start || !chars[start - 1].is_alphanumeric();
-        let rooted = matches!(head, [drive, ':', '\\' | '/', next, ..]
+        let rooted = matches!(path, [drive, ':', '\\' | '/', next, ..]
             if drive.is_ascii_alphabetic() && !matches!(next, '\\' | '/'))
-            || head.starts_with(&['\\', '\\']);
+            || path.starts_with(&['\\', '\\']);
         (bounded && rooted)
             .then(|| local_attachment_path_from_paste(&head.iter().collect::<String>()))
             .flatten()
@@ -7515,6 +7537,18 @@ fn attach_split_image_path(state: &mut AppState, piece_start: usize) {
     {
         state.attach_local_image(path.to_string_lossy().into_owned());
     }
+}
+
+fn apply_terminal_paste(state: &mut AppState, buffer: &mut ComposerPasteBuffer, text: &str) -> Action {
+    flush_composer_paste_now(state, buffer);
+    if let Some(action) = state.paste_as_prompt_answer(text) {
+        return action;
+    }
+    // 터미널이 넘겨준 경로·본문을 클립보드에 남은 다른 이미지로 바꾸지 않는다.
+    if !matches!(text, "" | "\u{fffc}") || !attach_clipboard_image(state, buffer, None) {
+        apply_direct_paste(state, text);
+    }
+    Action::None
 }
 
 /// A real bracketed-paste event has no classification delay, so it belongs to
@@ -7732,22 +7766,34 @@ fn flush_composer_paste(
 fn local_attachment_path_from_paste(text: &str) -> Option<PathBuf> {
     // DevezCode는 끌어 놓거나 붙여 넣은 파일을 `@경로`로 보낸다.
     let text = text.trim();
-    let path = PathBuf::from(text.strip_prefix('@').unwrap_or(text));
-    if !path.is_file() {
+    let text = text.strip_prefix('@').unwrap_or(text);
+    let text = text.strip_prefix('"').and_then(|text| text.strip_suffix('"'))
+        .or_else(|| text.strip_prefix('\'').and_then(|text| text.strip_suffix('\'')))
+        .unwrap_or(text);
+    let path = Path::new(text);
+    if !is_local_attachment(path) {
         return None;
     }
+    std::path::absolute(path).ok()
+}
+
+fn is_local_attachment(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
     if crate::state::is_video_path(&path.to_string_lossy()) {
-        return Some(path);
+        return true;
     }
     let mut header = [0; 12];
-    let bytes = fs::File::open(&path).ok()?.read(&mut header).ok()?;
-    let image = header[..bytes].starts_with(b"\x89PNG\r\n\x1a\n")
+    let Ok(bytes) = fs::File::open(path).and_then(|mut file| file.read(&mut header)) else {
+        return false;
+    };
+    header[..bytes].starts_with(b"\x89PNG\r\n\x1a\n")
         || header[..bytes].starts_with(&[0xff, 0xd8, 0xff])
         || header[..bytes].starts_with(b"GIF87a")
         || header[..bytes].starts_with(b"GIF89a")
         || header[..bytes].starts_with(b"BM")
-        || (bytes >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP");
-    image.then_some(path)
+        || (bytes >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP")
 }
 
 fn write_clipboard_bmp(image: &ImageData<'_>) -> std::io::Result<PathBuf> {
@@ -10226,6 +10272,38 @@ b");
     }
 
     #[test]
+    fn attachment_paste_keeps_quoted_file_lists_together_and_mixed_text_intact() {
+        let dir = std::env::temp_dir();
+        let image = dir.join(format!("dvz list {}.png", std::process::id()));
+        let video = dir.join(format!("dvz list {}.mp4", std::process::id()));
+        fs::write(&image, b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(&video, b"video").unwrap();
+        let (a, b) = (image.to_str().unwrap(), video.to_str().unwrap());
+        for text in [
+            format!("\"{a}\" \"{b}\""),
+            format!("@\"{a}\" @\"{b}\" "),
+            format!("@{a} @{b}"),
+            format!("\"{a}\"\r\n\"{b}\""),
+        ] {
+            let mut state = starting_state();
+            apply_terminal_paste(&mut state, &mut ComposerPasteBuffer::new(), &text);
+            assert_eq!(state.view().composer_images, [a, b], "{text}");
+            assert_eq!(state.editor.display_text(), "\u{fffc}\u{fffc}");
+            state.handle_key(press(KeyCode::Char('z'), KeyModifiers::CONTROL));
+            assert!(state.view().composer_images.is_empty());
+            state.handle_key(press(KeyCode::Char('y'), KeyModifiers::CONTROL));
+            assert_eq!(state.view().composer_images, [a, b]);
+        }
+        let mut state = starting_state();
+        let mixed = format!("@{a}\n파일 확인");
+        apply_direct_paste(&mut state, &mixed);
+        assert_eq!(state.editor.text(), mixed);
+        assert_eq!(state.composer_image_count(), 0);
+        fs::remove_file(&image).unwrap();
+        fs::remove_file(&video).unwrap();
+    }
+
+    #[test]
     fn pasted_image_text_attaches_without_entering_the_editor() {
         let path = std::env::temp_dir().join(format!(
             "devez-paste-burst-image-{}.png",
@@ -10245,6 +10323,36 @@ b");
         assert!(state.editor.is_empty());
         assert_eq!(state.composer_image_count(), 1);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn attachment_path_accepts_a_delayed_final_keystroke_only_after_a_paste() {
+        for extension in ["pNg", "mp4", "webp"] {
+            let file = env::temp_dir().join(format!("dvz-split-end-{}.{extension}", std::process::id()));
+            fs::write(&file, b"\x89PNG\r\n\x1a\n").unwrap();
+            let path = format!("@{}", file.display());
+            let (prefix, last) = path.split_at(path.len() - 1);
+            for (delay, count) in [(220, 1), (3_000, 0)] {
+                let mut state = starting_state();
+                let mut buffer = ComposerPasteBuffer::new();
+                let now = Instant::now();
+                for ch in prefix.chars() {
+                    buffer.observe(press(KeyCode::Char(ch), KeyModifiers::NONE), now);
+                }
+                assert!(flush_composer_paste(&mut state, &mut buffer, now + Duration::from_millis(130)));
+                buffer.observe(
+                    press(KeyCode::Char(last.chars().next().unwrap()), KeyModifiers::NONE),
+                    now + Duration::from_millis(delay),
+                );
+                flush_composer_paste_now(&mut state, &mut buffer);
+                assert_eq!(state.composer_image_count(), count, "{extension} {delay}");
+                if count == 0 {
+                    assert_eq!(state.editor.text(), path);
+                }
+            }
+            fs::remove_file(file).unwrap();
+        }
     }
 
     #[cfg(windows)]
@@ -11122,6 +11230,37 @@ b");
         assert_eq!(queued.as_deref(), Some("first\n\nsecond"));
     }
 
+    #[test]
+    fn attachment_startup_keeps_each_input_separate_from_the_next_draft() {
+        for cancel in [false, true] {
+            let mut state = starting_state();
+            let mut queued = None;
+            for (text, file) in [("첫째", "first.png"), ("둘째", "second.mp4")] {
+                state.handle_paste(text);
+                state.attach_local_image(file.to_owned());
+                let action = state.handle_key(KeyEvent::from(KeyCode::Enter));
+                hold_until_thread(&mut state, action, &mut queued);
+                assert_eq!(state.composer_image_count(), 0);
+            }
+            if cancel {
+                let action = state.handle_key(KeyEvent::from(KeyCode::Esc));
+                hold_until_thread(&mut state, action, &mut queued);
+                assert!(queued.is_none());
+                assert_eq!(state.editor.display_text(), "첫째\u{fffc}\n\n둘째\u{fffc}");
+                assert_eq!(state.view().composer_images, ["first.png", "second.mp4"]);
+            } else {
+                state.attach_local_image("draft.png".into());
+                state.attach_thread("thread".into(), ".".into(), "gpt-5.6-sol", None);
+                let input = state.turn_input(queued.unwrap());
+                assert_eq!(input.len(), 3);
+                assert_eq!(input[0]["text"], "첫째\n\n둘째");
+                assert_eq!(input[1]["path"], "first.png");
+                assert_eq!(input[2]["text"], "second.mp4");
+                assert_eq!(state.view().composer_images, ["draft.png"]);
+            }
+        }
+    }
+
     /// Ctrl+C over a queued prompt reads like interrupting a live turn.
     #[test]
     fn interrupting_startup_drops_the_queued_prompt() {
@@ -11275,6 +11414,7 @@ b");
 
         for prompt in ["first", "second"] {
             state.handle_paste(prompt);
+            state.attach_local_image(format!("{prompt}.png"));
             let action = state.handle_key(press(KeyCode::Enter, KeyModifiers::NONE));
             hold_until_thread(&mut state, action, &mut queued);
         }
@@ -11285,7 +11425,19 @@ b");
         );
         let deferred = state.take_deferred_resume().expect("the switch is owed");
         assert_eq!(deferred.target, "thread-9");
-        assert_eq!(deferred.prompt.as_deref(), Some("first\n\nsecond"));
+        state.prepare_resume();
+        state.attach_thread(deferred.target, ".".into(), "gpt-5.6-sol", None);
+        state.attach_local_image("draft.png".into());
+        let text = state.start_deferred_prompts(deferred.prompts).unwrap();
+        assert_eq!(text, "first\n\nsecond");
+        let input = state.turn_input(text);
+        assert_eq!(input[1]["path"], "first.png");
+        assert_eq!(input[2]["path"], "second.png");
+        assert_eq!(state.view().composer_images, ["draft.png"]);
+        state.handle_key(press(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(state.restore_unsent_steer());
+        assert_eq!(state.editor.display_text(), "first\u{fffc}\n\nsecond\u{fffc}");
+        assert_eq!(state.view().composer_images, ["first.png", "second.png"]);
     }
 
     /// Choosing again before the session lands only changes where the prompt goes.
@@ -11310,7 +11462,7 @@ b");
 
         let deferred = state.take_deferred_resume().expect("the switch is owed");
         assert_eq!(deferred.target, "thread-4", "the newest pick wins");
-        assert_eq!(deferred.prompt.as_deref(), Some("hello"));
+        assert_eq!(deferred.prompts[0].as_str(), "hello");
     }
 
     /// Ctrl+C takes back the prompt. The switch is a separate request and stands.
@@ -11335,7 +11487,8 @@ b");
             .take_deferred_resume()
             .expect("the switch still stands");
         assert_eq!(deferred.target, "thread-9");
-        assert_eq!(deferred.prompt, None, "the prompt was taken back");
+        assert!(deferred.prompts.is_empty(), "the prompt was taken back");
+        assert_eq!(state.editor.text(), "hello");
     }
 
     /// `/new` wipes first and loads after: the old transcript is gone and the fresh

@@ -28,6 +28,7 @@ use crate::{
     },
     language::{self, tr},
     pricing::{self, CostLedger, TokenTotals},
+    prompt_history::Prompt,
     provider::{ProviderAuthRequest, ProviderPicker, ProviderPickerResult},
     renderer::{
         AnimationView, ArtifactView, AssistantPhase, Block, BlockKind, ComposerMode, EffortSlider,
@@ -3652,19 +3653,18 @@ impl SessionPicker {
 pub enum HistoryPickerResult {
     None,
     Cancel,
-    Select(String),
+    Select(Prompt),
 }
 
 /// `Ctrl+R` search over the prompts this folder has sent in earlier runs.
 pub struct HistoryPicker {
-    /// Newest first, each text once.
-    entries: Vec<String>,
+    entries: Vec<Prompt>,
     selected: usize,
     query: Editor,
 }
 
 impl HistoryPicker {
-    fn new(entries: Vec<String>) -> Self {
+    fn new(entries: Vec<Prompt>) -> Self {
         Self {
             entries,
             selected: 0,
@@ -3732,7 +3732,7 @@ impl HistoryPicker {
             .enumerate()
             .map(|(offset, &index)| OverlayLine {
                 // One painted row per prompt, however many lines it has.
-                text: self.entries[index].split_whitespace().collect::<Vec<_>>().join(" "),
+                text: self.entries[index].history_label(),
                 selected: start + offset == self.selected,
                 muted: false,
             })
@@ -3769,8 +3769,10 @@ impl HistoryPicker {
             .entries
             .iter()
             .enumerate()
-            .filter_map(|(index, text)| {
-                fuzzy_score(&text.to_lowercase(), &query).map(|score| (score, index))
+            .filter_map(|(index, prompt)| {
+                fuzzy_score(&prompt.text.to_lowercase(), &query)
+                    .or_else(|| prompt.file_names().filter_map(|name| fuzzy_score(&name.to_lowercase(), &query)).min())
+                    .map(|score| (score, index))
             })
             .collect::<Vec<_>>();
         scored.sort_by_key(|&(score, _)| score);
@@ -3778,21 +3780,40 @@ impl HistoryPicker {
     }
 }
 
-/// 줄에 세워 둔 프롬프트. 컴포저에 붙여 둔 이미지도 함께 기다렸다가 실제로
-/// 나갈 때 같이 실린다. `display`는 카드와 줄에 보일 글자로, 이미지 자리는
-/// `[Image #n]`으로 적혀 있다.
+impl Prompt {
+    fn display(&self) -> String {
+        if self.attachments.is_empty() {
+            return self.text.clone();
+        }
+        submission_display(&self.source(), &self.images())
+    }
+
+    fn file_names(&self) -> impl Iterator<Item = &str> {
+        self.attachments.iter().filter_map(|(_, path)| Path::new(path).file_name()?.to_str())
+    }
+
+    fn history_label(&self) -> String {
+        let mut line = self.display().split_whitespace().collect::<Vec<_>>().join(" ");
+        for name in self.file_names() {
+            line.push_str(" · ");
+            line.push_str(name);
+        }
+        line
+    }
+}
+
+/// 줄에 세워 둔 프롬프트. 표시 문구는 셸 실행 결과처럼 실제 입력과 다를 수 있다.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueuedPrompt {
-    pub text: String,
-    pub display: String,
-    pub images: Vec<String>,
+    prompt: Prompt,
+    display: String,
     bindings: Vec<SelectedCompletionBinding>,
 }
 
 impl QueuedPrompt {
     #[cfg(test)]
     pub fn as_str(&self) -> &str {
-        &self.text
+        &self.prompt.text
     }
 }
 
@@ -3800,8 +3821,7 @@ impl From<String> for QueuedPrompt {
     fn from(text: String) -> Self {
         Self {
             display: text.clone(),
-            text,
-            images: Vec::new(),
+            prompt: text.into(),
             bindings: Vec::new(),
         }
     }
@@ -3911,6 +3931,10 @@ pub fn is_video_path(path: &str) -> bool {
                 .iter()
                 .any(|video| extension.eq_ignore_ascii_case(video))
         })
+}
+
+pub fn is_video_attachment_part(text: &str) -> bool {
+    !text.contains(['\n', '\r']) && Path::new(text).is_absolute() && is_video_path(text)
 }
 
 /// 첨부마다 보일 이름. 이미지와 동영상은 각자 1번부터 센다.
@@ -4119,6 +4143,7 @@ pub struct AppState {
     shell_mode: bool,
     /// `shell_mode` at the moment history navigation began, restored on return to the draft.
     draft_shell_mode: bool,
+    draft_images: Vec<String>,
     /// The syllable the host's IME is still composing, drawn at the cursor
     /// without being part of the draft. See `preedit`.
     composer_preedit: String,
@@ -4132,20 +4157,11 @@ pub struct AppState {
     ctrl_backspace_pressed_at: Option<Instant>,
     ctrl_backspace_repeating: bool,
     queued_prompts: VecDeque<QueuedPrompt>,
-    /// The next turn_input belongs to a queued text, not the current draft.
-    queued_input_pending: bool,
-    /// Images that came out of the queue with the prompt now starting.
-    queued_images: Vec<String>,
-    queued_bindings: Vec<SelectedCompletionBinding>,
-    /// (text, display) of the last prompt that started a turn. Kept so a
-    /// safeguard-blocked turn can resend or restore it without the composer.
-    blocked_prompt: Option<(String, String)>,
-    /// 이번 턴에 보낸 프롬프트(원문, 첨부)를 순서대로. Esc 중단이나 전송 실패 때 되돌린다.
-    unsent_prompt: Vec<(String, Vec<String>)>,
-    /// `unsent_prompt`가 `submit_prompt`가 남긴 원문뿐이라 첨부가 아직 컴포저에 있는 동안 참.
-    unsent_provisional: bool,
-    /// 이번 실행에서 첨부와 함께 보낸 프롬프트 원문별 첨부. ↑로 불러올 때 되살린다.
-    history_images: HashMap<String, Vec<String>>,
+    /// 세션을 기다리는 동안 여러 번 제출할 수 있다. 새 초안과 분리해 둔다.
+    pending_inputs: Vec<QueuedPrompt>,
+    blocked_prompt: Option<QueuedPrompt>,
+    /// 이번 턴에 보낸 입력을 Esc 중단이나 전송 실패 때 순서대로 되돌린다.
+    unsent_prompt: Vec<Prompt>,
     /// Keep an async answer separate from the unsent composer until turn/start succeeds.
     pending_async_answer: Option<String>,
     /// Async notifications may be repeated after their answer starts a new turn.
@@ -4507,7 +4523,7 @@ pub struct DeferredResume {
     /// Sending this before the switch would start a turn on the session being left,
     /// and `prepare_resume` drops the turn id locally without interrupting it — the
     /// turn would run on unwatched. So it travels with the switch instead.
-    pub prompt: Option<String>,
+    pub prompts: Vec<QueuedPrompt>,
 }
 
 /// Every provider's plan reaches the same state layer. Keep the visible step
@@ -4600,6 +4616,7 @@ impl AppState {
             editor,
             shell_mode: false,
             draft_shell_mode: false,
+            draft_images: Vec::new(),
             composer_preedit: String::new(),
             host_enter_pending: false,
             composer_images: Vec::new(),
@@ -4610,13 +4627,9 @@ impl AppState {
             ctrl_backspace_repeating: false,
             queued_prompts: VecDeque::new(),
             pending_async_answer: None,
-            queued_input_pending: false,
-            queued_images: Vec::new(),
-            queued_bindings: Vec::new(),
+            pending_inputs: Vec::new(),
             blocked_prompt: None,
             unsent_prompt: Vec::new(),
-            unsent_provisional: false,
-            history_images: HashMap::new(),
             handled_async_questions: HashSet::new(),
             codex_permission_mode: PermissionMode::FullAccess,
             handoff_prompt: None,
@@ -5001,7 +5014,7 @@ impl AppState {
         let Some(prompt) = self.handoff_prompt.take() else {
             return;
         };
-        if let Some(index) = self.queued_prompts.iter().position(|queued| queued.text == prompt) {
+        if let Some(index) = self.queued_prompts.iter().position(|queued| queued.prompt.text == prompt) {
             self.queued_prompts.remove(index);
         }
         if self.agent_mode == AgentMode::GoalRunner {
@@ -5696,12 +5709,7 @@ impl AppState {
     /// 순정처럼 응답 중에 들어온 대화 전환 명령은 줄에 세웠다가 턴이 끝나면 실행한다.
     /// 중단하면 줄이 곧바로 이어진다.
     fn queue_command(&mut self, command: &str) -> Action {
-        self.queued_prompts.push_back(QueuedPrompt {
-            text: command.to_owned(),
-            display: command.to_owned(),
-            images: Vec::new(),
-            bindings: Vec::new(),
-        });
+        self.queued_prompts.push_back(command.into());
         Action::None
     }
 
@@ -5713,37 +5721,35 @@ impl AppState {
     /// but a prompt already typed for the switch stays with it: the user still means
     /// to send it, they only changed where.
     pub fn defer_resume(&mut self, target: String) {
-        let prompt = self
+        let prompts = self
             .deferred_resume
             .take()
-            .and_then(|deferred| deferred.prompt);
-        self.deferred_resume = Some(DeferredResume { target, prompt });
+            .map(|deferred| deferred.prompts)
+            .unwrap_or_default();
+        self.deferred_resume = Some(DeferredResume { target, prompts });
     }
 
     pub fn has_deferred_resume(&self) -> bool {
         self.deferred_resume.is_some()
     }
 
-    /// Holds a prompt typed after a session was picked, joining anything already
-    /// held the same way a second prompt joins the first during a wait.
-    pub fn defer_prompt(&mut self, text: &str) {
-        let Some(deferred) = self.deferred_resume.as_mut() else {
-            return;
-        };
-        match deferred.prompt.as_mut() {
-            Some(prompt) => {
-                prompt.push_str("\n\n");
-                prompt.push_str(text);
-            }
-            None => deferred.prompt = Some(text.to_owned()),
+    pub fn defer_prompt(&mut self) {
+        if let Some(deferred) = self.deferred_resume.as_mut()
+            && let Some(prompt) = self.pending_inputs.pop()
+        {
+            deferred.prompts.push(prompt);
         }
     }
 
-    /// Drops a held prompt without cancelling the switch it was going to ride on.
-    pub fn cancel_deferred_prompt(&mut self) {
-        if let Some(deferred) = self.deferred_resume.as_mut() {
-            deferred.prompt = None;
+    pub fn start_deferred_prompts(&mut self, prompts: Vec<QueuedPrompt>) -> Option<String> {
+        let mut texts = Vec::new();
+        for input in prompts {
+            self.editor.push_history(input.prompt.clone());
+            if let Action::Submit(text) | Action::Steer(text) = self.start_queued_prompt(input) {
+                texts.push(text);
+            }
         }
+        (!texts.is_empty()).then(|| texts.join("\n\n"))
     }
 
     /// Hands the held switch over to be run, leaving nothing behind so it cannot
@@ -6142,11 +6148,29 @@ impl AppState {
         self.rebuild_completion_catalog();
     }
 
-    pub fn turn_input(&mut self, text: String) -> Vec<Value> {
-        if std::mem::take(&mut self.unsent_provisional) {
-            self.unsent_prompt.clear();
+    /// 기록을 읽을 때 모든 경로를 열지 않고 실제로 다시 보낼 파일만 검사한다.
+    pub fn checked_turn_input(&mut self, text: String, steer: bool) -> Option<Vec<Value>> {
+        let input = self.turn_input(text);
+        if let Some((_, path)) = self.unsent_prompt.last().into_iter()
+            .flat_map(|prompt| &prompt.attachments)
+            .find(|(_, path)| !crate::is_local_attachment(Path::new(path)))
+        {
+            let message = tr(
+                format!("첨부파일을 확인할 수 없습니다. 파일을 다시 첨부하세요. {path}"),
+                format!("Couldn't verify the attachment. Reattach the file. {path}"),
+            );
+            if steer {
+                self.restore_unsent_steer();
+                self.push_notice(BlockKind::Error, "Follow-up input failed", message);
+            } else {
+                self.set_request_failed(message);
+            }
+            return None;
         }
-        let queued = std::mem::take(&mut self.queued_input_pending);
+        Some(input)
+    }
+
+    pub fn turn_input(&mut self, text: String) -> Vec<Value> {
         // 인용문은 사람이 쓴 글자가 아니다. 순정처럼 사용자 글자와 다른 조각으로
         // 앞에 서야 @나 $가 멘션으로 읽히지 않고, 컴포저에서 고른 첨부의 글자
         // 위치도 밀리지 않는다.
@@ -6155,42 +6179,51 @@ impl AppState {
             .unwrap_or_default();
         if self.pending_async_answer.as_deref() == Some(text.as_str()) {
             input.push(json!({"type": "text", "text": text, "text_elements": []}));
+            self.pending_inputs.clear();
             self.unsent_prompt.clear();
             return input;
         }
         let triggers = mention_triggers(&text);
         let text_chars = text.chars().collect::<Vec<_>>();
-        let sent_text = text.clone();
         input.push(json!({
             "type": "text",
             "text": text,
             "text_elements": []
         }));
-        let images = if queued {
-            std::mem::take(&mut self.queued_images)
-        } else {
-            std::mem::take(&mut self.composer_images)
-        };
-        if images.is_empty() {
-            self.history_images.remove(&sent_text);
-        } else {
-            self.history_images.insert(sent_text.clone(), images.clone());
-        }
-        self.unsent_prompt.push((sent_text, images.clone()));
-        for path in images {
-            if is_video_path(&path) {
-                input.push(json!({ "type": "text", "text": path, "text_elements": [] }));
-            } else {
-                input.push(json!({ "type": "localImage", "path": path }));
+        let joined_start = self.pending_inputs.len() > 1 && self.turn_id.is_none() && self.unsent_prompt.is_empty();
+        let mut sent = Prompt::from(text);
+        let mut bindings = Vec::new();
+        let mut offset = 0;
+        for queued in self.pending_inputs.drain(..) {
+            if let Some(paste) = queued.prompt.paste {
+                let start = offset + sent.attachments.len();
+                sent.paste = Some(start + paste.start..start + paste.end);
             }
+            for (at, path) in queued.prompt.attachments {
+                if is_video_path(&path) {
+                    input.push(json!({ "type": "text", "text": path, "text_elements": [] }));
+                } else {
+                    input.push(json!({ "type": "localImage", "path": path }));
+                }
+                sent.attachments.push((at + offset, path));
+            }
+            for mut binding in queued.bindings {
+                binding.range = binding.range.start + offset..binding.range.end + offset;
+                bindings.push(binding);
+            }
+            // 세션을 기다리며 연달아 제출한 본문은 빈 줄 하나를 사이에 두고 합쳐진다.
+            offset += queued.prompt.text.chars().count() + 2;
         }
+        if joined_start {
+            self.blocked_prompt = Some(QueuedPrompt {
+                display: sent.display(),
+                prompt: sent.clone(),
+                bindings: bindings.clone(),
+            });
+        }
+        self.unsent_prompt.push(sent);
         let mut added_paths = Vec::new();
         let mut resolved_tokens = Vec::new();
-        let bindings = if queued {
-            std::mem::take(&mut self.queued_bindings)
-        } else {
-            std::mem::take(&mut self.selected_completion_bindings)
-        };
         for binding in bindings {
             if !binding.matches_text(&text_chars) || added_paths.contains(&binding.path) {
                 continue;
@@ -6257,15 +6290,18 @@ impl AppState {
     }
 
     pub fn attach_local_image(&mut self, path: String) {
+        self.attach_local_images([path]);
+    }
+
+    pub fn attach_local_images(&mut self, paths: impl IntoIterator<Item = String>) {
         if self.viewing_subagent.is_some() {
             return;
         }
         let before = self.composer_snapshot();
-        if !self
-            .composer_images
-            .iter()
-            .any(|attached| attached.eq_ignore_ascii_case(&path))
-        {
+        for path in paths {
+            if self.composer_images.iter().any(|attached| attached.eq_ignore_ascii_case(&path)) {
+                continue;
+            }
             let index = self.editor.insert_attachment();
             self.composer_images.insert(index, path);
         }
@@ -6572,6 +6608,43 @@ impl AppState {
             format!("- [{status}] {}", step.text)
         }));
         Some(lines.join("\n"))
+    }
+
+    /// 화면이 받은 계획을 재개용으로 남기는 형식. Codex rollout은 스크립트에 직접 적힌
+    /// `tools.update_plan` 호출만 읽어, 보조 함수나 `eval`로 낸 갱신은 재개 때 빠진다.
+    pub fn plan_record(&self) -> Option<Value> {
+        let plan = self
+            .plan_summary
+            .as_ref()
+            .filter(|plan| !plan.steps.is_empty())?;
+        let saved_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())?;
+        let steps = plan
+            .steps
+            .iter()
+            .map(|step| {
+                let elapsed = step
+                    .elapsed
+                    .or_else(|| step.started_at.map(|started| started.elapsed()));
+                json!({
+                    "id": step.id,
+                    "step": step.text,
+                    "status": match step.status {
+                        PlanStepStatus::Completed => "completed",
+                        PlanStepStatus::InProgress => "in_progress",
+                        PlanStepStatus::Pending => "pending",
+                    },
+                    "elapsedMs": elapsed.and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok()),
+                })
+            })
+            .collect::<Vec<_>>();
+        Some(json!({
+            "savedAtMs": saved_at_ms,
+            "explanation": plan.explanation,
+            "steps": steps,
+        }))
     }
 
     pub fn pending_provider_handoff_blocks(&self) -> Vec<ProviderHandoffBlock> {
@@ -7003,6 +7076,7 @@ impl AppState {
     pub fn begin_side_prompt(&mut self, text: String) {
         self.commit_welcome_card();
         self.reset_turn_item_tracking();
+        self.pending_inputs.push(text.clone().into());
         let prompt = Block::new(BlockKind::User, self.selected_model_name(), text);
         let started_at = Instant::now();
         self.begin_turn_prompt(prompt, started_at);
@@ -7117,9 +7191,9 @@ impl AppState {
             .filter(|turn| !unanswered_cancelled_turn(turn))
             .filter_map(|turn| turn.get("items").and_then(Value::as_array))
             .flatten()
-            .filter_map(user_message_text)
-            .filter(|text| !text.starts_with("질문에 대한 사용자 답변:\n"))
-            .collect::<Vec<_>>();
+            .filter_map(user_message_prompt)
+            .filter(|prompt| !prompt.text.starts_with("질문에 대한 사용자 답변:\n"))
+            .chain(self.pending_inputs.iter().map(|input| input.prompt.clone()));
         self.editor.replace_history(prompt_history);
         self.turn_interrupted = false;
         self.last_completed_duration = turns
@@ -7394,8 +7468,8 @@ impl AppState {
         self.peer_response_mode = None;
         self.last_non_retry_error = None;
         self.unsent_prompt.clear();
-        self.unsent_provisional = false;
-        self.queued_input_pending = false;
+        self.pending_inputs.clear();
+        self.blocked_prompt = None;
         self.resume_queue_after_interrupt = false;
         self.pending_async_answer = None;
         self.turn_response_started = false;
@@ -7628,8 +7702,9 @@ impl AppState {
     /// and its input — attachments, mentions, a quoted diff — is fixed now, so
     /// whatever the composer takes on next stays with the next draft.
     pub fn defer_steer(&mut self, text: String) {
-        let input = self.turn_input(text.clone());
-        self.early_steers.push((text, input));
+        if let Some(input) = self.checked_turn_input(text.clone(), true) {
+            self.early_steers.push((text, input));
+        }
     }
 
     /// The follow-ups held for the turn that now has an id.
@@ -7657,32 +7732,29 @@ impl AppState {
             .unsent_prompt
             .split_off(self.unsent_prompt.len().saturating_sub(count));
         let rest = std::mem::replace(&mut self.unsent_prompt, tail);
-        let provisional = std::mem::take(&mut self.unsent_provisional);
-        self.restore_unsent(false, false);
-        self.unsent_provisional = provisional;
+        self.restore_unsent(false);
         self.unsent_prompt = rest;
     }
 
     /// 이번 턴에 보낸 입력을 모두 입력창에 되돌린다. 입력창이 비어 있지 않으면
     /// 덮어쓰지 않는다.
     pub fn restore_unsent_prompt(&mut self) -> bool {
-        self.restore_unsent(self.queued_input_pending, false)
+        self.restore_unsent(false)
     }
 
     /// `turn/steer`가 실패했을 때 방금 보낸 후속 입력만 되돌린다. 앞선 프롬프트는
     /// 이미 턴에 들어갔다.
     pub fn restore_unsent_steer(&mut self) -> bool {
-        self.restore_unsent(self.queued_input_pending, true)
+        self.restore_unsent(true)
     }
 
     /// 턴이 이미 서버에서 시작 중이면 그 프롬프트는 되돌릴 대상이 아니다.
     pub fn forget_unsent_prompt(&mut self) {
         self.unsent_prompt.clear();
-        self.unsent_provisional = false;
     }
 
-    fn restore_unsent(&mut self, queued: bool, last_only: bool) -> bool {
-        let provisional = !last_only && std::mem::take(&mut self.unsent_provisional);
+    fn restore_unsent(&mut self, last_only: bool) -> bool {
+        self.unsent_prompt.extend(self.pending_inputs.drain(..).map(|queued| queued.prompt));
         let entries = if last_only {
             self.unsent_prompt.pop().into_iter().collect()
         } else {
@@ -7691,29 +7763,21 @@ impl AppState {
         if entries.is_empty() {
             return false;
         }
-        let text = entries.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>().join("\n\n");
-        // 첨부가 아직 컴포저(또는 줄)에 있는 경우는 그 첨부가 이 입력의 것이다.
-        let own_images = provisional && !queued;
         if !self.editor.is_empty()
-            || (!self.composer_images.is_empty() && !own_images)
+            || !self.composer_images.is_empty()
             || self.shell_mode
-            || self.is_handoff_prompt(&text)
+            || (entries.len() == 1 && self.is_handoff_prompt(&entries[0].text))
         {
             return false;
         }
-        let images = if own_images {
-            std::mem::take(&mut self.composer_images)
-        } else if provisional {
-            std::mem::take(&mut self.queued_images)
+        if let [entry] = entries.as_slice() {
+            self.editor.set_prompt(entry);
         } else {
-            entries.into_iter().flat_map(|(_, images)| images).collect()
-        };
-        // 글자 속 자리표시자 수가 곧 첨부 수라서, 첨부마다 자리를 먼저 만든다.
-        for _ in &images {
-            self.editor.insert_attachment();
+            self.editor.set_text(entries.iter().map(Prompt::source).collect::<Vec<_>>().join("\n\n"));
         }
-        self.editor.insert_str(&text);
-        self.composer_images = images;
+        self.composer_images = entries.into_iter()
+            .flat_map(|entry| entry.attachments.into_iter().map(|(_, path)| path))
+            .collect();
         self.set_composer_notice(
             tr("보내지 못한 입력을 입력창에 되돌렸습니다.", "Put the unsent input back in the composer.").to_owned(),
         );
@@ -7731,8 +7795,6 @@ impl AppState {
             self.rex_turn_result = RexActivity::Error;
         }
         let never_started = self.busy && self.turn_id.is_none() && !self.turn_response_started;
-        let queued = self.queued_input_pending;
-        self.queued_input_pending = false;
         self.resume_queue_after_interrupt = false;
         self.busy = false;
         self.end_compaction();
@@ -7751,7 +7813,7 @@ impl AppState {
         // Held follow-ups are already among the unsent inputs restored here.
         self.early_steers.clear();
         if never_started {
-            self.restore_unsent(queued, false);
+            self.restore_unsent_prompt();
         }
     }
 
@@ -7857,6 +7919,9 @@ impl AppState {
         if discarded {
             // Held follow-ups are already among the unsent inputs restored here.
             self.early_steers.clear();
+            if self.thread_pending() && let Some(deferred) = &mut self.deferred_resume {
+                self.pending_inputs.append(&mut deferred.prompts);
+            }
             self.restore_unsent_prompt();
         }
     }
@@ -7915,21 +7980,13 @@ impl AppState {
     /// Puts a picked history entry in the composer; a `!command` comes back in
     /// shell mode without its prefix. The edit lands on the undo list like any
     /// other, so the draft it replaced can be got back with Ctrl+Z.
-    fn recall_history_entry(&mut self, text: &str) {
-        let (shell, text) = match text.strip_prefix('!') {
-            Some(command) => (true, command),
-            None => (false, text),
-        };
-        self.editor.set_text(text);
-        self.shell_mode = shell;
-        self.composer_images = if shell {
-            Vec::new()
-        } else {
-            self.history_images.get(text).cloned().unwrap_or_default()
-        };
-        self.editor.prepend_attachments(self.composer_images.len());
+    fn recall_history_entry(&mut self, prompt: &Prompt) {
+        self.composer_notice = None;
+        self.editor.set_prompt(prompt);
+        self.composer_images = prompt.images();
+        self.sync_recalled_prompt();
         self.selected_completion_bindings.clear();
-        self.suggestions_dismissed_text = None;
+        self.suggestions_dismissed_text = Some(self.editor.text());
         self.command_selection = 0;
     }
 
@@ -8236,7 +8293,6 @@ impl AppState {
         self.held_crash_error = None;
         self.rex_turn_result = RexActivity::Idle;
         self.resume_queue_after_interrupt = false;
-        self.queued_input_pending = false;
         self.turn_started_at = None;
         self.last_completed_duration = None;
         self.last_completed_at = None;
@@ -8535,7 +8591,7 @@ impl AppState {
             plan_agent: self.active_turn_agent,
             busy: self.busy,
             editor: &self.editor,
-            composer_images: self.visible_composer_images(),
+            composer_images: &self.composer_images,
             queued_prompts: self.queued_prompts.iter().map(|queued| queued.display.clone()).collect(),
             steered_prompts: self
                 .pending_steer_prompts
@@ -9317,39 +9373,6 @@ impl AppState {
         self.ctrl_backspace_repeating = false;
     }
 
-    /// 보낸 프롬프트의 이미지는 `turn_input`이 거둘 때까지 자리표시자 없이
-    /// 컴포저에 남는다. 첫 프롬프트가 세션을 여는 동안 그 라벨이 빈 입력란에
-    /// 남아 보이지 않게, 턴이 열리기 전에는 자리표시자가 있는 첨부만 그린다.
-    fn visible_composer_images(&self) -> &[String] {
-        if !self.busy || self.turn_id.is_some() {
-            return &self.composer_images;
-        }
-        let placeholders = self
-            .editor
-            .chars()
-            .iter()
-            .filter(|&&ch| ch == ATTACHMENT_PLACEHOLDER)
-            .count();
-        &self.composer_images[..placeholders.min(self.composer_images.len())]
-    }
-
-    fn sync_composer_images_after_history_navigation(&mut self) {
-        if self.editor.history_position().is_some() && !self.shell_mode {
-            if let Some(images) = self.history_images.get(&self.editor.text()) {
-                self.editor.prepend_attachments(images.len());
-                self.composer_images = images.clone();
-                return;
-            }
-        }
-        let placeholders = self
-            .editor
-            .chars()
-            .iter()
-            .filter(|&&ch| ch == ATTACHMENT_PLACEHOLDER)
-            .count();
-        self.composer_images.truncate(placeholders);
-    }
-
     /// Applies a cursor position resolved from a click on the main composer.
     /// Blocking prompts own keyboard focus, so the composer beneath one ignores
     /// stray clicks just as selection deletion does.
@@ -9412,7 +9435,7 @@ impl AppState {
         }
         if matches!(action, Action::Submit(_) | Action::Steer(_) | Action::RunShell(_))
             || (key.code == KeyCode::Enter && !self.editor.matches_snapshot(&before.composer)
-                && self.editor.is_empty())
+                && self.editor.is_empty() && self.composer_images.is_empty())
             || (self.pending.is_none()
                 && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
                 && ctrl && matches!(key.code, KeyCode::Char('s' | 'ㄴ')))
@@ -9654,14 +9677,14 @@ impl AppState {
                     KeyCode::Tab => {
                         let selected =
                             agent_matches[self.command_selection.min(agent_matches.len() - 1)];
-                        self.editor.set_text(format!("/agent {}", selected.id()));
+                        self.set_slash_choice(format!("/agent {}", selected.id()));
                         self.command_selection = 0;
                         return Action::None;
                     }
                     KeyCode::Enter => {
                         let selected =
                             agent_matches[self.command_selection.min(agent_matches.len() - 1)];
-                        self.editor.set_text(format!("/agent {}", selected.id()));
+                        self.set_slash_choice(format!("/agent {}", selected.id()));
                         self.command_selection = 0;
                         return self.submit_editor();
                     }
@@ -9706,20 +9729,14 @@ impl AppState {
                 KeyCode::Tab => {
                     let index = self.command_selection.min(slash_count - 1);
                     let text = self.slash_choice(index, true).unwrap_or_default();
-                    if self.slash_skill_prompt(&text).is_none() {
-                        self.composer_images.clear();
-                    }
-                    self.editor.set_text(text);
+                    self.set_slash_choice(text);
                     self.command_selection = 0;
                     return Action::None;
                 }
                 KeyCode::Enter => {
                     let index = self.command_selection.min(slash_count - 1);
                     let text = self.slash_choice(index, false).unwrap_or_default();
-                    if self.slash_skill_prompt(&text).is_none() {
-                        self.composer_images.clear();
-                    }
-                    self.editor.set_text(text);
+                    self.set_slash_choice(text);
                     self.command_selection = 0;
                     return self.submit_editor();
                 }
@@ -9778,6 +9795,7 @@ impl AppState {
                 if self.shell_mode {
                     self.shell_mode = false;
                     self.editor.clear();
+                    self.composer_images.clear();
                     Action::None
                 } else if self.busy {
                     if self.quit_armed() {
@@ -9943,10 +9961,10 @@ impl AppState {
                 if !self.editor.move_up() {
                     if self.editor.history_position().is_none() {
                         self.draft_shell_mode = self.shell_mode;
+                        self.draft_images = std::mem::take(&mut self.composer_images);
                     }
                     self.editor.history_previous();
-                    self.sync_shell_mode_with_history();
-                    self.sync_composer_images_after_history_navigation();
+                    self.sync_history_prompt();
                 }
                 Action::None
             }
@@ -9967,8 +9985,7 @@ impl AppState {
                     let navigating = self.editor.history_position().is_some();
                     self.editor.history_next();
                     if navigating {
-                        self.sync_shell_mode_with_history();
-                        self.sync_composer_images_after_history_navigation();
+                        self.sync_history_prompt();
                     }
                 }
                 Action::None
@@ -9984,19 +10001,35 @@ impl AppState {
 
     /// A recalled `!command` comes back in shell mode without its prefix; a
     /// recalled prompt leaves shell mode; the draft gets its own mode back.
-    fn sync_shell_mode_with_history(&mut self) {
-        if self.editor.history_position().is_none() {
+    fn sync_history_prompt(&mut self) {
+        self.composer_notice = None;
+        if let Some(prompt) = self.editor.recalled_prompt() {
+            self.composer_images = prompt.images();
+            self.sync_recalled_prompt();
+        } else {
+            self.composer_images = std::mem::take(&mut self.draft_images);
             self.shell_mode = self.draft_shell_mode;
-            return;
         }
-        let text = self.editor.text();
-        match text.strip_prefix('!') {
-            Some(command) => {
-                self.editor.replace_recalled(command.to_owned());
-                self.shell_mode = true;
-            }
-            None => self.shell_mode = false,
+    }
+
+    fn sync_recalled_prompt(&mut self) {
+        self.shell_mode = self.composer_images.is_empty() && self.editor.chars().first() == Some(&'!');
+        if self.shell_mode {
+            self.editor.replace_recalled(self.editor.text()[1..].to_owned());
         }
+        self.warn_missing_attachment();
+    }
+
+    fn warn_missing_attachment(&mut self) -> bool {
+        let Some(index) = self.composer_images.iter().position(String::is_empty) else {
+            return false;
+        };
+        let label = &attachment_labels(&self.composer_images)[index];
+        self.set_composer_notice(tr(
+            format!("첨부 {label}의 원본 경로가 없습니다. 해당 표시를 지우고 파일을 다시 첨부하세요."),
+            format!("No original path for {label}. Remove its label and attach the file again."),
+        ));
+        true
     }
 
     pub fn begin_server_request(&mut self, id: Value, method: &str, params: &Value) -> Action {
@@ -10582,7 +10615,7 @@ impl AppState {
                     }
                     _ => Block::new(BlockKind::User, "Question answers", answer.clone()),
                 };
-                let action = self.submit_prompt(answer.clone(), display);
+                let action = self.submit_prompt(answer.clone().into(), display);
                 self.pending_async_answer = Some(answer);
                 return Some(action);
             }
@@ -12045,7 +12078,6 @@ impl AppState {
     }
 
     fn submit_editor(&mut self) -> Action {
-        self.queued_input_pending = false;
         // A fresh install has picked no runtime yet, so the first prompt opens
         // the picker instead of guessing one. Nothing leaves the composer, and
         // slash commands still run — `/provider` among them.
@@ -12086,33 +12118,30 @@ impl AppState {
         }
         if command {
             self.composer_images.clear();
+        } else if self.warn_missing_attachment() {
+            return Action::None;
         }
-        let display = submission_display(&self.editor.display_text(), &self.composer_images);
-        let text = self.editor.take_for_submit().unwrap_or_default();
-        self.submit_text(text, display)
+        let input = self.take_editor_prompt();
+        self.start_queued_prompt(input)
     }
 
-    pub fn start_queued_prompt(&mut self, prompt: QueuedPrompt) -> Action {
-        let QueuedPrompt {
-            text,
-            display,
-            images,
-            bindings,
-        } = prompt;
-        self.queued_images = images;
-        self.queued_bindings = bindings;
-        // 되돌아갈 수 있으니 이 프롬프트가 줄에서 왔다는 것을 먼저 세워 둔다.
-        // 그래야 `requeue`가 컴포저 초안이 아니라 이 프롬프트의 첨부를 도로 담는다.
-        self.queued_input_pending = true;
-        let action = self.submit_text(text, display);
-        self.queued_input_pending = matches!(&action, Action::Submit(_) | Action::Steer(_));
-        if !self.queued_input_pending {
-            // 줄로 되돌아간 프롬프트는 이미지를 이미 도로 가져갔고, 슬래시 명령은
-            // 애초에 첨부를 보내지 않는다.
-            self.queued_images.clear();
-            self.queued_bindings.clear();
+    fn take_editor_prompt(&mut self) -> QueuedPrompt {
+        let mut prompt = self.editor.take_prompt(std::mem::take(&mut self.composer_images));
+        let display = prompt.display();
+        if let Some(skill) = self.slash_skill_prompt(&prompt.text) {
+            prompt.text = skill;
         }
-        action
+        self.editor.record_history(&prompt);
+        QueuedPrompt {
+            prompt,
+            display,
+            bindings: std::mem::take(&mut self.selected_completion_bindings),
+        }
+    }
+
+    pub fn start_queued_prompt(&mut self, input: QueuedPrompt) -> Action {
+        let prompt = Block::new(BlockKind::User, self.selected_model_name(), input.display.clone());
+        self.submit_prompt(input, prompt)
     }
 
     /// The handoff stays armed until its prompt actually starts a turn (see
@@ -12141,27 +12170,8 @@ impl AppState {
     /// A prompt that could not start goes back to the queue. The handoff
     /// follow-up returns to the front it drained from; anything else waits its
     /// turn at the back.
-    fn requeue(&mut self, text: String, display: String) {
-        // 나갈 때 실릴 첨부를 그대로 들려 보낸다. 출처를 가리는 기준은 `turn_input`과
-        // 같아서, 컴포저에서 온 프롬프트는 붙인 이미지를 데리고 줄로 들어가고 줄에서
-        // 온 프롬프트는 컴포저에 남은 초안의 첨부를 가져가지 않는다.
-        let images = if self.queued_input_pending {
-            std::mem::take(&mut self.queued_images)
-        } else {
-            std::mem::take(&mut self.composer_images)
-        };
-        let bindings = if self.queued_input_pending {
-            std::mem::take(&mut self.queued_bindings)
-        } else {
-            std::mem::take(&mut self.selected_completion_bindings)
-        };
-        let queued = QueuedPrompt {
-            text,
-            display,
-            images,
-            bindings,
-        };
-        if self.is_handoff_prompt(&queued.text) {
+    fn requeue(&mut self, queued: QueuedPrompt) {
+        if self.is_handoff_prompt(&queued.prompt.text) {
             self.queued_prompts.push_front(queued);
         } else {
             self.queued_prompts.push_back(queued);
@@ -12172,7 +12182,7 @@ impl AppState {
         if self
             .queued_prompts
             .get(index)
-            .is_some_and(|queued| self.is_handoff_prompt(&queued.text))
+            .is_some_and(|queued| self.is_handoff_prompt(&queued.prompt.text))
         {
             self.cancel_agent_handoff();
             return true;
@@ -12183,25 +12193,18 @@ impl AppState {
     fn queue_editor(&mut self) -> Action {
         // 붙인 이미지만으로도 프롬프트가 된다. 곧바로 보낼 때와 같은 기준이라야
         // 첨부만 있는 프롬프트가 줄에 들어가지 못한 채 컴포저에 남지 않는다.
-        if self.editor.text().trim().is_empty() && self.composer_images.is_empty() {
+        if self.warn_missing_attachment()
+            || (self.editor.text().trim().is_empty() && self.composer_images.is_empty())
+        {
             return Action::None;
         }
-        let images = std::mem::take(&mut self.composer_images);
-        let display = submission_display(&self.editor.display_text(), &images);
-        let text = self.editor.take_for_submit().unwrap_or_default();
-        let bindings = std::mem::take(&mut self.selected_completion_bindings);
-        self.queued_prompts.push_back(QueuedPrompt {
-            text,
-            display,
-            images,
-            bindings,
-        });
+        let input = self.take_editor_prompt();
+        self.queued_prompts.push_back(input);
         Action::None
     }
 
     fn submit_text(&mut self, text: String, display: String) -> Action {
-        let title = self.selected_model_name().to_owned();
-        self.submit_prompt(text, Block::new(BlockKind::User, title, display))
+        self.start_queued_prompt(QueuedPrompt { prompt: text.into(), display, bindings: Vec::new() })
     }
 
     /// 인용해 둔 patch를 다음에 나갈 입력 앞에 실을 자리에 옮겨 두고 배지를 거둔다.
@@ -12227,14 +12230,13 @@ impl AppState {
         ));
     }
 
-    fn submit_prompt(&mut self, text: String, prompt: Block) -> Action {
-        // 줄에서 온 프롬프트의 첨부는 `queued_images`에 실려 있다.
-        if text.is_empty() && self.composer_images.is_empty() && self.queued_images.is_empty() {
+    fn submit_prompt(&mut self, input: QueuedPrompt, prompt: Block) -> Action {
+        let text = input.prompt.text.clone();
+        if text.is_empty() && input.prompt.attachments.is_empty() {
             return Action::None;
         }
         // 입력은 메인 대화로 가므로 본문도 메인으로 돌아온다.
         self.view_subagent(None);
-        let text = self.slash_skill_prompt(&text).unwrap_or(text);
         if text.starts_with('/') && !text.contains('\n') {
             let action = self.run_slash_command(&text);
             // A slash command starts no turn, so the draft that was set aside to
@@ -12249,13 +12251,13 @@ impl AppState {
             return action;
         }
         if self.provider_switch_pending() {
-            self.requeue(text, prompt.body);
+            self.requeue(input);
             return Action::None;
         }
         // A prompt sent mid-compaction would race the summary the runtime is
         // still writing, so it waits in the queue like one sent during a turn.
         if self.compacting() || (self.busy && self.selected_provider() == ModelProvider::OpenCode) {
-            self.requeue(text, prompt.body);
+            self.requeue(input);
             return Action::None;
         }
         // 인용은 컴포저 글자가 아니므로 실제로 나가는 순간에야 실린다. 줄에서
@@ -12278,6 +12280,7 @@ impl AppState {
         }
         let started_at = Instant::now();
         if steering {
+            self.pending_inputs.push(input);
             if self.assistant_text_in_flight() {
                 // The turn already has a response in flight; the card waits for
                 // it (see `pending_steer_prompts`) while the text itself steers
@@ -12299,11 +12302,8 @@ impl AppState {
             self.flush_pending_steer_prompts();
             // Kept before the block moves into the transcript, so a safeguard
             // block can resend or restore this exact prompt.
-            self.blocked_prompt = Some((text.clone(), prompt.body.clone()));
-            // 세션을 만들다 실패하거나 Esc로 접어도 원문이 돌아오도록 첨부가 컴포저를
-            // 떠나기 전에 남긴다. `turn_input`이 첨부와 함께 다시 기록한다.
-            self.unsent_prompt = vec![(text.clone(), Vec::new())];
-            self.unsent_provisional = true;
+            self.blocked_prompt = Some(input.clone());
+            self.pending_inputs.push(input);
             self.begin_turn_prompt(prompt, started_at);
             self.busy = true;
             // Time the turn from Enter, not from the server's acknowledgement: a
@@ -14134,8 +14134,8 @@ impl AppState {
                     Action::None
                 }
                 HistoryPickerResult::Cancel => Action::None,
-                HistoryPickerResult::Select(text) => {
-                    self.recall_history_entry(&text);
+                HistoryPickerResult::Select(prompt) => {
+                    self.recall_history_entry(&prompt);
                     Action::None
                 }
             },
@@ -14679,8 +14679,7 @@ impl AppState {
                 let switch = alternate.is_some();
                 let last = usize::from(switch); // 1 when a switch row exists, else 0
                 let choose = |this: &mut Self, index: usize| -> Action {
-                    let (text, display) = this.blocked_prompt.clone().unwrap_or_default();
-                    let images = this.history_images.get(&text).cloned().unwrap_or_default();
+                    let input = this.blocked_prompt.clone().unwrap_or_default();
                     if switch && index == 0 {
                         if let Some((model_id, _)) = &alternate
                             && let Some(model_index) = this
@@ -14691,18 +14690,13 @@ impl AppState {
                             this.apply_model(model_index, None);
                         }
                         // 줄에서 온 프롬프트처럼 첨부를 따로 들려 보내 컴포저 초안과 섞지 않는다.
-                        this.start_queued_prompt(QueuedPrompt {
-                            text,
-                            display,
-                            images,
-                            bindings: Vec::new(),
-                        })
+                        this.start_queued_prompt(input)
                     } else {
                         // Edit-and-retry: hand the prompt back to the composer on
                         // the current model and let the user change it.
-                        this.editor.set_text(text);
-                        this.editor.prepend_attachments(images.len());
-                        this.composer_images = images;
+                        this.editor.set_prompt(&input.prompt);
+                        this.composer_images = input.prompt.images();
+                        this.selected_completion_bindings = input.bindings;
                         Action::None
                     }
                 };
@@ -16125,6 +16119,15 @@ impl AppState {
         .then(|| format!("${rest}"))
     }
 
+    fn set_slash_choice(&mut self, text: String) {
+        if self.slash_skill_prompt(&text).is_some() {
+            self.editor.replace_range(0..self.editor.text().chars().count(), &text);
+        } else {
+            self.composer_images.clear();
+            self.editor.set_text(text);
+        }
+    }
+
     /// The composer text a `/` menu row stands for: commands first, then skills.
     fn slash_choice(&self, index: usize, for_tab: bool) -> Option<String> {
         let commands = self.matching_slash_commands();
@@ -16260,6 +16263,9 @@ impl AppState {
     }
 
     fn matching_completions(&self) -> Option<(CompletionTarget, Vec<CompletionCandidate>)> {
+        if self.editor.history_position().is_some() {
+            return None;
+        }
         let text = self.editor.text();
         if self.suggestions_dismissed_text.as_deref() == Some(text.as_str()) {
             return None;
@@ -16373,7 +16379,7 @@ impl AppState {
     fn insert_completion(&mut self, target: &CompletionTarget, candidate: &CompletionCandidate) {
         self.editor
             .replace_range(target.range.clone(), &candidate.insert_text);
-        let cursor = self.editor.cursor();
+        let cursor = self.editor.display_cursor();
         let chars = self.editor.chars();
         let horizontal_separator = chars.get(cursor).is_some_and(|ch| {
             ch.is_whitespace() && !matches!(ch, '\n' | '\r' | '\u{000B}' | '\u{000C}')
@@ -17972,17 +17978,14 @@ impl AppState {
             let Some(selected) = agents.get(index).copied() else {
                 return Action::None;
             };
-            self.editor.set_text(format!("/agent {}", selected.id()));
+            self.set_slash_choice(format!("/agent {}", selected.id()));
             self.command_selection = 0;
             return self.submit_editor();
         }
         let Some(text) = self.slash_choice(index, false) else {
             return Action::None;
         };
-        if self.slash_skill_prompt(&text).is_none() {
-            self.composer_images.clear();
-        }
-        self.editor.set_text(text);
+        self.set_slash_choice(text);
         self.command_selection = 0;
         self.submit_editor()
     }
@@ -19439,7 +19442,7 @@ fn advance_question(
                 return show_question(id, questions, current, answers, state);
             }
             let action = state.submit_prompt(
-                prompt.clone(),
+                prompt.clone().into(),
                 user_input_answer_block(&questions, &answers, state.active_cost_model()),
             );
             state.pending_async_answer = Some(prompt);
@@ -20176,22 +20179,34 @@ fn group_turn_file_changes(blocks: Vec<Block>) -> Vec<Block> {
 /// would lose the model colour it had while it was sent.
 const UNKNOWN_PROMPT_MODEL: &str = "You";
 
-fn user_message_text(item: &Value) -> Option<String> {
-    (item.get("type")?.as_str()? == "userMessage")
-        .then(|| {
-            item.get("content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|content| {
-                    (content.get("type").and_then(Value::as_str) == Some("text"))
-                        .then(|| content.get("text").and_then(Value::as_str))
-                        .flatten()
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .filter(|body| !body.is_empty())
+fn user_message_prompt(item: &Value) -> Option<Prompt> {
+    if item.get("type")?.as_str()? != "userMessage" {
+        return None;
+    }
+    let mut texts = Vec::new();
+    let mut attachments = Vec::new();
+    for content in item.get("content")?.as_array()? {
+        match content.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                let Some(text) = content.get("text").and_then(Value::as_str) else { continue };
+                // 동영상은 첫 본문 뒤의 별도 경로 조각으로 보낸다. 직접 쓴 본문은 그대로 둔다.
+                if !texts.is_empty() && is_video_attachment_part(text) {
+                    attachments.push((0, text.to_owned()));
+                } else {
+                    texts.push(text);
+                }
+            }
+            Some("localImage") => {
+                let path = content.get("path").and_then(Value::as_str).unwrap_or_default();
+                attachments.push((0, path.to_owned()));
+            }
+            // 제공자가 이미지 개수만 돌려준 경우 다른 요청의 파일을 추측해 보내지 않는다.
+            Some("image") => attachments.push((0, String::new())),
+            _ => {}
+        }
+    }
+    let text = texts.join("\n").replace(ATTACHMENT_PLACEHOLDER, "");
+    (!text.is_empty() || !attachments.is_empty()).then_some(Prompt { text, attachments, paste: None })
 }
 
 fn restored_async_answer(block: &Block, questions: &[String]) -> Option<Block> {
@@ -20223,22 +20238,7 @@ fn restored_async_answer(block: &Block, questions: &[String]) -> Option<Block> {
 fn completed_item_block(cwd: &str, item: &Value) -> Option<Block> {
     match item.get("type")?.as_str()? {
         "userMessage" => {
-            let text = user_message_text(item).unwrap_or_default();
-            let images = item
-                .get("content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter(|content| {
-                    matches!(content.get("type").and_then(Value::as_str), Some("image" | "localImage"))
-                })
-                .count();
-            // 이미지는 글자와 따로 저장돼, 보낼 때처럼 앞에 [Image #n] 자리를 되살린다.
-            let mut body = (1..=images).map(|index| format!("[Image #{index}]")).collect::<Vec<_>>().join(" ");
-            if !body.is_empty() && text.starts_with(|ch: char| !ch.is_whitespace()) {
-                body.push(' ');
-            }
-            body.push_str(&text);
+            let body = user_message_prompt(item)?.display();
             if is_claude_crash_restart_prompt(&body) {
                 return Some(Block::new(BlockKind::Warning, CLAUDE_CRASH_RESTART_TITLE, ""));
             }
@@ -20643,6 +20643,26 @@ fn last_agent_message_text(items: &[Value]) -> Option<String> {
             .flatten()
             .map(ToOwned::to_owned)
     })
+}
+
+/// 저장된 계획 기록이 rollout에서 마지막으로 읽힌 계획보다 늦으면 그것으로 바꾼다.
+/// 저장 뒤 스크립트가 직접 계획을 갱신했으면 rollout 쪽이 최신이다.
+pub fn prefer_saved_plan(rollout: &mut Rollout, record: &Value) {
+    let Some(saved_at_ms) = record.get("savedAtMs").and_then(Value::as_u64) else {
+        return;
+    };
+    if rollout.last_plan_at_ms.is_some_and(|at| at > saved_at_ms) {
+        return;
+    }
+    let Some(mut plan) = plan_snapshot_from_steps(record) else {
+        return;
+    };
+    plan.explanation = record
+        .get("explanation")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    rollout.last_plan = Some(plan);
+    rollout.last_plan_at_ms = Some(saved_at_ms);
 }
 
 /// `thread/resume` returns durable `plan` items with the turn history. Use the
@@ -23079,7 +23099,7 @@ mod tests {
 
         assert_eq!(
             crate::prompt_history::entries(&path, &state.cwd),
-            ["!git status", "first prompt"]
+            [Prompt::from("!git status"), Prompt::from("first prompt")]
         );
     }
 
@@ -23106,6 +23126,104 @@ mod tests {
         assert!(state.pending.is_none());
         assert_eq!(state.editor.text(), "write the docs");
         assert!(!state.shell_mode);
+    }
+
+    #[test]
+    fn attachment_log_round_trip_replays_files_without_touching_a_new_draft() {
+        let (mut state, path) = state_with_history_log("files");
+        let image = path.with_file_name("shot.png");
+        let video = path.with_file_name("clip.MP4");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&image, b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(&video, b"video").unwrap();
+        let image = image.to_string_lossy().into_owned();
+        let video = video.to_string_lossy().into_owned();
+        for file in [&image, &video] {
+            state.handle_paste("앞");
+            state.attach_local_image(file.clone());
+            state.handle_paste("뒤");
+            submit_composer_input(&mut state);
+        }
+        state.attach_local_image(image.clone());
+        submit_composer_input(&mut state);
+        assert!(!fs::read_to_string(&path).unwrap().contains(ATTACHMENT_PLACEHOLDER));
+
+        let mut reopened = test_state();
+        reopened.editor.set_history_log(path.clone(), reopened.cwd.clone());
+        reopened.editor.replace_history(crate::prompt_history::recent(&path, &reopened.cwd));
+        reopened.handle_key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(reopened.view().composer_images, [image.as_str()]);
+        assert_eq!(reopened.editor.history_position(), Some((3, 3)));
+        reopened.handle_key(KeyEvent::from(KeyCode::Down));
+        reopened.attach_local_image("draft.png".into());
+        reopened.handle_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        let overlay = reopened.overlay_view().unwrap();
+        assert_eq!(overlay.lines[0].text, "[Image #1] · shot.png");
+        assert_eq!(overlay.lines[1].text, "앞 [Video #1] 뒤 · clip.MP4");
+        assert_eq!(overlay.lines[2].text, "앞 [Image #1] 뒤 · shot.png");
+        reopened.handle_paste("clip");
+        assert_eq!(reopened.overlay_view().unwrap().title, "History · 1");
+        reopened.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(reopened.editor.display_text(), "앞\u{fffc}뒤");
+        assert_eq!(reopened.view().composer_images, [video.as_str()]);
+        reopened.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(reopened.view().composer_images, ["draft.png"]);
+        reopened.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        let Action::Submit(text) = reopened.submit_editor() else { panic!() };
+        let input = reopened.checked_turn_input(text, false).unwrap();
+        assert_eq!(input[1]["text"], video);
+        fs::remove_file(&image).unwrap();
+        fs::remove_file(&video).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn attachment_replay_never_substitutes_a_different_file_for_a_missing_one() {
+        let mut state = test_state();
+        state.attach_local_image("old.png".into());
+        state.handle_paste("같은 문장");
+        submit_composer_input(&mut state);
+        state.prepare_resume();
+        state.load_history(&json!({"turns": [{"items": [
+            {"type": "userMessage", "content": [{"type": "localImage", "path": "C:/shot.png"}]},
+            {"type": "userMessage", "content": [
+                {"type": "text", "text": "같은 문장"},
+                {"type": "text", "text": "C:/clip.mp4"},
+                {"type": "image", "url": "ignored"}
+            ]}
+        ]}]}), None);
+        state.handle_key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(state.editor.text(), "같은 문장");
+        assert_eq!(state.view().composer_images, ["C:/clip.mp4", ""]);
+        assert_eq!(placeholder_count(&state), 2);
+        assert!(state.view().composer_notice.is_some());
+        assert!(matches!(state.submit_editor(), Action::None));
+        assert!(matches!(state.queue_editor(), Action::None));
+        assert!(state.queued_prompts.is_empty());
+        state.handle_key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(state.editor.text(), "");
+        assert!(state.view().composer_notice.is_none());
+        assert_eq!(state.view().composer_images, ["C:/shot.png"]);
+        assert_eq!(placeholder_count(&state), 1);
+        let prompts = state.committed.iter().filter(|block| matches!(block.kind, BlockKind::User))
+            .map(|block| block.body.as_str()).collect::<Vec<_>>();
+        assert_eq!(prompts, ["[Image #1]", "[Video #1] [Image #1] 같은 문장"]);
+    }
+
+    #[test]
+    fn attachment_deleted_before_send_restores_the_request_without_sending_it() {
+        let mut state = test_state();
+        let path = env::temp_dir().join(format!("dvz-removed-{}.png", std::process::id()));
+        fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        state.handle_paste("파일 확인");
+        state.attach_local_image(path.to_string_lossy().into_owned());
+        let Action::Submit(text) = state.submit_editor() else { panic!() };
+        fs::remove_file(&path).unwrap();
+        assert!(state.checked_turn_input(text, false).is_none());
+        assert!(!state.busy);
+        assert_eq!(state.editor.display_text(), "파일 확인\u{fffc}");
+        assert_eq!(state.view().composer_images, [path.to_str().unwrap()]);
+        assert!(state.committed.iter().any(|block| matches!(block.kind, BlockKind::Error)));
     }
 
     #[test]
@@ -24590,6 +24708,150 @@ mod tests {
         state.editor.chars().iter().filter(|&&ch| ch == ATTACHMENT_PLACEHOLDER).count()
     }
 
+    fn submit_composer_input(state: &mut AppState) -> Vec<Value> {
+        let (Action::Submit(text) | Action::Steer(text)) = state.submit_editor() else {
+            panic!("입력 전송 실패");
+        };
+        state.turn_input(text)
+    }
+
+    #[test]
+    fn attachment_history_keeps_each_submission_and_the_unsent_draft() {
+        let mut state = test_state();
+        for file in ["first.png", "second.mp4", "alone.png"] {
+            if file != "alone.png" {
+                state.handle_paste("같은 문장");
+            }
+            state.attach_local_image(file.into());
+            let (Action::Submit(text) | Action::Steer(text)) = state.handle_key(KeyEvent::from(KeyCode::Enter)) else {
+                panic!("첨부 요청 전송 실패");
+            };
+            state.turn_input(text);
+        }
+        state.handle_paste("초안");
+        state.attach_local_image("draft.png".into());
+        state.handle_paste("끝");
+        state.editor.move_left();
+        for (key, text, path) in [
+            (KeyCode::Up, "", "alone.png"),
+            (KeyCode::Up, "같은 문장", "second.mp4"),
+            (KeyCode::Up, "같은 문장", "first.png"),
+            (KeyCode::Down, "같은 문장", "second.mp4"),
+            (KeyCode::Down, "", "alone.png"),
+            (KeyCode::Down, "초안끝", "draft.png"),
+        ] {
+            state.handle_key(KeyEvent::from(key));
+            assert_eq!(state.editor.text(), text);
+            assert_eq!(state.view().composer_images, [path]);
+            assert_eq!(placeholder_count(&state), 1);
+        }
+        assert_eq!(state.editor.display_text(), "초안\u{fffc}끝");
+        assert_eq!(state.editor.display_cursor(), 3);
+    }
+
+    #[test]
+    fn attachment_history_includes_queued_inputs_before_dispatch() {
+        let mut state = busy_state_with_live_turn();
+        state.attach_local_image("queued.mp4".into());
+        state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        state.handle_key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(state.view().composer_images, ["queued.mp4"]);
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        state.attach_local_image("draft.png".into());
+        state.busy = false;
+        let queued = state.take_queued_prompt().unwrap();
+        let Action::Submit(text) = state.start_queued_prompt(queued) else { panic!() };
+        let input = state.turn_input(text);
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[1]["text"], "queued.mp4");
+        assert_eq!(state.view().composer_images, ["draft.png"]);
+    }
+
+    #[test]
+    fn attachment_placeholders_survive_completion_and_reject_pasted_object_markers() {
+        let mut state = composer_completion_state();
+        state.handle_paste("\u{fffc}/rev");
+        state.attach_local_image("clip.mp4".into());
+        state.handle_key(KeyEvent::from(KeyCode::Tab));
+        assert_eq!(state.editor.display_text(), "/review \u{fffc}");
+        state.handle_paste("확인");
+        let input = submit_composer_input(&mut state);
+        assert_eq!(input[0]["text"], "$review 확인");
+        assert_eq!(input[1]["text"], "clip.mp4");
+        state.handle_key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(state.editor.display_text(), "$review 확인\u{fffc}");
+        assert_eq!(state.view().composer_images, ["clip.mp4"]);
+    }
+
+    #[test]
+    fn attachment_history_arrows_do_not_select_a_completion_instead() {
+        let mut state = composer_completion_state();
+        state.handle_paste("/rev");
+        state.attach_local_image("sample.png".into());
+        let Action::Submit(text) = state.handle_key(KeyEvent::from(KeyCode::Enter)) else { panic!() };
+        assert_eq!(text, "$review");
+        assert_eq!(state.turn_input(text)[1]["path"], "sample.png");
+        state.attach_local_image("draft.mp4".into());
+        state.handle_key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(state.view().composer_images, ["sample.png"]);
+        assert!(state.matching_completions().is_none());
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(state.view().composer_images, ["draft.mp4"]);
+        assert!(state.editor.text().is_empty());
+    }
+
+    #[test]
+    fn attachment_history_and_escape_keep_a_long_paste_from_hiding_its_neighbors() {
+        let mut state = test_state();
+        let paste = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12";
+        state.attach_local_image("before.png".into());
+        state.handle_paste(paste);
+        state.attach_local_image("after.mp4".into());
+        submit_composer_input(&mut state);
+        state.handle_key(KeyEvent::from(KeyCode::Esc));
+        for key in [KeyCode::Up, KeyCode::Down] {
+            state.handle_key(KeyEvent::from(key));
+            assert_eq!(state.editor.history_position().is_some(), key == KeyCode::Up);
+            assert_eq!(state.editor.collapsed_paste_text().as_deref(), Some(paste));
+            assert_eq!(state.view().composer_images, ["before.png", "after.mp4"]);
+            assert_eq!(state.editor.collapsed_paste_display().unwrap().0, "\u{fffc}[Pasted text · 12 lines] \u{fffc}");
+        }
+        state.handle_key(KeyEvent::from(KeyCode::Left));
+        state.handle_key(KeyEvent::from(KeyCode::Left));
+        state.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+        assert_eq!(state.editor.collapsed_paste_text().as_deref(), Some(paste));
+        assert_eq!(state.view().composer_images, ["after.mp4"]);
+        state.handle_buffered_composer_text("앞", false);
+        assert_eq!(state.editor.collapsed_paste_text().as_deref(), Some(paste));
+        assert_eq!(state.editor.collapsed_paste_display().unwrap().0, "앞[Pasted text · 12 lines] \u{fffc}");
+    }
+
+    #[test]
+    fn attachment_interrupt_and_retry_preserve_inline_order() {
+        for prepared in [false, true] {
+            let mut state = test_state();
+            state.handle_paste("앞");
+            state.attach_local_image("a.mp4".into());
+            state.handle_paste("가운데");
+            state.attach_local_image("b.png".into());
+            state.handle_paste("뒤");
+            let source = state.editor.display_text();
+            let Action::Submit(text) = state.handle_key(KeyEvent::from(KeyCode::Enter)) else { panic!() };
+            if prepared {
+                state.turn_input(text);
+            }
+            state.handle_key(KeyEvent::from(KeyCode::Esc));
+            assert_eq!(state.editor.display_text(), source);
+            assert_eq!(state.view().composer_images, ["a.mp4", "b.png"]);
+            state.handle_notification("turn/completed", &json!({"turn": {"status": "interrupted"}}));
+            let Action::Submit(text) = state.submit_editor() else { panic!() };
+            assert_eq!(text, "앞가운데뒤");
+            let input = state.turn_input(text);
+            assert_eq!(input[1]["text"], "a.mp4");
+            assert_eq!(input[2]["path"], "b.png");
+        }
+    }
+
     #[test]
     fn a_session_that_fails_to_open_puts_the_first_prompt_back_once() {
         let mut state = test_state();
@@ -24676,8 +24938,8 @@ mod tests {
         let queued = state
             .take_queued_prompt()
             .expect("기존 턴이 끝나면 추가 입력을 꺼낸다");
-        assert_eq!(queued.text, "추가 요청");
-        assert_eq!(queued.images, [r"C:\followup.png"]);
+        assert_eq!(queued.prompt.text, "추가 요청");
+        assert_eq!(queued.prompt.images(), [r"C:\followup.png"]);
         assert!(
             matches!(state.start_queued_prompt(queued), Action::Submit(text) if text == "추가 요청")
         );
@@ -24836,7 +25098,9 @@ mod tests {
             Action::None
         ));
 
-        state.attach_local_image(r"C:\b.png".to_owned());
+        let second = env::temp_dir().join(format!("dvz-early-steer-{}.png", std::process::id()));
+        fs::write(&second, b"\x89PNG\r\n\x1a\n").unwrap();
+        state.attach_local_image(second.to_string_lossy().into_owned());
         state.handle_paste("B");
         let Action::Steer(steer) = state.handle_key(KeyEvent::from(KeyCode::Enter)) else {
             panic!("후속 입력이어야 한다");
@@ -24845,7 +25109,8 @@ mod tests {
         state.attach_local_image(r"C:\c.png".to_owned());
         state.set_turn_started("turn-1".to_owned());
         let steers = state.take_early_steers();
-        assert_eq!(paths(&steers[0].1), [r"C:\b.png"]);
+        assert_eq!(paths(&steers[0].1), [second.to_str().unwrap()]);
+        fs::remove_file(second).unwrap();
         assert_eq!(state.composer_images, vec![r"C:\c.png".to_owned()]);
     }
 
@@ -24941,7 +25206,7 @@ mod tests {
         ));
 
         state.editor.clear();
-        state.recall_history_entry("!cargo test");
+        state.recall_history_entry(&Prompt::from("!cargo test"));
         assert!(state.shell_mode);
         state.handle_key(KeyEvent::from(KeyCode::Down));
         assert!(state.shell_mode);
@@ -25026,7 +25291,7 @@ mod tests {
 
         assert_eq!(
             crate::prompt_history::entries(&path, "other-project"),
-            ["from the other project"]
+            [Prompt::from("from the other project")]
         );
         assert!(crate::prompt_history::entries(&path, &original).is_empty());
     }
@@ -28957,6 +29222,75 @@ mod tests {
         );
     }
 
+    /// `eval(load("advance"))(n)`처럼 보조 함수로 낸 계획 갱신은 rollout에 남지 않는다.
+    /// 화면이 저장한 계획이 더 늦으면 그것으로, 저장 뒤 직접 호출이 있으면 rollout으로 복원한다.
+    #[test]
+    fn resumed_codex_plan_prefers_the_later_of_the_saved_plan_and_the_rollout() {
+        let mut live = test_state();
+        live.handle_notification(
+            "turn/plan/updated",
+            &json!({
+                "explanation": "범위 확정",
+                "plan": [
+                    { "step": "1. 조사", "status": "completed", "elapsedMs": 6_000 },
+                    { "step": "2. 검증", "status": "completed", "elapsedMs": 4_000 }
+                ]
+            }),
+        );
+        let mut record = live.plan_record().expect("saved plan");
+        let rollout_text = r#"{"timestamp":"2026-12-19T17:39:14.000Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"text(await tools.update_plan({plan:[{step:\"1. 조사\",status:\"in_progress\"},{step:\"2. 검증\",status:\"pending\"}]}))"}}
+{"timestamp":"2026-12-19T18:37:30.000Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"await eval(load(\"advance\"))(2)\n"}}"#;
+        let literal_at = crate::rollout::parse(rollout_text)
+            .last_plan_at_ms
+            .expect("literal plan time");
+        let restore = |record: &Value| {
+            let mut rollout = crate::rollout::parse(rollout_text);
+            prefer_saved_plan(&mut rollout, record);
+            let mut resumed = test_state();
+            resumed.load_history(&json!({ "turns": [] }), Some(&rollout));
+            resumed.plan_summary.expect("restored plan")
+        };
+
+        record["savedAtMs"] = json!(literal_at + 1);
+        let saved = restore(&record);
+        assert_eq!(saved.explanation.as_deref(), Some("범위 확정"));
+        assert!(
+            saved
+                .steps
+                .iter()
+                .all(|step| step.status == PlanStepStatus::Completed)
+        );
+        assert_eq!(saved.steps[0].text, "1. 조사");
+        assert_eq!(saved.steps[0].elapsed, Some(Duration::from_secs(6)));
+        assert_eq!(saved.steps[1].elapsed, Some(Duration::from_secs(4)));
+
+        record["savedAtMs"] = json!(literal_at - 1);
+        let literal = restore(&record);
+        assert_eq!(literal.steps[0].status, PlanStepStatus::InProgress);
+        assert_eq!(literal.steps[1].status, PlanStepStatus::Pending);
+    }
+
+    #[test]
+    fn plan_record_carries_running_step_time() {
+        let mut state = test_state();
+        state.handle_notification(
+            "turn/plan/updated",
+            &json!({ "plan": [{ "step": "1. 수정", "status": "inProgress", "elapsedMs": 3_000 }] }),
+        );
+
+        let record = state.plan_record().expect("saved plan");
+
+        assert_eq!(record["steps"][0]["status"], "in_progress");
+        assert!(
+            record["steps"][0]["elapsedMs"]
+                .as_u64()
+                .is_some_and(|elapsed| elapsed >= 3_000)
+        );
+        let mut cleared = test_state();
+        cleared.plan_summary = None;
+        assert!(cleared.plan_record().is_none());
+    }
+
     #[test]
     fn ansi_stripping_handles_escape_sequences_and_plain_text() {
         for (input, expected) in [
@@ -30239,16 +30573,16 @@ mod tests {
         ));
         assert!(state.pending.is_none());
         assert_eq!(state.editor.text(), "check $review ");
-        let input = state.turn_input(state.editor.text());
+        let input = submit_composer_input(&mut state);
         assert_eq!(input[1]["path"], "C:/skills/user/SKILL.md");
 
-        state.editor.set_text("");
+        state.handle_notification("turn/completed", &json!({ "threadId": state.thread_id }));
         state.open_skills_picker(None, &response, None);
         assert!(matches!(state.click_overlay_row(0), Action::None));
         assert!(state.pending.is_none());
         assert_eq!(state.editor.text(), "$review ");
         assert_eq!(
-            state.turn_input(state.editor.text())[1]["path"],
+            submit_composer_input(&mut state)[1]["path"],
             "C:/skills/project/SKILL.md"
         );
     }
@@ -30796,7 +31130,8 @@ mod tests {
             "[Image #1] [Video #1]"
         );
 
-        let input = state.turn_input("look".to_owned());
+        state.handle_paste("look");
+        let input = submit_composer_input(&mut state);
 
         assert!(input.iter().any(|item| item["type"] == "localImage"));
         assert!(input.iter().any(|item| item["type"] == "text" && item["text"] == r"C:\Temp\clip.MP4"));
@@ -31020,7 +31355,7 @@ mod tests {
         };
         for attempt in 1..=CLAUDE_CRASH_RESTART_LIMIT {
             let queued = crash_turn(&mut state, &format!("crash-{attempt}")).expect("restart queued");
-            assert_eq!(queued.text, claude_crash_restart_prompt());
+            assert_eq!(queued.prompt.text, claude_crash_restart_prompt());
             assert!(matches!(state.start_queued_prompt(queued), Action::Submit(_)));
         }
         assert!(crash_turn(&mut state, "crash-last").is_none(), "restarts past the limit");
@@ -37698,7 +38033,7 @@ mod tests {
             state.compacting_started_at = None;
             state.busy = false;
             let queued = state.take_queued_prompt().expect(label);
-            assert_eq!(queued.images, [r"C:\Temp.png"], "{label}");
+            assert_eq!(queued.prompt.images(), [r"C:\Temp.png"], "{label}");
             let (Action::Submit(sent) | Action::Steer(sent)) = state.start_queued_prompt(queued)
             else {
                 panic!("{label}: 대기하던 프롬프트가 나가야 한다");
@@ -37730,7 +38065,8 @@ mod tests {
         let mut state = test_state();
         state.attach_local_image(r"C:\Temp\clipboard-image.bmp".to_owned());
 
-        let input = state.turn_input("describe this".to_owned());
+        state.handle_paste("describe this");
+        let input = submit_composer_input(&mut state);
 
         assert_eq!(input.len(), 2);
         assert_eq!(
@@ -38832,7 +39168,7 @@ mod tests {
         state.handle_key(KeyEvent::from(KeyCode::Down));
         state.handle_key(KeyEvent::from(KeyCode::Enter));
 
-        let input = state.turn_input(state.editor.text());
+        let input = submit_composer_input(&mut state);
         assert_eq!(input.len(), 2);
         assert_eq!(
             input[1].get("path").and_then(Value::as_str),
@@ -38856,7 +39192,7 @@ mod tests {
         state.handle_key(KeyEvent::from(KeyCode::Backspace));
         state.handle_key(KeyEvent::from(KeyCode::Char('x')));
 
-        let input = state.turn_input(state.editor.text());
+        let input = submit_composer_input(&mut state);
 
         assert_eq!(input.len(), 1);
     }
@@ -38889,7 +39225,7 @@ mod tests {
         state.handle_key(KeyEvent::from(KeyCode::Down));
         state.handle_key(KeyEvent::from(KeyCode::Enter));
 
-        let input = state.turn_input(state.editor.text());
+        let input = submit_composer_input(&mut state);
         let paths = input
             .iter()
             .filter_map(|item| item.get("path").and_then(Value::as_str))

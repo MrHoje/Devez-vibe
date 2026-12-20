@@ -98,6 +98,7 @@ struct HistoryChunk {
     user: bool,
     message_id: Option<String>,
     text: String,
+    attachments: Vec<Value>,
 }
 
 #[derive(Default)]
@@ -3028,9 +3029,13 @@ fn record_history_chunk(chunks: &mut Vec<HistoryChunk>, update: &Value) {
         Some("agent_message_chunk") => false,
         _ => return,
     };
-    let Some(text) = content_text(update.get("content")).filter(|text| !text.is_empty()) else {
+    // 재개 화면에 필요한 개수만 남기고 이미지 본문은 보관하지 않는다.
+    let image = user && update.pointer("/content/type").and_then(Value::as_str) == Some("image");
+    let text = content_text(update.get("content"));
+    if !image && text.is_none_or(|text| !user && text.is_empty()) {
         return;
-    };
+    }
+    let text = text.unwrap_or_default();
     if user
         && ["<devez-vibe-rules>", "<devez-vibe-explicit-skills>"]
             .iter()
@@ -3043,13 +3048,20 @@ fn record_history_chunk(chunks: &mut Vec<HistoryChunk>, update: &Value) {
         && last.user == user
         && (message_id.is_none() || last.message_id.as_deref() == message_id)
     {
-        last.text.push_str(text);
+        if image {
+            last.attachments.push(json!({"type": "image"}));
+        } else if user && crate::state::is_video_attachment_part(text) {
+            last.attachments.push(json!({"type": "text", "text": text}));
+        } else {
+            last.text.push_str(text);
+        }
         return;
     }
     chunks.push(HistoryChunk {
         user,
         message_id: message_id.map(ToOwned::to_owned),
         text: text.to_owned(),
+        attachments: image.then(|| json!({"type": "image"})).into_iter().collect(),
     });
 }
 
@@ -3058,12 +3070,17 @@ fn record_history_chunk(chunks: &mut Vec<HistoryChunk>, update: &Value) {
 fn history_turns(session_id: &str, chunks: &[HistoryChunk], plan: Option<&[Value]>) -> Vec<Value> {
     let mut turns: Vec<Value> = Vec::new();
     for (index, chunk) in chunks.iter().enumerate() {
+        if chunk.text.is_empty() && chunk.attachments.is_empty() {
+            continue;
+        }
         let id = format!("{session_id}-history-{index}");
         let item = if chunk.user {
+            let mut content = vec![json!({ "type": "text", "text": chunk.text })];
+            content.extend_from_slice(&chunk.attachments);
             json!({
                 "id": id,
                 "type": "userMessage",
-                "content": [{ "type": "text", "text": chunk.text }]
+                "content": content
             })
         } else {
             json!({
@@ -4398,6 +4415,33 @@ mod tests {
                 .and_then(Value::as_array)
                 .is_some_and(Vec::is_empty)
         );
+    }
+
+    #[test]
+    fn replayed_user_images_keep_their_count_without_copying_data() {
+        let mut chunks = Vec::new();
+        let clip = std::env::temp_dir().join("clip.mp4");
+        for (id, content) in [
+            ("1", json!({"type": "image", "data": "raw-data"})),
+            ("2", json!({"type": "text", "text": "질문"})),
+            ("2", json!({"type": "image", "data": "raw-data"})),
+            ("2", json!({"type": "text", "text": clip})),
+            ("2", json!({"type": "image", "data": "raw-data"})),
+            ("3", json!({"type": "text", "text": ""})),
+            ("3", json!({"type": "text", "text": clip})),
+        ] {
+            record_history_chunk(&mut chunks, &json!({
+                "sessionUpdate": "user_message_chunk", "messageId": id, "content": content
+            }));
+        }
+        let turns = history_turns("ses_1", &chunks, None);
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[0]["items"][0]["content"][1], json!({"type": "image"}));
+        assert_eq!(turns[1]["items"][0]["content"], json!([
+            {"type": "text", "text": "질문"}, {"type": "image"},
+            {"type": "text", "text": clip}, {"type": "image"}
+        ]));
+        assert_eq!(turns[2]["items"][0]["content"][1]["text"], json!(clip));
     }
 
     #[test]

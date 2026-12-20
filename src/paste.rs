@@ -67,6 +67,10 @@ const VERIFIED_PASTE_GAP: Duration = Duration::from_millis(2_000);
 /// the prefix on its own — that prefix would be painted as text first.
 const PATH_PASTE_GAP: Duration = Duration::from_millis(100);
 
+pub const ATTACHMENT_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "bmp", "webp", "mp4", "mov", "webm", "mkv", "avi", "m4v",
+];
+
 /// How many fast characters have to pile up before `Enter` stops meaning send.
 /// Typing scores zero, because the one 0ms gap an IME produces belongs to the
 /// Enter itself and never to a character. Two is therefore already decisive,
@@ -100,6 +104,7 @@ pub enum ComposerInput {
 #[derive(Debug, Default)]
 pub struct ComposerPasteBuffer {
     last: Option<Instant>,
+    pasted_extension: Option<(Instant, String)>,
     text: String,
     pasted: bool,
     target: BufferedTextTarget,
@@ -412,9 +417,25 @@ impl ComposerPasteBuffer {
     }
 
     fn flush(&mut self) -> Option<BufferedText> {
+        // 긴 멈춤 뒤 확장자의 마지막 한 글자만 따로 오면 속도로는 붙여넣기를
+        // 구분할 수 없다. 직전 붙여넣기에 이어진 한 글자만 경로 재검사에 포함한다.
+        let tail = self.pasted_extension.take().is_some_and(|(at, mut ext)| {
+            if self.target != BufferedTextTarget::Composer || self.text.len() != 1 {
+                return false;
+            }
+            ext.push_str(&self.text);
+            self.last.is_some_and(|last| last.saturating_duration_since(at) < VERIFIED_PASTE_GAP)
+                && ATTACHMENT_EXTENSIONS.iter().any(|kind| kind.eq_ignore_ascii_case(&ext))
+        });
+        if self.pasted && self.target == BufferedTextTarget::Composer
+            && let Some((_, ext)) = self.text.rsplit_once('.')
+            && (2..=3).contains(&ext.len())
+        {
+            self.pasted_extension = self.last.map(|last| (last, ext.to_owned()));
+        }
         let buffered = (!self.text.is_empty()).then(|| BufferedText {
             text: std::mem::take(&mut self.text),
-            pasted: std::mem::take(&mut self.pasted),
+            pasted: std::mem::take(&mut self.pasted) || tail,
             target: self.target.clone(),
         });
         self.last = None;

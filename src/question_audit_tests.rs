@@ -63,14 +63,14 @@ fn esc_queue_waits_for_completion_then_runs_once_in_order() {
         assert_eq!(state.editor.text(), "미전송 초안");
         state.handle_notification("turn/completed", &json!({"turn": {"id": "turn", "status": "interrupted"}}));
         let first = state.take_queued_prompt().expect("ESC 후 대기열이 멈춤");
-        assert_eq!(first.text, "다음 요청");
+        assert_eq!(first.prompt.text, "다음 요청");
         assert!(!state.busy);
         assert!(state.drain_committed().iter().any(|block| block.body == "남겨야 할 응답"));
         assert!(matches!(state.start_queued_prompt(first), Action::Submit(_)));
         assert!(state.take_queued_prompt().is_none());
         state.set_turn_started("next".into());
         state.handle_notification("turn/completed", &json!({"turn": {"id": "next", "status": "completed"}}));
-        assert_eq!(state.take_queued_prompt().map(|queued| queued.text).as_deref(), Some("그다음 요청"));
+        assert_eq!(state.take_queued_prompt().map(|queued| queued.prompt.text).as_deref(), Some("그다음 요청"));
         assert!(state.take_queued_prompt().is_none());
         assert_eq!(state.editor.text(), "미전송 초안");
     }
@@ -202,7 +202,7 @@ fn esc_during_start_resumes_queue_only_after_the_deferred_stop() {
     assert_eq!(state.take_pending_interrupt().as_deref(), Some("turn"));
     assert!(state.take_queued_prompt().is_none());
     state.handle_notification("turn/completed", &json!({"turn": {"id": "turn", "status": "interrupted"}}));
-    assert_eq!(state.take_queued_prompt().map(|queued| queued.text).as_deref(), Some("다음 요청"));
+    assert_eq!(state.take_queued_prompt().map(|queued| queued.prompt.text).as_deref(), Some("다음 요청"));
 }
 
 #[test]

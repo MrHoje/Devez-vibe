@@ -1728,6 +1728,18 @@ impl BackendServer {
         let _ = save_provider_handoff(&path, &snapshot);
     }
 
+    /// 계획이 바뀔 때마다 남긴다. Codex rollout에는 보조 함수로 낸 계획 갱신이 없어,
+    /// 턴 도중 종료돼도 재개 때 마지막 갱신을 되살리려면 이 기록이 필요하다.
+    pub fn persist_plan_record(&self, visible: &str, record: &Value) {
+        if let Some(path) = plan_record_path(visible) {
+            let _ = save_plan_record(&path, record);
+        }
+    }
+
+    pub fn saved_plan_record(&self, visible: &str) -> Option<Value> {
+        load_plan_record(&plan_record_path(visible)?)
+    }
+
     /// Records a session a listing found. The listing saves once after its last
     /// session: each save rereads, merges and rewrites the whole shared store
     /// under its lock, and a listing of a hundred sessions used to do that a
@@ -2246,6 +2258,17 @@ fn provider_history_path(visible: &str) -> Option<PathBuf> {
     Some(root.join(format!("{encoded}.json")))
 }
 
+fn plan_record_path(visible: &str) -> Option<PathBuf> {
+    provider_history_path(visible).map(|path| path.with_extension("plan.json"))
+}
+
+fn load_plan_record(path: &Path) -> Option<Value> {
+    let data = fs::read(path).ok()?;
+    serde_json::from_slice::<Value>(&data)
+        .ok()
+        .filter(Value::is_object)
+}
+
 /// The runtime a thread id names on its own: Claude namespaces its sessions,
 /// OpenCode prefixes `ses_`, and everything else is a Codex thread. Only used when
 /// the route store has nothing on the id — a session that never mixed runtimes.
@@ -2300,6 +2323,15 @@ fn save_provider_handoff(path: &Path, snapshot: &ProviderHandoff) -> Result<()> 
     }
     let _lock = acquire_store_lock(path)?;
     write_locked_json(path, snapshot)
+}
+
+fn save_plan_record(path: &Path, record: &Value) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // 임시 파일로 통째로 교체하므로 잠금 없이 쓴다. 턴 도중 종료로 잠금 파일이 남으면
+    // 다음 계획 갱신이 화면 스레드를 최대 6초 붙잡기 때문이다.
+    write_locked_json(path, record)
 }
 
 fn write_locked_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -4117,6 +4149,33 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 
         assert_eq!(snapshot.last_block_id, 1);
         assert!(params.get("providerHandoff").is_none());
+    }
+
+    #[test]
+    fn plan_record_is_saved_beside_the_sidecar_and_read_back() {
+        let sidecar = provider_history_path("thread-1").unwrap();
+        let plan = plan_record_path("thread-1").unwrap();
+        assert_eq!(plan.parent(), sidecar.parent());
+        assert_ne!(plan, sidecar);
+
+        let dir = env::temp_dir().join(format!("dvz-plan-record-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(plan.file_name().unwrap());
+        // 쓰는 도중 종료돼 남은 잠금 파일이 있어도 기다리지 않는다.
+        fs::write(path.with_extension("json.lock"), "").unwrap();
+        let record = json!({
+            "savedAtMs": 1,
+            "steps": [{ "step": "1. 확인", "status": "in_progress", "elapsedMs": 6_000 }]
+        });
+
+        let started = std::time::Instant::now();
+        save_plan_record(&path, &record).unwrap();
+
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(load_plan_record(&path), Some(record));
+        assert_eq!(load_plan_record(&dir.join("missing.plan.json")), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

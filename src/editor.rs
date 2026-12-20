@@ -1,4 +1,7 @@
-use crate::terminal_width::{cell_units, use_devezcode_graphemes};
+use crate::{
+    prompt_history::{Prompt, RECALL_LIMIT},
+    terminal_width::{cell_units, use_devezcode_graphemes},
+};
 
 pub const ATTACHMENT_PLACEHOLDER: char = '\u{fffc}';
 
@@ -21,9 +24,9 @@ pub struct Stash {
 pub struct Editor {
     buffer: Vec<char>,
     cursor: usize,
-    history: Vec<String>,
+    history: Vec<Prompt>,
     history_index: Option<usize>,
-    draft: String,
+    draft: Option<Stash>,
     kill_buffer: String,
     collapsed_paste_lines: Option<usize>,
     collapsed_paste_start: Option<usize>,
@@ -134,18 +137,19 @@ impl Editor {
             })
     }
 
-    /// 불러온 기록 앞에 첨부 자리를 둔다. 기록 탐색은 이어진다.
-    pub fn prepend_attachments(&mut self, count: usize) {
-        self.buffer.splice(0..0, std::iter::repeat_n(ATTACHMENT_PLACEHOLDER, count));
-        self.cursor += count;
-    }
-
     pub fn insert_str(&mut self, text: &str) {
         self.move_to_collapsed_paste_end();
         self.leave_history();
-        for ch in text.chars() {
+        let start = self.cursor;
+        // 클립보드의 개체 대체 문자는 이 편집기가 만든 첨부 자리가 아니다.
+        for ch in text.chars().filter(|&ch| ch != ATTACHMENT_PLACEHOLDER) {
             self.buffer.insert(self.cursor, ch);
             self.cursor += 1;
+        }
+        if self.collapsed_paste_start.is_some_and(|paste_start| start <= paste_start) {
+            let inserted = self.cursor - start;
+            self.collapsed_paste_start = self.collapsed_paste_start.map(|value| value + inserted);
+            self.collapsed_paste_end = self.collapsed_paste_end.map(|value| value + inserted);
         }
     }
 
@@ -156,26 +160,12 @@ impl Editor {
         self.move_to_collapsed_paste_end();
         let start = self.cursor;
         let lines = text.chars().filter(|&ch| ch == '\n').count() + 1;
-        if lines < COLLAPSE_MIN_LINES {
-            // Text too short to collapse is ordinary input — on Windows a fast
-            // typing run reaches here as a "paste". It must leave the block
-            // already collapsed alone, only shifting it when it lands ahead.
-            let inserted = text.chars().count();
-            self.insert_str(text);
-            if self
-                .collapsed_paste_start
-                .is_some_and(|paste_start| start <= paste_start)
-            {
-                self.collapsed_paste_start =
-                    self.collapsed_paste_start.map(|value| value + inserted);
-                self.collapsed_paste_end = self.collapsed_paste_end.map(|value| value + inserted);
-            }
-            return;
-        }
         self.insert_str(text);
-        self.collapsed_paste_lines = Some(lines);
-        self.collapsed_paste_start = Some(start);
-        self.collapsed_paste_end = Some(self.cursor);
+        if lines >= COLLAPSE_MIN_LINES {
+            self.collapsed_paste_lines = Some(lines);
+            self.collapsed_paste_start = Some(start);
+            self.collapsed_paste_end = Some(self.cursor);
+        }
     }
 
     /// Shows a collapsed paste as its full text again. Reports whether one was
@@ -310,11 +300,13 @@ impl Editor {
     /// Moves within physical input rows. Returns false at the first row so the
     /// caller can fall back to history navigation.
     pub fn move_up(&mut self) -> bool {
-        if let Some(end) = self.collapsed_paste_end
-            && self.cursor <= end
-        {
-            self.cursor = end;
-            return true;
+        if let Some(range) = self.collapsed_paste_range() {
+            // 접힌 본문의 줄바꿈은 화면에서 위아래로 이동할 수 있는 줄이 아니다.
+            if !self.buffer[..self.cursor.min(range.start)].contains(&'\n')
+                && (self.cursor <= range.end || !self.buffer[range.end..self.cursor].contains(&'\n'))
+            {
+                return false;
+            }
         }
         let line_start = self.buffer[..self.cursor]
             .iter()
@@ -329,8 +321,8 @@ impl Editor {
             .rposition(|&ch| ch == '\n')
             .map_or(0, |index| index + 1);
         let column = self.cursor - line_start;
-        self.cursor = (previous_start + column.min(previous_end - previous_start))
-            .max(self.collapsed_paste_end.unwrap_or(0));
+        let previous = previous_start + column.min(previous_end - previous_start);
+        self.move_to_display_index_preserving_history(previous);
         true
     }
 
@@ -342,6 +334,12 @@ impl Editor {
     /// Moves within physical input rows. Returns false at the last row so the
     /// caller can fall back to history navigation.
     pub fn move_down(&mut self) -> bool {
+        if let Some(range) = self.collapsed_paste_range()
+            && !self.buffer[self.cursor.max(range.end)..].contains(&'\n')
+            && (self.cursor >= range.start || !self.buffer[self.cursor..range.start].contains(&'\n'))
+        {
+            return false;
+        }
         let line_start = self.buffer[..self.cursor]
             .iter()
             .rposition(|&ch| ch == '\n')
@@ -351,7 +349,7 @@ impl Editor {
             .position(|&ch| ch == '\n')
             .map_or(self.buffer.len(), |index| self.cursor + index);
         if line_end == self.buffer.len() {
-            return self.collapsed_paste_end.is_some();
+            return false;
         }
         let next_start = line_end + 1;
         let next_end = self.buffer[next_start..]
@@ -359,7 +357,7 @@ impl Editor {
             .position(|&ch| ch == '\n')
             .map_or(self.buffer.len(), |index| next_start + index);
         let column = self.cursor - line_start;
-        self.cursor = next_start + column.min(next_end - next_start);
+        self.move_to_display_index_preserving_history(next_start + column.min(next_end - next_start));
         true
     }
 
@@ -386,7 +384,7 @@ impl Editor {
         self.buffer.clear();
         self.cursor = 0;
         self.history_index = None;
-        self.draft.clear();
+        self.draft = None;
         self.collapsed_paste_lines = None;
         self.collapsed_paste_start = None;
         self.collapsed_paste_end = None;
@@ -409,7 +407,7 @@ impl Editor {
     /// Puts a stashed draft back, cursor included.
     pub fn restore_stash(&mut self, stash: Stash) {
         self.history_index = None;
-        self.draft.clear();
+        self.draft = None;
         self.buffer = stash.buffer;
         self.cursor = stash.cursor.min(self.buffer.len());
         self.collapsed_paste_lines = stash.collapsed_paste_lines;
@@ -419,8 +417,25 @@ impl Editor {
 
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.history_index = None;
-        self.draft.clear();
+        self.draft = None;
         self.replace(text.into());
+    }
+
+    pub fn set_prompt(&mut self, prompt: &Prompt) {
+        self.set_text(prompt.source());
+        self.restore_paste(prompt.paste.clone());
+    }
+
+    fn restore_paste(&mut self, range: Option<std::ops::Range<usize>>) {
+        let Some(range) = range else { return };
+        let Some(chars) = self.buffer.get(range.clone()) else { return };
+        let lines = chars.iter().filter(|&&ch| ch == '\n').count() + 1;
+        // 손상된 기록이 첨부 표시까지 접어서 숨기지 않게 한다.
+        if lines >= COLLAPSE_MIN_LINES && !chars.contains(&ATTACHMENT_PLACEHOLDER) {
+            self.collapsed_paste_lines = Some(lines);
+            self.collapsed_paste_start = Some(range.start);
+            self.collapsed_paste_end = Some(range.end);
+        }
     }
 
     /// Moves the cursor to a character boundary resolved from the painted
@@ -457,8 +472,16 @@ impl Editor {
         self.leave_history();
         let start = self.raw_index_for_text_index(range.start);
         let end = self.raw_index_for_text_index(range.end).max(start);
-        self.buffer.splice(start..end, text.chars());
-        self.cursor = start + text.chars().count();
+        // 자동 완성 범위는 본문 좌표다. 토큰 사이와 바로 뒤의 첨부는 치환 대상이 아니다.
+        let files = self.buffer[start..end].iter().filter(|&&ch| ch == ATTACHMENT_PLACEHOLDER).count();
+        self.delete_display_range(start..end);
+        self.cursor = start;
+        self.insert_str(text);
+        let cursor = self.cursor;
+        for _ in 0..files {
+            self.insert(ATTACHMENT_PLACEHOLDER);
+        }
+        self.cursor = cursor;
     }
 
     /// Removes a span of display characters — what a drag over the composer
@@ -500,9 +523,7 @@ impl Editor {
                 .get(self.cursor - 1)
                 .is_some_and(|&ch| ch == ATTACHMENT_PLACEHOLDER)
         {
-            self.leave_history();
-            self.cursor -= 1;
-            self.buffer.remove(self.cursor);
+            self.delete_display_range(self.cursor - 1..self.cursor);
             return;
         }
         if self.cursor == 0
@@ -562,15 +583,7 @@ impl Editor {
             .get(self.cursor)
             .is_some_and(|&ch| ch == ATTACHMENT_PLACEHOLDER)
         {
-            self.leave_history();
-            self.buffer.remove(self.cursor);
-            if self
-                .collapsed_paste_start
-                .is_some_and(|start| self.cursor < start)
-            {
-                self.collapsed_paste_start = self.collapsed_paste_start.map(|start| start - 1);
-                self.collapsed_paste_end = self.collapsed_paste_end.map(|end| end - 1);
-            }
+            self.delete_display_range(self.cursor..self.cursor + 1);
             return;
         }
         self.move_to_collapsed_paste_end();
@@ -627,7 +640,7 @@ impl Editor {
             .iter()
             .filter(|&&ch| ch != ATTACHMENT_PLACEHOLDER)
             .collect();
-        self.buffer.drain(self.cursor..end);
+        self.delete_display_range(self.cursor..end);
     }
 
     pub fn delete_to_line_start(&mut self) {
@@ -650,8 +663,7 @@ impl Editor {
             .iter()
             .filter(|&&ch| ch != ATTACHMENT_PLACEHOLDER)
             .collect();
-        self.buffer.drain(start..self.cursor);
-        self.cursor = start;
+        self.delete_display_range(start..self.cursor);
     }
 
     pub fn yank(&mut self) {
@@ -663,37 +675,47 @@ impl Editor {
     }
 
     pub fn take_for_submit(&mut self) -> Option<String> {
-        let text = self.text();
-        if text.trim().is_empty() {
-            self.clear();
-            return None;
-        }
+        let prompt = self.take_prompt(Vec::new());
+        self.record_history(&prompt);
+        (!prompt.text.is_empty()).then_some(prompt.text)
+    }
 
-        self.record_history(text.clone());
+    pub fn take_prompt(&mut self, images: Vec<String>) -> Prompt {
+        let mut text = self.text();
+        if images.is_empty() && text.trim().is_empty() {
+            text.clear();
+        }
+        let paste = self.collapsed_paste_range().filter(|_| !images.is_empty());
+        let mut positions = self.buffer.iter().enumerate()
+            .filter_map(|(index, &ch)| (ch == ATTACHMENT_PLACEHOLDER).then_some(index));
+        let attachments = images.into_iter().enumerate().map(|(count, path)| {
+            let at = positions.next().unwrap_or(self.buffer.len()).saturating_sub(count);
+            (at, path)
+        }).collect();
         self.clear();
-        Some(text)
+        Prompt { text, attachments, paste }
     }
 
     /// Replaces prompt recall with the user messages belonging to a resumed thread.
     /// The current composer buffer is intentionally left alone: a prompt typed while
     /// the session is switching must still be waiting when the history arrives.
-    pub fn replace_history(&mut self, prompts: impl IntoIterator<Item = String>) {
+    pub fn replace_history(&mut self, prompts: impl IntoIterator<Item = impl Into<Prompt>>) {
         self.history.clear();
         for prompt in prompts {
-            self.push_history(prompt);
+            self.push_history(prompt.into());
         }
         self.history_index = None;
-        self.draft.clear();
+        self.draft = None;
     }
 
     /// Shell commands are recalled with their `!` prefix so the composer can
     /// tell them from prompts.
     pub fn push_shell_history(&mut self, command: &str) {
-        self.record_history(format!("!{command}"));
+        self.record_history(&format!("!{command}").into());
     }
 
     /// Prompts the log holds for this project, newest first.
-    pub fn logged_history(&self) -> Vec<String> {
+    pub fn logged_history(&self) -> Vec<Prompt> {
         match &self.history_log {
             Some((path, cwd)) => crate::prompt_history::entries(path, cwd),
             None => Vec::new(),
@@ -702,13 +724,13 @@ impl Editor {
 
     /// A submission joins the recall list and, when a log is set, the file that
     /// carries history into the next run.
-    fn record_history(&mut self, text: String) {
+    pub fn record_history(&mut self, prompt: &Prompt) {
         // `/api key`에 담긴 비밀 키를 입력 기록 파일에 남기지 않는다.
-        if text.trim_start().starts_with("/api key") || !self.push_history(text.clone()) {
+        if prompt.text.trim_start().starts_with("/api key") || !self.push_history(prompt.clone()) {
             return;
         }
         if let Some((path, cwd)) = &self.history_log {
-            crate::prompt_history::append(path, cwd, &text);
+            crate::prompt_history::append(path, cwd, prompt.clone());
         }
     }
 
@@ -717,16 +739,16 @@ impl Editor {
         self.replace(text);
     }
 
-    fn push_history(&mut self, text: String) -> bool {
-        let is_slash_command = text.starts_with('/') && !text.contains('\n');
-        if text.trim().is_empty()
+    pub fn push_history(&mut self, prompt: Prompt) -> bool {
+        let is_slash_command = prompt.text.starts_with('/') && !prompt.text.contains('\n');
+        if (prompt.text.trim().is_empty() && prompt.attachments.is_empty())
             || is_slash_command
-            || self.history.last().is_some_and(|last| last == &text)
+            || self.history.last() == Some(&prompt)
         {
             return false;
         }
-        self.history.push(text);
-        if self.history.len() > 100 {
+        self.history.push(prompt);
+        if self.history.len() > RECALL_LIMIT {
             self.history.remove(0);
         }
         true
@@ -739,6 +761,10 @@ impl Editor {
             .map(|index| (index + 1, self.history.len()))
     }
 
+    pub fn recalled_prompt(&self) -> Option<&Prompt> {
+        self.history.get(self.history_index?)
+    }
+
     pub fn history_previous(&mut self) {
         if self.history.is_empty() {
             return;
@@ -746,14 +772,13 @@ impl Editor {
 
         let next = match self.history_index {
             None => {
-                self.draft = self.text();
+                self.draft = Some(self.snapshot());
                 self.history.len() - 1
             }
             Some(0) => 0,
             Some(index) => index - 1,
         };
-        self.history_index = Some(next);
-        self.replace(self.history[next].clone());
+        self.show_history(next);
     }
 
     pub fn history_next(&mut self) {
@@ -761,13 +786,17 @@ impl Editor {
             return;
         };
         if index + 1 < self.history.len() {
-            let next = index + 1;
-            self.history_index = Some(next);
-            self.replace(self.history[next].clone());
+            self.show_history(index + 1);
         } else {
-            self.history_index = None;
-            self.replace(self.draft.clone());
+            let draft = self.draft.take().unwrap_or_default();
+            self.restore_stash(draft);
         }
+    }
+
+    fn show_history(&mut self, index: usize) {
+        self.history_index = Some(index);
+        self.replace(self.history[index].source());
+        self.restore_paste(self.history[index].paste.clone());
     }
 
     fn replace(&mut self, text: String) {
@@ -780,7 +809,7 @@ impl Editor {
 
     fn leave_history(&mut self) {
         if self.history_index.take().is_some() {
-            self.draft.clear();
+            self.draft = None;
         }
     }
 
@@ -1090,9 +1119,9 @@ mod tests {
         editor.replace_history((0..105).map(|index| format!("prompt {index}")));
 
         assert_eq!(editor.history.len(), 100);
-        assert_eq!(editor.history.first().map(String::as_str), Some("prompt 5"));
+        assert_eq!(editor.history.first().map(|prompt| prompt.text.as_str()), Some("prompt 5"));
         assert_eq!(
-            editor.history.last().map(String::as_str),
+            editor.history.last().map(|prompt| prompt.text.as_str()),
             Some("prompt 104")
         );
     }

@@ -1,5 +1,5 @@
 //! Per-project prompt history kept across runs in `prompt-history.jsonl`, one
-//! `{"cwd", "text"}` object per line. Several dvz processes may run at once
+//! prompt per line. Several dvz processes may run at once
 //! (one per DevezCode room), so entries are only ever appended.
 
 use std::{
@@ -8,9 +8,61 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 
+use crate::editor::ATTACHMENT_PLACEHOLDER;
 use crate::state::{path_eq, vibe_settings_path};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Prompt {
+    pub text: String,
+    // 본문 글자 수 기준 위치와 경로. 같은 자리에 여러 파일이 올 수 있다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<(usize, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste: Option<std::ops::Range<usize>>,
+}
+
+impl From<String> for Prompt {
+    fn from(text: String) -> Self {
+        Self { text, ..Self::default() }
+    }
+}
+
+impl From<&str> for Prompt {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+impl Prompt {
+    pub fn source(&self) -> String {
+        if self.attachments.is_empty() {
+            return self.text.clone();
+        }
+        let mut source = String::new();
+        let mut chars = self.text.chars();
+        let mut previous = 0;
+        for (at, _) in &self.attachments {
+            source.extend(chars.by_ref().take(at.saturating_sub(previous)));
+            source.push(ATTACHMENT_PLACEHOLDER);
+            previous = *at;
+        }
+        source.extend(chars);
+        source
+    }
+
+    pub fn images(&self) -> Vec<String> {
+        self.attachments.iter().map(|(_, path)| path.clone()).collect()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    cwd: String,
+    #[serde(flatten)]
+    prompt: Prompt,
+}
 
 /// Entries the up/down recall keeps, and the line counts that trigger and
 /// bound compaction of the file.
@@ -27,12 +79,12 @@ pub fn default_path() -> Option<PathBuf> {
 }
 
 /// Best effort: history is a convenience, so a failed write is dropped.
-pub fn append(path: &Path, cwd: &str, text: &str) {
+pub fn append(path: &Path, cwd: &str, prompt: impl Into<Prompt>) {
     let _ = (|| -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut line = json!({ "cwd": cwd, "text": text }).to_string();
+        let mut line = serde_json::to_string(&Entry { cwd: cwd.to_owned(), prompt: prompt.into() })?;
         line.push('\n');
         fs::OpenOptions::new()
             .create(true)
@@ -62,26 +114,24 @@ pub fn compact(path: &Path) {
     })();
 }
 
-/// The entries written for `cwd`, newest first, each text once.
-pub fn entries(path: &Path, cwd: &str) -> Vec<String> {
+/// 같은 문장도 첨부나 위치가 다르면 별개의 요청이다.
+pub fn entries(path: &Path, cwd: &str) -> Vec<Prompt> {
     let Ok(bytes) = fs::read(path) else {
         return Vec::new();
     };
     let content = String::from_utf8_lossy(&bytes);
     let cwd = normalize(cwd);
-    let mut found: Vec<String> = Vec::new();
+    let mut found = Vec::new();
     for line in content.lines().rev() {
-        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+        let Ok(Entry { cwd: entry_cwd, mut prompt }) = serde_json::from_str::<Entry>(line) else {
             continue;
         };
-        let (Some(entry_cwd), Some(text)) = (
-            entry.get("cwd").and_then(Value::as_str),
-            entry.get("text").and_then(Value::as_str),
-        ) else {
+        if !path_eq(&normalize(&entry_cwd), &cwd) {
             continue;
-        };
-        if path_eq(&normalize(entry_cwd), &cwd) && !found.iter().any(|seen| seen == text) {
-            found.push(text.to_owned());
+        }
+        prompt.text.retain(|ch| ch != ATTACHMENT_PLACEHOLDER);
+        if !found.contains(&prompt) {
+            found.push(prompt);
         }
     }
     found
@@ -89,7 +139,7 @@ pub fn entries(path: &Path, cwd: &str) -> Vec<String> {
 
 /// The last `RECALL_LIMIT` entries for `cwd`, oldest first, ready for the
 /// editor's recall list.
-pub fn recent(path: &Path, cwd: &str) -> Vec<String> {
+pub fn recent(path: &Path, cwd: &str) -> Vec<Prompt> {
     let mut found = entries(path, cwd);
     found.truncate(RECALL_LIMIT);
     found.reverse();
@@ -117,17 +167,17 @@ mod tests {
     fn round_trip_filters_by_project_and_keeps_the_newest_hundred() {
         let path = temp_file("round-trip");
         for index in 0..130 {
-            append(&path, r"C:\work\app", &format!("prompt {index}"));
+            append(&path, r"C:\work\app", format!("prompt {index}"));
         }
         append(&path, r"C:\work\other", "elsewhere");
         append(&path, r"C:\work\app", "prompt 5");
 
         let recent = recent(&path, "c:/WORK/app/");
         assert_eq!(recent.len(), RECALL_LIMIT);
-        assert_eq!(recent.last().map(String::as_str), Some("prompt 5"));
-        assert_eq!(recent.iter().filter(|text| *text == "prompt 5").count(), 1);
-        assert!(!recent.iter().any(|text| text == "elsewhere"));
-        assert_eq!(entries(&path, r"C:\work\other"), ["elsewhere"]);
+        assert_eq!(recent.last().unwrap().text, "prompt 5");
+        assert_eq!(recent.iter().filter(|prompt| prompt.text == "prompt 5").count(), 1);
+        assert!(!recent.iter().any(|prompt| prompt.text == "elsewhere"));
+        assert_eq!(entries(&path, r"C:\work\other"), [Prompt::from("elsewhere")]);
         assert!(entries(&path, r"C:\nowhere").is_empty());
     }
 
@@ -141,7 +191,7 @@ mod tests {
             .unwrap()
             .write_all(b"not json\n")
             .unwrap();
-        assert_eq!(entries(&path, "/proj"), ["first\nsecond \"quoted\""]);
+        assert_eq!(entries(&path, "/proj"), [Prompt::from("first\nsecond \"quoted\"")]);
     }
 
     #[test]
@@ -150,10 +200,10 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, b"{\"cwd\":\"/proj\",\"text\":\"\xED\x95\n").unwrap();
         append(&path, "/proj", "ok");
-        assert_eq!(entries(&path, "/proj"), ["ok"]);
+        assert_eq!(entries(&path, "/proj"), [Prompt::from("ok")]);
 
         for index in 0..COMPACT_ABOVE {
-            append(&path, "/proj", &format!("line {index}"));
+            append(&path, "/proj", format!("line {index}"));
         }
         compact(&path);
         let content = fs::read_to_string(&path).unwrap();
@@ -164,7 +214,7 @@ mod tests {
     fn compaction_keeps_the_newest_thousand_only_past_the_cap() {
         let path = temp_file("compact");
         for index in 0..COMPACT_ABOVE {
-            append(&path, "/proj", &format!("line {index}"));
+            append(&path, "/proj", format!("line {index}"));
         }
         compact(&path);
         assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), COMPACT_ABOVE);
@@ -173,7 +223,7 @@ mod tests {
         compact(&path);
         let content = fs::read_to_string(&path).unwrap();
         assert_eq!(content.lines().count(), COMPACT_KEEP);
-        assert_eq!(entries(&path, "/proj")[0], "newest");
+        assert_eq!(entries(&path, "/proj")[0].text, "newest");
         assert!(!content.contains("\"line 0\""));
     }
 }

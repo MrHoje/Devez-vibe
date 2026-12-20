@@ -49,6 +49,8 @@ pub enum RolloutKind {
 pub struct Rollout {
     pub events: Vec<RolloutEvent>,
     pub last_plan: Option<PlanSnapshot>,
+    /// When `last_plan` was recorded, in Unix milliseconds.
+    pub last_plan_at_ms: Option<u64>,
     turn_contexts: Vec<(String, String)>,
     /// The latest `token_count` record in the `thread/tokenUsage/updated` shape.
     /// `thread/resume` carries no usage, so this is what the status line's
@@ -223,6 +225,7 @@ pub fn parse(text: &str) -> Rollout {
     let mut events = Vec::new();
     let mut turn_contexts = Vec::new();
     let mut last_plan = None;
+    let mut last_plan_at_ms = None;
     let mut token_usage = None;
     let mut plan_started_at = Vec::new();
     // Exec calls whose output has not arrived yet: `call_id` → the indices in
@@ -290,6 +293,7 @@ pub fn parse(text: &str) -> Rollout {
                     last_plan.as_ref(),
                     &mut plan_started_at,
                 ));
+                last_plan_at_ms = timestamp;
             }
             continue;
         }
@@ -320,6 +324,7 @@ pub fn parse(text: &str) -> Rollout {
                         last_plan.as_ref(),
                         &mut plan_started_at,
                     ));
+                    last_plan_at_ms = timestamp;
                     continue;
                 }
                 let commands = shell_commands(input);
@@ -427,6 +432,7 @@ pub fn parse(text: &str) -> Rollout {
     Rollout {
         events,
         last_plan,
+        last_plan_at_ms,
         turn_contexts,
         token_usage,
     }
@@ -1297,6 +1303,7 @@ mod tests {
             r#"{"timestamp":"2026-10-06T01:00:00Z","payload":{"type":"function_call","name":"update_plan","arguments":"{\"plan\":[{\"step\":\"확인\",\"status\":\"in_progress\"}]}"}}
 {"timestamp":"2026-10-06T01:00:06Z","payload":{"type":"function_call","name":"functions.update_plan","arguments":"{\"plan\":[{\"step\":\"확인\",\"status\":\"completed\"}]}"}}"#,
         );
+        assert_eq!(rollout.last_plan_at_ms, Some(1_791_248_406_000));
         assert_eq!(rollout.last_plan.unwrap().steps[0].elapsed_ms, Some(6000));
     }
 

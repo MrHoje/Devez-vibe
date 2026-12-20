@@ -6,7 +6,7 @@ import { createReadStream, existsSync, readFileSync, readdirSync } from "node:fs
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve as resolvePath, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve as resolvePath, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
@@ -4795,17 +4795,32 @@ function historyState(messages) {
     const userText = userMessage
       ? stripInternalTags(blocks.filter((block) => block.type === "text").map((block) => stripHandoff(block.text || "")).join("\n"))
       : "";
-    // Only the count matters to the transcript; the image data stays out of history.
-    const userImages = userMessage ? blocks.filter((block) => block.type === "image").map(() => ({ type: "image" })) : [];
+    const hasImage = userMessage && blocks.some((block) => block.type === "image");
     const peerResponse = message.type === "user" && isPeerSessionOrigin(message.origin);
-    if (peerResponse || ((userText || userImages.length)
+    if (peerResponse || ((userText || hasImage)
       && !blocks.some((block) => block.type === "tool_result")
       && !isInternalHistoryText(message, userText))) {
+      // 동영상 경로는 본문 뒤 별도 조각으로 전송된다. 정제된 본문에 남은 경로만
+      // 이미지와 원래 순서대로 돌려주고, 이미지 데이터는 기록에 복사하지 않는다.
+      let body = userText;
+      const attachments = [];
+      const firstText = blocks.findIndex((block) => block.type === "text");
+      for (let i = blocks.length - 1; i >= 0; i--) {
+        const { type, text } = blocks[i];
+        if (type === "image") {
+          attachments.push({ type });
+        } else if (type === "text" && i > firstText && typeof text === "string" && isAbsolute(text)
+          && !/[\r\n]/.test(text) && /\.(mp4|mov|webm|mkv|avi|m4v)$/i.test(text)
+          && (body === text || body.endsWith("\n" + text))) {
+          attachments.push({ type, text });
+          body = body.slice(0, -text.length).trimEnd();
+        }
+      }
       turn = {
         id: `claude-turn-${message.uuid}`,
         status: "completed",
         ...(peerResponse ? { peerResponse } : {}),
-        items: peerResponse ? [] : [{ id: `claude-user-${message.uuid}`, type: "userMessage", content: [{ type: "text", text: userText }, ...userImages] }],
+        items: peerResponse ? [] : [{ id: `claude-user-${message.uuid}`, type: "userMessage", content: [{ type: "text", text: body }, ...attachments.reverse()] }],
       };
       const startedAt = messageTime(message);
       if (startedAt != null) turn.startedAt = Math.floor(startedAt / 1000);
@@ -6229,6 +6244,20 @@ async function runSelfTest() {
   if (JSON.stringify(imagePrompts) !== JSON.stringify([[{ type: "text", text: "" }, { type: "image" }], [{ type: "text", text: "봐줘" }, { type: "image" }]])
     || transcriptPreview(imageMessages) !== "봐줘") {
     throw new Error(`Claude image history self-test failed: ${JSON.stringify(imagePrompts)}`);
+  }
+  const videoPart = { type: "text", text: join(tmpdir(), "video clip.mp4") };
+  const mixedFiles = historyTurns([{ type: "user", uuid: "mixed", message: { content: [
+    { type: "text", text: "봐줘" }, videoPart, { type: "image", source: { data: "AAAA" } },
+  ] } }])[0]?.items[0]?.content;
+  if (JSON.stringify(mixedFiles) !== JSON.stringify([{ type: "text", text: "봐줘" }, videoPart, { type: "image" }])) {
+    throw new Error("동영상과 이미지 첨부 순서가 재개 기록에서 달라졌습니다.");
+  }
+  const videoPrompts = historyTurns([
+    { type: "user", uuid: "video-only", message: { content: [{ type: "text", text: "" }, videoPart] } },
+    { type: "user", uuid: "typed-path", message: { content: [videoPart] } },
+  ]).map((turn) => turn.items[0].content);
+  if (JSON.stringify(videoPrompts) !== JSON.stringify([[{ type: "text", text: "" }, videoPart], [videoPart]])) {
+    throw new Error("동영상만 보낸 요청과 직접 입력한 경로를 구별하지 못했습니다.");
   }
   // 작업 창의 출력은 행 id가 아니라 SDK 작업 id로 읽는다. 작업 id를 모르면 출력 없이 답한다.
   const outputReads = [];

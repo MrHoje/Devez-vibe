@@ -23,12 +23,14 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "윈도우에서 Claude와 Codex가 로그인 상태가 유지되는 전용 크롬 창을 공유하고, 여러 세션이 각자의 탭에서 동시에 작업할 수 있도록 개선했습니다.",
+    "첫 요청을 Esc로 취소하거나 위아래 키·Ctrl+R로 이전 요청을 불러올 때 이미지와 동영상이 빠지거나 다른 요청의 첨부와 섞이던 문제를 수정했습니다.",
+    "Codex 세션을 다시 열면 Updated Plan이 첫 단계 진행 중(0 / N)으로 돌아가 보이던 문제를 수정해, 작업 도중 종료된 세션도 마지막 진행 상태로 열립니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "On Windows, Claude and Codex now share a dedicated Chrome window that keeps you signed in across sessions. Multiple sessions can work in separate tabs at the same time.",
+    "Fixed images and videos being dropped or mixed with another request's attachments when you cancel the first request with Esc or recall earlier requests with the Up/Down keys or Ctrl+R.",
+    "Fixed reopened Codex sessions showing the Updated Plan back at its first step (0 / N). Sessions that stopped mid-task now reopen at their last progress.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
