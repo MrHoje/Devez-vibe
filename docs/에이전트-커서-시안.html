@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>에이전트 커서 시안</title>
+<style>
+  :root {
+    --orange: #D97757;
+    --ink: #1d1d1b;
+    --muted: #6b6862;
+    --line: #e6e2da;
+    --bg: #f7f5f0;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.6 "Segoe UI", "Malgun Gothic", sans-serif; }
+  main { max-width: 1140px; margin: 0 auto; padding: 40px 28px 72px; }
+  h1 { font-size: 26px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  h2 { font-size: 17px; margin: 0; }
+  .lead { color: var(--muted); margin: 0 0 28px; max-width: 760px; }
+  section + section { margin-top: 36px; }
+  .section-title { display: flex; align-items: baseline; gap: 12px; margin-bottom: 12px; }
+  .section-title p { margin: 0; color: var(--muted); font-size: 13px; }
+
+  /* 체험 영역 */
+  .picker { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+  .picker button { font: inherit; font-size: 13px; padding: 6px 14px; border-radius: 999px; border: 1px solid var(--line); background: #fff; color: var(--ink); cursor: pointer; }
+  .picker button[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
+  .picker label { margin-left: auto; font-size: 13px; color: var(--muted); display: flex; gap: 6px; align-items: center; cursor: pointer; }
+  #stage { position: relative; display: grid; grid-template-columns: 1fr 1fr 1fr; height: 300px; border-radius: 14px; overflow: hidden; border: 1px solid var(--line); user-select: none; }
+  #stage, #stage * { cursor: default; }
+  .zone { position: relative; padding: 18px; }
+  .zl { background: #fff; }
+  .zd { background: #1e1f22; }
+  .za { background: #f3ede4; }
+  .zone .bar { height: 10px; border-radius: 3px; margin-bottom: 9px; }
+  .zl .bar { background: #ecebe7; }
+  .zd .bar { background: #2f3136; }
+  .za .bar { background: #e6dccd; }
+  .zone .ui-btn { display: inline-grid; place-items: center; height: 32px; padding: 0 16px; border-radius: 7px; font-size: 13px; margin: 14px 8px 0 0; }
+  .zl .ui-btn { background: #f4f4f2; border: 1px solid #d6d4cf; color: #222; }
+  .zd .ui-btn { background: #3a3c41; color: #e8e8e8; }
+  .za .ui-btn { background: var(--orange); color: #fff; }
+  .zone .cap { position: absolute; left: 18px; bottom: 14px; font-size: 12px; }
+  .zl .cap, .za .cap { color: #8a867f; }
+  .zd .cap { color: #8f9196; }
+  .code { font: 12px/1.7 Consolas, monospace; color: #b7bcc6; margin-top: 10px; }
+  .code b { color: #e5a07b; font-weight: normal; }
+  #fx { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
+  #ghost { position: absolute; left: 0; top: 0; pointer-events: none; z-index: 3; will-change: transform; }
+  #ghost svg { display: block; }
+
+  /* 시안 카드 */
+  .cards { display: grid; gap: 14px; }
+  .card { display: grid; grid-template-columns: 250px 1fr 260px; gap: 22px; align-items: center; padding: 20px 22px; background: #fff; border: 1px solid var(--line); border-radius: 14px; }
+  .card.current { background: #fbfaf7; }
+  .tag { display: inline-block; font-size: 12px; padding: 1px 9px; border-radius: 999px; background: #f1ece4; color: #8b5a43; margin-bottom: 6px; }
+  .card.current .tag { background: #ecebe8; color: #6b6862; }
+  .card h3 { font-size: 16px; margin: 0 0 4px; }
+  .card .size { font-size: 12px; color: var(--muted); margin: 0 0 8px; }
+  .card .desc { margin: 0 0 8px; font-size: 13px; }
+  .card .impl { margin: 0; font-size: 12px; color: var(--muted); }
+  .scenes { display: flex; gap: 12px; justify-content: center; }
+  figure { margin: 0; }
+  figcaption { font-size: 11.5px; color: var(--muted); text-align: center; margin-top: 6px; }
+  .scene { position: relative; width: 150px; height: 90px; border-radius: 9px; overflow: hidden; }
+  .scene.light { background: #fff; box-shadow: inset 0 0 0 1px #e3e1dc; }
+  .scene.dark { background: #1e1f22; }
+  .scene.accent { background: #f3ede4; }
+  .scene .ln { position: absolute; left: 12px; height: 5px; border-radius: 3px; }
+  .scene.light .ln { background: #ecebe7; }
+  .scene.dark .ln { background: #34363b; }
+  .scene.accent .ln { background: #e6dccd; }
+  .scene .btn { position: absolute; left: 26px; top: 32px; width: 76px; height: 26px; border-radius: 6px; display: grid; place-items: center; font-size: 12px; }
+  .scene.light .btn { background: #f4f4f2; box-shadow: inset 0 0 0 1px #d6d4cf; color: #222; }
+  .scene.dark .btn { background: #3a3c41; color: #e8e8e8; }
+  .scene.accent .btn { background: var(--orange); color: #fff; }
+  .scene .mark { position: absolute; }
+  .scene .mark svg { display: block; }
+  .zoom { position: relative; width: 260px; height: 170px; border-radius: 10px; overflow: hidden; box-shadow: inset 0 0 0 1px #e3e1dc; background: #fff; }
+  .zoom .scene { position: absolute; left: 0; top: 0; transform-origin: 0 0; transform: translate(-76.4px, -42.2px) scale(2.4); box-shadow: none; }
+
+  .note { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 18px 22px; }
+  .note ul { margin: 8px 0 0; padding-left: 18px; }
+  .note li { margin: 3px 0; font-size: 13px; }
+  .note .src { font-size: 12px; color: var(--muted); margin: 10px 0 0; }
+  .note a { color: #8b5a43; }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; vertical-align: -1px; margin-right: 3px; }
+
+  @media (max-width: 980px) {
+    .card { grid-template-columns: 1fr; }
+    .scenes { justify-content: flex-start; flex-wrap: wrap; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>에이전트 커서 시안</h1>
+  <p class="lead">에이전트가 마우스를 움직일 때 실제 포인터 밑에 겹쳐 그리는 표시입니다. 실제 포인터가 항상 맨 위에 그려지므로, 시안도 모두 흰 시스템 화살표 아래에 깔린 모습으로 보여 줍니다. 크기는 화면 배율 100% 기준이며, 배율이 125%면 1.25배로 커집니다.</p>
+
+  <section>
+    <div class="section-title">
+      <h2>직접 움직여 보기</h2>
+      <p>아래 영역에 마우스를 올리면 고른 시안이 실제 포인터에 붙어 다닙니다. 클릭하면 파문도 볼 수 있습니다.</p>
+    </div>
+    <div class="picker" id="picker"></div>
+    <div id="stage">
+      <div class="zone zl">
+        <div class="bar" style="width:70%"></div>
+        <div class="bar" style="width:90%"></div>
+        <div class="bar" style="width:55%"></div>
+        <span class="ui-btn">저장</span><span class="ui-btn">취소</span>
+        <div class="bar" style="width:80%;margin-top:22px"></div>
+        <div class="bar" style="width:62%"></div>
+        <span class="cap">밝은 화면</span>
+      </div>
+      <div class="zone zd">
+        <div class="code"><b>const</b> pointer = desktop(<b>"move"</b>);<br><b>await</b> settleScreen();<br><b>return</b> screenshot();</div>
+        <span class="ui-btn">실행</span><span class="ui-btn">중지</span>
+        <div class="bar" style="width:75%;margin-top:22px"></div>
+        <span class="cap">어두운 화면</span>
+      </div>
+      <div class="zone za">
+        <div class="bar" style="width:60%"></div>
+        <div class="bar" style="width:85%"></div>
+        <span class="ui-btn">보내기</span><span class="ui-btn">확인</span>
+        <div class="bar" style="width:70%;margin-top:22px"></div>
+        <div class="bar" style="width:48%"></div>
+        <span class="cap">주황 버튼 위 (가장 안 보이는 경우)</span>
+      </div>
+      <canvas id="fx"></canvas>
+      <div id="ghost" hidden></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="section-title">
+      <h2>시안 비교</h2>
+      <p>각 시안을 실제 크기로 세 가지 배경에 놓고, 오른쪽에 확대해 보여 줍니다.</p>
+    </div>
+    <div class="cards" id="cards"></div>
+  </section>
+
+  <section>
+    <div class="note">
+      <h2>참고: DeskDive는 어떻게 그리나</h2>
+      <ul>
+        <li>Claude Code와 함께 쓰면 주황 커서 옆에 Claude Code 이름표가 붙습니다(시안 4). 공개 저장소 최신 코드에서는 이 부분을 찾지 못해, 아래 항목은 코드에서 확인한 효과만 적었습니다.</li>
+        <li>실제 포인터는 그대로 두고, 주변에 효과를 덧그립니다.</li>
+        <li>이동 흔적: <span class="swatch" style="background:#7DD3FC"></span>하늘색 꼬리선이 0.7초 동안 남고, 뒤쪽일수록 굵기 5px에서 1px로 가늘어지고 흐려집니다. 끝에는 반지름 3px 점이 붙습니다.</li>
+        <li>클릭 파문: 반지름 8px에서 28px로 0.32초 동안 퍼지며 사라지는 링이고, 어두운 테두리 위에 밝은 선을 겹쳐 어느 배경에서도 보이게 했습니다.</li>
+        <li>도착 링: 이동이 끝난 자리에서 반지름 8px에서 32px로 퍼지는 하늘색 링이 0.36초 동안 나옵니다.</li>
+        <li>대상 강조: 누를 요소를 둥근 사각형으로 감싸거나, 요소를 모를 때는 반지름 21px 원을 그립니다. 단축키를 누를 때는 어두운 알약 모양 배지에 키 이름을 띄웁니다.</li>
+        <li>화면 구석에는 96px 크기의 빨간 헬멧 캐릭터가 떠 있고, 생각 중이거나 동작 중인 상태를 표정과 눈 방향으로 보여 줍니다. 커서와는 따로 움직입니다.</li>
+      </ul>
+      <p class="src">출처: <a href="https://github.com/lymvista/DeskDive">lymvista/DeskDive</a> 저장소의 src/overlay/render.rs, src/overlay/native/animation.rs, src/overlay/companion/vector.rs</p>
+    </div>
+  </section>
+</main>
+
+<script>
+  const O = '#D97757';
+  // 윈도우 기본 화살표에 가까운 모양 (100% 배율, 끝점이 원점)
+  const SYS = 'M0,0 L0,17 L4,13 L7,19.5 L9.6,18.4 L6.7,12.3 L12,12.3 Z';
+  const HX = 30, HY = 22, VW = 110, VH = 60;
+  const SX = 64, SY = 45; // 미리보기 장면에서 포인터 끝이 놓이는 자리
+
+  function trailMarks() {
+    const P0 = [-28, -20], C = [-20, -2], n = 10, pts = [];
+    for (let i = 0; i <= n; i++) {
+      const p = i / n, a = (1 - p) * (1 - p), b = 2 * (1 - p) * p;
+      pts.push([a * P0[0] + b * C[0], a * P0[1] + b * C[1]]);
+    }
+    let s = '';
+    for (let i = 0; i < n; i++) {
+      const w = (i + 1) / n, [x1, y1] = pts[i], [x2, y2] = pts[i + 1];
+      s += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#fff" stroke-opacity=".55" stroke-width="${3 + 4 * w}" stroke-linecap="round"/>`;
+    }
+    for (let i = 0; i < n; i++) {
+      const w = (i + 1) / n, [x1, y1] = pts[i], [x2, y2] = pts[i + 1];
+      s += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${O}" stroke-opacity="${(0.2 + 0.6 * w).toFixed(2)}" stroke-width="${1 + 4 * w}" stroke-linecap="round"/>`;
+    }
+    s += `<circle r="3" fill="${O}" stroke="#fff" stroke-width="1"/>`;
+    s += `<circle r="16" fill="none" stroke="#fff" stroke-width="3.5" opacity=".55"/><circle r="16" fill="none" stroke="${O}" stroke-width="1.6" opacity=".7"/>`;
+    return s;
+  }
+
+  const designs = [
+    {
+      id: 'now', tag: '현재', name: '지금 쓰는 화살표', size: '약 24x37px',
+      desc: '시스템 화살표보다 1.25배 큰 주황 화살표에 흰 테두리입니다. 실제 포인터를 거의 덮을 만큼 커서 눈에는 띄지만 무겁게 보입니다.',
+      impl: '지금 구현',
+      draw: () => `<path d="M0,0 L0,26.25 L6.25,20 L11.25,31.25 L15,30 L10,18.75 L18.75,18.75 Z" fill="${O}" stroke="#fff" stroke-width="1.9" stroke-linejoin="round"/>`
+    },
+    {
+      id: 'rim', tag: '시안 1', name: '주황 테두리', size: '약 18x26px',
+      desc: '시스템 화살표와 같은 모양을 한 둘레만 크게 그립니다. 흰 포인터 둘레에 얇은 주황 띠가 생겨, 지금 느낌은 살리고 크기만 줄인 안입니다.',
+      impl: '구현: 그리는 모양만 바꾸면 됩니다.',
+      draw: () => `<path d="${SYS}" fill="${O}" stroke="#fff" stroke-width="6" stroke-linejoin="round"/><path d="${SYS}" fill="${O}" stroke="${O}" stroke-width="4" stroke-linejoin="round"/>`
+    },
+    {
+      id: 'ring', tag: '시안 2', name: '끝점 링', size: '지름 약 18px',
+      desc: '누를 지점을 중심으로 작은 링을 그리고, 화살표는 시스템 것만 남깁니다. 클릭이 들어갈 자리가 가장 정확히 보입니다.',
+      impl: '구현: 그리는 모양과 기준점 위치만 바꾸면 됩니다.',
+      draw: () => `<circle r="7" fill="${O}" fill-opacity=".16" stroke="#fff" stroke-width="3.5"/><circle r="7" fill="none" stroke="${O}" stroke-width="2"/>`
+    },
+    {
+      id: 'trail', tag: '시안 3', name: '이동 흔적', size: '끝점 지름 6px, 0.7초 뒤 사라짐',
+      desc: 'DeskDive의 이동 효과를 주황으로 옮긴 안입니다. 움직일 때만 0.7초 동안 가늘어지는 꼬리선이 남고, 클릭하면 파문이 퍼집니다. 멈춰 있을 때는 아무것도 그리지 않아 가장 조용합니다.',
+      impl: '구현: 흔적을 그릴 화면 크기 투명 창과 애니메이션 타이머가 필요해 가장 손이 많이 갑니다.',
+      draw: trailMarks
+    },
+    {
+      id: 'tag', tag: '시안 4', name: '주황 커서 + 이름표', size: '화살표 약 18x26px, 이름표 약 62x16px',
+      desc: '시안 1의 작은 주황 화살표 옆에 Claude Code 이름표를 붙입니다. DeskDive를 Claude Code와 함께 쓸 때 보이는 모양으로, 누가 움직이는지 가장 분명합니다.',
+      impl: '구현: 그리는 모양을 바꾸고 글자 그리기를 더하면 됩니다.',
+      draw: () => `<path d="${SYS}" fill="${O}" stroke="#fff" stroke-width="6" stroke-linejoin="round"/><path d="${SYS}" fill="${O}" stroke="${O}" stroke-width="4" stroke-linejoin="round"/><g transform="translate(12 19)"><rect width="62" height="15" rx="7.5" fill="${O}" stroke="#fff" stroke-width="1"/><text x="31" y="10.7" text-anchor="middle" font-size="9.5" font-weight="600" fill="#fff" font-family="Segoe UI, sans-serif">Claude Code</text></g>`
+    },
+    {
+      id: 'shadow', tag: '시안 5', name: '주황 그림자', size: '약 16x23px',
+      desc: '시스템 화살표 크기의 주황 화살표를 오른쪽 아래로 3px 비켜 그립니다. 포인터에 주황 그림자가 진 것처럼 보이고 가장 덜 거슬립니다.',
+      impl: '구현: 그리는 모양만 바꾸면 됩니다.',
+      draw: () => `<path d="${SYS}" transform="translate(3 3)" fill="${O}" stroke="#fff" stroke-width="1" stroke-linejoin="round"/>`
+    }
+  ];
+
+  function svg(d, withSystem = true) {
+    const system = withSystem ? `<path d="${SYS}" fill="#fff" stroke="#000" stroke-width="1" stroke-linejoin="round"/>` : '';
+    return `<svg viewBox="0 0 ${VW} ${VH}" width="${VW}" height="${VH}" aria-hidden="true"><g transform="translate(${HX} ${HY})">${d.draw()}${system}</g></svg>`;
+  }
+
+  function scene(kind, d) {
+    return `<div class="scene ${kind}"><i class="ln" style="top:12px;width:92px"></i><i class="ln" style="top:21px;width:58px"></i><span class="btn">저장</span><div class="mark" style="left:${SX - HX}px;top:${SY - HY}px">${svg(d)}</div></div>`;
+  }
+
+  document.getElementById('cards').innerHTML = designs.map((d, i) => `
+    <article class="card${i === 0 ? ' current' : ''}">
+      <div>
+        <span class="tag">${d.tag}</span>
+        <h3>${d.name}</h3>
+        <p class="size">${d.size}</p>
+        <p class="desc">${d.desc}</p>
+        <p class="impl">${d.impl}</p>
+      </div>
+      <div class="scenes">
+        <figure>${scene('light', d)}<figcaption>밝은 화면</figcaption></figure>
+        <figure>${scene('dark', d)}<figcaption>어두운 화면</figcaption></figure>
+        <figure>${scene('accent', d)}<figcaption>주황 버튼 위</figcaption></figure>
+      </div>
+      <figure><div class="zoom">${scene('light', d)}</div><figcaption>2.4배 확대</figcaption></figure>
+    </article>`).join('');
+
+  // 체험 영역
+  const stage = document.getElementById('stage');
+  const ghost = document.getElementById('ghost');
+  const fx = document.getElementById('fx');
+  const ctx = fx.getContext('2d');
+  const picker = document.getElementById('picker');
+  let current = 1, trail = [], rings = [];
+
+  picker.innerHTML = designs.map((d, i) => `<button type="button" data-i="${i}">${d.tag} ${d.name}</button>`).join('')
+    + '<label><input type="checkbox" id="ripple" checked> 클릭 파문</label>';
+  const rippleBox = document.getElementById('ripple');
+
+  function pick(i) {
+    current = i;
+    picker.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.i) === i)));
+    ghost.innerHTML = designs[i].id === 'trail' ? '' : svg(designs[i], false);
+    trail = [];
+  }
+  picker.addEventListener('click', e => {
+    const b = e.target.closest('button');
+    if (b) pick(Number(b.dataset.i));
+  });
+
+  function fit() {
+    const r = stage.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+    fx.width = Math.round(r.width * dpr);
+    fx.height = Math.round(r.height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', fit);
+  fit();
+
+  function local(e) {
+    const r = stage.getBoundingClientRect();
+    return [e.clientX - r.left, e.clientY - r.top];
+  }
+  stage.addEventListener('mousemove', e => {
+    const [x, y] = local(e);
+    ghost.style.transform = `translate(${x - HX}px, ${y - HY}px)`;
+    ghost.hidden = false;
+    trail.push({ x, y, t: performance.now() });
+    if (trail.length > 64) trail.shift();
+  });
+  stage.addEventListener('mouseleave', () => { ghost.hidden = true; });
+  stage.addEventListener('mousedown', e => {
+    if (!rippleBox.checked && designs[current].id !== 'trail') return;
+    const [x, y] = local(e);
+    rings.push({ x, y, t: performance.now() });
+  });
+
+  function circle(x, y, r) { ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); }
+  function frame(now) {
+    ctx.clearRect(0, 0, fx.width, fx.height);
+    if (designs[current].id === 'trail') {
+      trail = trail.filter(s => now - s.t < 700);
+      const n = trail.length;
+      ctx.lineCap = 'round';
+      for (let pass = 0; pass < 2; pass++) {
+        for (let i = 0; i < n - 1; i++) {
+          const a = trail[i], b = trail[i + 1], w = (i + 1) / (n - 1), life = 1 - (now - a.t) / 700;
+          ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
+          if (pass === 0) { ctx.strokeStyle = `rgba(255,255,255,${0.55 * life})`; ctx.lineWidth = 3 + 4 * w; }
+          else { ctx.strokeStyle = `rgba(217,119,87,${(0.2 + 0.6 * w) * life})`; ctx.lineWidth = 1 + 4 * w; }
+          ctx.stroke();
+        }
+      }
+      if (n) {
+        const last = trail[n - 1], life = 1 - (now - last.t) / 700;
+        circle(last.x, last.y, 3);
+        ctx.fillStyle = `rgba(217,119,87,${life})`; ctx.fill();
+      }
+    }
+    rings = rings.filter(g => now - g.t < 320);
+    for (const g of rings) {
+      const p = (now - g.t) / 320, r = 28 - 20 * Math.pow(1 - p, 3), a = 1 - p;
+      circle(g.x, g.y, r);
+      ctx.strokeStyle = `rgba(255,255,255,${0.9 * a})`; ctx.lineWidth = 3.5; ctx.stroke();
+      ctx.strokeStyle = `rgba(217,119,87,${a})`; ctx.lineWidth = 1.8; ctx.stroke();
+    }
+    requestAnimationFrame(frame);
+  }
+  pick(1);
+  requestAnimationFrame(frame);
+</script>
+</body>
+</html>

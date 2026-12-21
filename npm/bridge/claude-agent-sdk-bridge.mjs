@@ -1605,7 +1605,7 @@ public static class DevezDesktop
         float scale;
         try { scale = GetDpiForSystem() / 96f; }
         catch (EntryPointNotFoundException) { scale = 1f; }
-        pointerImage = PointerImage(scale * 1.25f, out pointerTip);
+        pointerImage = PointerImage(scale, out pointerTip);
         var ready = new System.Threading.ManualResetEvent(false);
         var thread = new System.Threading.Thread(() =>
         {
@@ -1665,27 +1665,51 @@ public static class DevezDesktop
         SetWindowPos(pointerWindow.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x40);
     }
 
-    // An arrow in Claude's orange with a white edge, a little larger than the
-    // system arrow so it still shows around the real pointer when the two meet.
+    // The system arrow's shape, an edge wider than the real pointer drawn over
+    // it so a thin orange rim shows around that pointer, and a "Claude Code" tag
+    // at its lower right so the user sees who is moving the mouse.
+    // shortcut: the tag never flips, so the screen's right or bottom edge cuts it off; flip it if users miss it there.
     static Bitmap PointerImage(float scale, out int tip)
     {
-        var shape = new[] { new PointF(0, 0), new PointF(0, 21), new PointF(5, 16), new PointF(9, 25), new PointF(12, 24), new PointF(8, 15), new PointF(15, 15) };
-        float edge = (float)Math.Ceiling(0.75f * scale) + 1;
+        const string name = "Claude Code";
+        var shape = new[] { new PointF(0, 0), new PointF(0, 17), new PointF(4, 13), new PointF(7, 19.5f), new PointF(9.6f, 18.4f), new PointF(6.7f, 12.3f), new PointF(12, 12.3f) };
+        float edge = (float)Math.Ceiling(3 * scale) + 1;
         var points = new PointF[shape.Length];
         for (int index = 0; index < shape.Length; index++)
             points[index] = new PointF(edge + shape[index].X * scale, edge + shape[index].Y * scale);
         tip = (int)edge;
-        var image = new Bitmap((int)Math.Ceiling(15 * scale + 2 * edge) + 1, (int)Math.Ceiling(25 * scale + 2 * edge) + 1, PixelFormat.Format32bppArgb);
-        using (var graphics = Graphics.FromImage(image))
-        using (var fill = new SolidBrush(Color.FromArgb(217, 119, 87)))
-        using (var outline = new Pen(Color.White, 1.5f * scale))
+        var orange = Color.FromArgb(217, 119, 87);
+        using (var font = new Font("Segoe UI Semibold", 9.5f * scale, GraphicsUnit.Pixel))
+        using (var format = new StringFormat(StringFormat.GenericTypographic) { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
         {
-            graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            outline.LineJoin = LineJoin.Round;
-            graphics.FillPolygon(fill, points);
-            graphics.DrawPolygon(outline, points);
+            SizeF text;
+            using (var probe = new Bitmap(1, 1))
+            using (var measure = Graphics.FromImage(probe))
+                text = measure.MeasureString(name, font, PointF.Empty, format);
+            var tag = new RectangleF(edge + 12 * scale, edge + 19 * scale, text.Width + 14 * scale, 15 * scale);
+            var image = new Bitmap((int)Math.Ceiling(tag.Right + scale) + 1, (int)Math.Ceiling(tag.Bottom + scale) + 1, PixelFormat.Format32bppArgb);
+            using (var graphics = Graphics.FromImage(image))
+            using (var fill = new SolidBrush(orange))
+            using (var rim = new Pen(Color.White, 6 * scale) { LineJoin = LineJoin.Round })
+            using (var band = new Pen(orange, 4 * scale) { LineJoin = LineJoin.Round })
+            using (var outline = new Pen(Color.White, scale))
+            using (var pill = new GraphicsPath())
+            {
+                float round = tag.Height;
+                pill.AddArc(tag.X, tag.Y, round, round, 90, 180);
+                pill.AddArc(tag.Right - round, tag.Y, round, round, 270, 180);
+                pill.CloseFigure();
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                graphics.DrawPolygon(rim, points);
+                graphics.DrawPolygon(band, points);
+                graphics.FillPolygon(fill, points);
+                graphics.FillPath(fill, pill);
+                graphics.DrawPath(outline, pill);
+                graphics.DrawString(name, font, Brushes.White, tag, format);
+            }
+            return image;
         }
-        return image;
     }
 
     static Input Mouse(uint flags, int data)

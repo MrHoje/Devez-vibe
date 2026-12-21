@@ -23,16 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Windows에서 Claude나 Codex에 직접 등록한 크롬 MCP가 공유 창 대신 크롬을 따로 띄울 때 about:blank 빈 탭이 함께 남던 문제를 개선했습니다.",
-    "Claude Computer Use가 조작 중인 위치를 주황색 커서로 표시하도록 했습니다.",
-    "Claude Computer Use가 여러 동작을 한 번에 실행하고, 최신 모델에서는 1080p 화면으로 보며, 대화상자나 관리자 권한 창에 막힌 입력을 성공으로 오인하지 않도록 개선했습니다.",
+    "Claude Computer Use의 주황 커서를 시스템 화살표 크기로 줄이고, 옆에 Claude Code 이름표를 붙였습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Fixed a leftover about:blank tab when a Chrome MCP you registered for Claude or Codex on Windows opens its own Chrome instead of the shared window.",
-    "Claude Computer Use now shows where it is acting with an orange cursor.",
-    "Claude Computer Use now runs several actions at once, sees the screen in 1080p on the latest models, and no longer reports input blocked by a dialog or an administrator window as done.",
+    "Claude Computer Use's orange cursor is now the size of the system arrow, with a Claude Code label beside it.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
