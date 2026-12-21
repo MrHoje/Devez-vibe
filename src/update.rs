@@ -23,14 +23,16 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "첫 요청을 Esc로 취소하거나 위아래 키·Ctrl+R로 이전 요청을 불러올 때 이미지와 동영상이 빠지거나 다른 요청의 첨부와 섞이던 문제를 수정했습니다.",
-    "Codex 세션을 다시 열면 Updated Plan이 첫 단계 진행 중(0 / N)으로 돌아가 보이던 문제를 수정해, 작업 도중 종료된 세션도 마지막 진행 상태로 열립니다.",
+    "Windows에서 Claude나 Codex에 직접 등록한 크롬 MCP가 공유 창 대신 크롬을 따로 띄울 때 about:blank 빈 탭이 함께 남던 문제를 개선했습니다.",
+    "Claude Computer Use가 조작 중인 위치를 주황색 커서로 표시하도록 했습니다.",
+    "Claude Computer Use가 여러 동작을 한 번에 실행하고, 최신 모델에서는 1080p 화면으로 보며, 대화상자나 관리자 권한 창에 막힌 입력을 성공으로 오인하지 않도록 개선했습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Fixed images and videos being dropped or mixed with another request's attachments when you cancel the first request with Esc or recall earlier requests with the Up/Down keys or Ctrl+R.",
-    "Fixed reopened Codex sessions showing the Updated Plan back at its first step (0 / N). Sessions that stopped mid-task now reopen at their last progress.",
+    "Fixed a leftover about:blank tab when a Chrome MCP you registered for Claude or Codex on Windows opens its own Chrome instead of the shared window.",
+    "Claude Computer Use now shows where it is acting with an orange cursor.",
+    "Claude Computer Use now runs several actions at once, sees the screen in 1080p on the latest models, and no longer reports input blocked by a dialog or an administrator window as done.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
