@@ -199,7 +199,7 @@ TUI를 띄우지 않고 실제 에이전트 동작을 확인할 때는 브리지
 
 ## 확인 기록
 
-### 2026-12-22 SDK 0.3.354(Claude Code 2.1.354) 상향, Opus 5.6과 Sonnet 5.6 반영 — 미배포
+### 2026-12-22 SDK 0.3.354(Claude Code 2.1.354) 상향, Opus 5.6과 Sonnet 5.6 반영, 1.11.96
 
 - 0.3.353에서 0.3.354까지 `sdk.d.ts` 차이는 추가뿐이다. alpha 함수(`copyTranscriptForFork`, `copySubagentsForFork`, `loadRemoteControlHost`, `readUsageStats`)와 그 타입, 샌드박스 파일 시스템 `ask`, 네트워크 규칙 `yesCovers`, 주석 변경이다. `sdk-tools.d.ts`는 Glob, Grep 출력 `stoppedByMessage`, `ScheduleWakeup` 출력 `outsideLoop` 추가다. 시작 실패 사유 목록은 같고 브리지가 쓰는 `Query` 계약도 그대로다.
 - 2.1.354에서 Opus 5.6(`claude-opus-5-6`)과 Sonnet 5.6(`claude-sonnet-5-6`)이 생겼고 `opus`, `sonnet` 별칭이 이 두 모델로 바뀌었다. 공식 문서(2026-12-22 조회) 기준 둘 다 1M, 최대 출력 128K, thinking 항상 켜짐, API 기본 추론 수준 `medium`이다. 단가는 Opus 5.6 $4/$20, Sonnet 5.6 $2/$10, 캐시 읽기 0.05배로 5.5와 같다.
