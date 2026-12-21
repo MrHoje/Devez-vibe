@@ -1673,40 +1673,53 @@ public static class DevezDesktop
     {
         const string name = "Claude Code";
         var shape = new[] { new PointF(0, 0), new PointF(0, 17), new PointF(4, 13), new PointF(7, 19.5f), new PointF(9.6f, 18.4f), new PointF(6.7f, 12.3f), new PointF(12, 12.3f) };
-        float edge = (float)Math.Ceiling(3 * scale) + 1;
+        // Mitered corners keep the rim's tip sharp (round ones read as blunt); the
+        // miter reaches about 2.7 half-widths of the 6px rim past the 44-degree tip.
+        float edge = (float)Math.Ceiling(3 * 2.7f * scale) + 1;
         var points = new PointF[shape.Length];
         for (int index = 0; index < shape.Length; index++)
             points[index] = new PointF(edge + shape[index].X * scale, edge + shape[index].Y * scale);
         tip = (int)edge;
         var orange = Color.FromArgb(217, 119, 87);
+        // ClearType on the opaque tag, its baseline on a whole pixel, and a darker
+        // orange for the white text: grayscale text this small blurred and read faintly.
+        var hint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
         using (var font = new Font("Segoe UI Semibold", 9.5f * scale, GraphicsUnit.Pixel))
-        using (var format = new StringFormat(StringFormat.GenericTypographic) { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+        using (var format = new StringFormat(StringFormat.GenericTypographic))
         {
             SizeF text;
             using (var probe = new Bitmap(1, 1))
             using (var measure = Graphics.FromImage(probe))
+            {
+                measure.TextRenderingHint = hint;
                 text = measure.MeasureString(name, font, PointF.Empty, format);
-            var tag = new RectangleF(edge + 12 * scale, edge + 19 * scale, text.Width + 14 * scale, 15 * scale);
-            var image = new Bitmap((int)Math.Ceiling(tag.Right + scale) + 1, (int)Math.Ceiling(tag.Bottom + scale) + 1, PixelFormat.Format32bppArgb);
+            }
+            var tag = new RectangleF((float)Math.Round(edge + 12 * scale), (float)Math.Round(edge + 19 * scale), (float)Math.Ceiling(text.Width + 14 * scale), (float)Math.Round(15 * scale));
+            float ascent = font.Size * font.FontFamily.GetCellAscent(font.Style) / font.FontFamily.GetEmHeight(font.Style);
+            // Segoe UI capitals stand 0.7 em tall; centering them centers "Claude Code", which has no descenders.
+            float baseline = (float)Math.Round(tag.Y + (tag.Height + 0.7f * font.Size) / 2);
+            var origin = new PointF((float)Math.Round(tag.X + (tag.Width - text.Width) / 2), baseline - ascent);
+            var image = new Bitmap((int)tag.Right + 2, (int)tag.Bottom + 2, PixelFormat.Format32bppArgb);
             using (var graphics = Graphics.FromImage(image))
             using (var fill = new SolidBrush(orange))
-            using (var rim = new Pen(Color.White, 6 * scale) { LineJoin = LineJoin.Round })
-            using (var band = new Pen(orange, 4 * scale) { LineJoin = LineJoin.Round })
+            using (var tagFill = new SolidBrush(Color.FromArgb(193, 95, 60)))
+            using (var rim = new Pen(Color.White, 6 * scale) { LineJoin = LineJoin.Miter })
+            using (var band = new Pen(orange, 4 * scale) { LineJoin = LineJoin.Miter })
             using (var outline = new Pen(Color.White, scale))
             using (var pill = new GraphicsPath())
             {
-                float round = tag.Height;
-                pill.AddArc(tag.X, tag.Y, round, round, 90, 180);
-                pill.AddArc(tag.Right - round, tag.Y, round, round, 270, 180);
+                float round = tag.Height - 1;
+                pill.AddArc(tag.X + 0.5f, tag.Y + 0.5f, round, round, 90, 180);
+                pill.AddArc(tag.Right - round - 0.5f, tag.Y + 0.5f, round, round, 270, 180);
                 pill.CloseFigure();
                 graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                graphics.TextRenderingHint = hint;
                 graphics.DrawPolygon(rim, points);
                 graphics.DrawPolygon(band, points);
                 graphics.FillPolygon(fill, points);
-                graphics.FillPath(fill, pill);
+                graphics.FillPath(tagFill, pill);
                 graphics.DrawPath(outline, pill);
-                graphics.DrawString(name, font, Brushes.White, tag, format);
+                graphics.DrawString(name, font, Brushes.White, origin, format);
             }
             return image;
         }

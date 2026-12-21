@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Claude Computer Use의 주황 커서를 시스템 화살표 크기로 줄이고, 옆에 Claude Code 이름표를 붙였습니다.",
+    "Claude Computer Use 커서의 주황 테두리 끝을 뾰족하게 하고, Claude Code 이름표 글자를 더 선명하게 다듬었습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Claude Computer Use's orange cursor is now the size of the system arrow, with a Claude Code label beside it.",
+    "Claude Computer Use's orange cursor now has a sharp-cornered outline and a crisper Claude Code label.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
