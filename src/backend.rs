@@ -3100,6 +3100,8 @@ fn claude_session_params(params: &Value, cwd: &Path, session_id: Option<&str>) -
         // The fixed-model lanes the Planner and Goal Runner roles dispatch by name.
         "agents": crate::subagents::claude_agent_definitions(),
         "systemPrompt": format!("{rules}{}", tr(crate::KOREAN_SYSTEM_RULE, "")),
+        // The bridge knows which Chrome servers skip the shared window and adds this.
+        "separateChromeRule": crate::SEPARATE_CHROME_RULE,
         "promptSuggestions": crate::state::prompt_suggestions_enabled()
     });
     if let Some(effort) = params
@@ -4375,9 +4377,12 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
             let steering = json!({"additionalContext": crate::steer_additional_context(None)});
             assert!(combined_turn_instructions(&steering, RuntimeKind::Claude).unwrap().ends_with(&rule));
             let opening = json!({"claudeDeveloperInstructions": crate::CLAUDE_DEVEZ_INSTRUCTIONS});
-            let system = claude_session_params(&opening, Path::new("."), None)["systemPrompt"].as_str().unwrap().to_owned();
+            let request = claude_session_params(&opening, Path::new("."), None);
+            let system = request["systemPrompt"].as_str().unwrap().to_owned();
             assert_eq!(system.ends_with(crate::KOREAN_SYSTEM_RULE), !english);
             assert!(system.starts_with(crate::CLAUDE_DEVEZ_INSTRUCTIONS));
+            // The bridge adds it after the browser rules when a Chrome server skips the shared window.
+            assert_eq!(request["separateChromeRule"], crate::SEPARATE_CHROME_RULE);
         }
         crate::language::set_english(false);
     }

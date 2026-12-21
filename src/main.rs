@@ -6000,6 +6000,16 @@ const CLAUDE_DEVEZ_INSTRUCTIONS: &str = concat!(
     "- A command meant to run longer than 30 minutes in run_in_background needs timeout set to the milliseconds it needs (at most 7200000); otherwise it stops after 30 minutes.\n",
 );
 
+/// Follows the browser rules above when a session's Chrome MCP servers include one
+/// other than the shared window (`{servers}` names them): a registration with its own
+/// profile or launcher script, or one attached to a running Chrome. A browser such a
+/// server opens starts with an about:blank tab, which new_page would leave behind, and
+/// so does the one it reopens after its window was closed mid-session: hence a check
+/// before each new_page, not only the first. Only that blank tab is excepted: the server
+/// may be attached to the user's own tabs. Codex gets it from app_server.rs, Claude from
+/// the bridge, with names limited to letters, digits, `.`, `_` and `-`.
+const SEPARATE_CHROME_RULE: &str = "- In this session, these Chrome MCP servers are not Devez Vibe's shared window: {servers}. A browser one of them opens starts with an about:blank tab, again after its window was closed, so before each new_page on one of them, call list_pages; if its only tab is about:blank, load the URL in that tab with navigate_page instead. Apart from this, the tab rules above still apply.\n";
+
 /// 공통 지침은 영어 한 벌이고, 한국어 응답 강제는 이 묶음과 `KOREAN_SYSTEM_RULE`에만
 /// 둔다. `/language`가 한국어일 때만 매 턴 붙여 세션 중 전환도 다음 턴에 반영된다.
 const KOREAN_RESPONSE_RULES: &str = concat!(
@@ -10127,6 +10137,14 @@ b");
             assert!(!rules.contains("start tab"));
             assert!(rules.contains("never resize_page"));
             assert!(!rules.contains("200자"));
+        }
+        // A separate browser opens on about:blank. The rule is one more browser bullet
+        // naming its servers once; its placement is checked in app_server.rs.
+        assert_eq!(SEPARATE_CHROME_RULE.matches("{servers}").count(), 1);
+        assert!(SEPARATE_CHROME_RULE.starts_with("- ") && SEPARATE_CHROME_RULE.ends_with(".\n"));
+        assert_eq!(SEPARATE_CHROME_RULE.lines().count(), 1);
+        for word in ["list_pages", "about:blank", "navigate_page", "new_page"] {
+            assert!(SEPARATE_CHROME_RULE.contains(word), "{word}");
         }
     }
 
