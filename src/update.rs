@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Claude Computer Use 커서의 주황 테두리 끝을 뾰족하게 하고, Claude Code 이름표 글자를 더 선명하게 다듬었습니다.",
+    "Claude Code 2.1.354를 적용해 Claude Opus 5.6과 Sonnet 5.6을 1M 컨텍스트로 쓸 수 있고, 두 모델이 도구 사이에 남기는 진행 설명도 답변으로 표시됩니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Claude Computer Use's orange cursor now has a sharp-cornered outline and a crisper Claude Code label.",
+    "Applied Claude Code 2.1.354: Claude Opus 5.6 and Sonnet 5.6 are available with a 1M context, and the progress notes they write between tool calls now show as replies.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

@@ -129,6 +129,7 @@ const PRICES: &[(&str, f64, f64)] = &[
     ("claude-mythos-5-2", 8.0, 40.0),
     ("claude-fable-5", 10.0, 50.0),
     ("claude-mythos", 10.0, 50.0),
+    ("claude-opus-5-6", 4.0, 20.0),
     ("claude-opus-5-5", 4.0, 20.0),
     ("claude-opus-5", 5.0, 25.0),
     ("claude-opus-4-8", 5.0, 25.0),
@@ -136,7 +137,7 @@ const PRICES: &[(&str, f64, f64)] = &[
     ("claude-opus-4-6", 5.0, 25.0),
     ("claude-opus-4-5", 5.0, 25.0),
     ("claude-opus-4-1", 15.0, 75.0),
-    // Sonnet 5.5 kept Sonnet 5's input/output prices; cache reads differ below.
+    // Sonnet 5.5 and 5.6 kept Sonnet 5's input/output prices; cache reads differ below.
     ("claude-sonnet-5", 2.0, 10.0),
     ("claude-sonnet-4-6", 3.0, 15.0),
     ("claude-sonnet-4-5", 3.0, 15.0),
@@ -152,7 +153,7 @@ pub fn estimate_usd(model: &str, totals: TokenTotals) -> Option<f64> {
         .find(|(slug, _, _)| model.contains(slug))
         .copied()?;
     // Fable/Mythos 5.1 and 5.2 cut cache reads to 0.025x their input rate
-    // ($0.25 and $0.20/MTok) — and Opus 5.5, Sonnet 5.5, GPT-6.1 Sol/Terra,
+    // ($0.25 and $0.20/MTok) — and Opus 5.5/5.6, Sonnet 5.5/5.6, GPT-6.1 Sol/Terra,
     // GPT-6.2 Sol/Astra and GPT-6.3 Astra to 0.05x, against the 0.1x every other
     // model still charges.
     let cache_read_multiplier = if model.contains("claude-fable-5-1")
@@ -162,7 +163,9 @@ pub fn estimate_usd(model: &str, totals: TokenTotals) -> Option<f64> {
     {
         0.025
     } else if model.contains("claude-opus-5-5")
+        || model.contains("claude-opus-5-6")
         || model.contains("claude-sonnet-5-5")
+        || model.contains("claude-sonnet-5-6")
         || model.contains("gpt-6.1-sol")
         || model.contains("gpt-6.1-terra")
         || model.contains("gpt-6.2-sol")
@@ -241,6 +244,8 @@ mod tests {
         };
         // Published cache-hit prices per million tokens, independent of the multipliers.
         assert!((estimate_usd("claude-sonnet-5-5[1m]", totals).unwrap() - 0.10).abs() < 1e-9);
+        assert!((estimate_usd("claude-sonnet-5-6", totals).unwrap() - 0.10).abs() < 1e-9);
+        assert!((estimate_usd("claude-opus-5-6", totals).unwrap() - 0.20).abs() < 1e-9);
         assert!((estimate_usd("claude-sonnet-5", totals).unwrap() - 0.20).abs() < 1e-9);
     }
 
@@ -288,8 +293,10 @@ mod tests {
         assert_eq!(estimate_usd("gpt-5.6-sol", totals), Some(24.0));
         assert_eq!(estimate_usd("gpt-5.6", totals), Some(35.0));
         assert_eq!(estimate_usd("gpt-5.3-codex", totals), Some(15.75));
+        assert_eq!(estimate_usd("claude-opus-5-6", totals), Some(24.0));
         assert_eq!(estimate_usd("claude-opus-5-5", totals), Some(24.0));
         assert_eq!(estimate_usd("claude-opus-5", totals), Some(30.0));
+        assert_eq!(estimate_usd("claude-sonnet-5-6", totals), Some(12.0));
         assert_eq!(estimate_usd("claude-sonnet-5-5", totals), Some(12.0));
         assert_eq!(estimate_usd("claude-sonnet-5", totals), Some(12.0));
         assert_eq!(estimate_usd("claude-sonnet-4-6", totals), Some(18.0));

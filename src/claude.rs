@@ -461,7 +461,7 @@ pub fn model_catalog() -> Value {
     haiku["supportsAutoMode"] = json!(true);
     let one_million_disabled = env::var("CLAUDE_CODE_DISABLE_1M_CONTEXT")
         .is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true"));
-    // Fable 5.1/5.2 and the 5.5 models have a native 1M window.
+    // Fable 5.1/5.2, Haiku 5.5 and Opus/Sonnet 5.6 have a native 1M window.
     let native_1m = |mut model: Value| {
         model["contextWindow"] = json!(if one_million_disabled { 200_000 } else { 1_000_000 });
         model
@@ -469,9 +469,9 @@ pub fn model_catalog() -> Value {
     json!({
         "data": [
             native_1m(claude_model("claude:fable", "Fable 5.2", efforts(), false)),
-            native_1m(claude_model("claude:opus", "Opus 5.5", efforts(), false)),
+            native_1m(claude_model("claude:opus", "Opus 5.6", efforts(), false)),
             previous_opus,
-            native_1m(claude_model("claude:sonnet", "Sonnet 5.5", efforts(), true)),
+            native_1m(claude_model("claude:sonnet", "Sonnet 5.6", efforts(), true)),
             native_1m(haiku),
             // Older versions follow every family's newest, like the bridge's order.
             // The `fable` alias now resolves to Fable 5.2, so older Fables need ids.
@@ -1016,9 +1016,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "Fable 5.2",
-                "Opus 5.5",
+                "Opus 5.6",
                 "Opus 5",
-                "Sonnet 5.5",
+                "Sonnet 5.6",
                 "Haiku 5.5",
                 "Fable 5.1",
                 "Fable 5"
@@ -1188,12 +1188,12 @@ mod tests {
             package
                 .pointer("/dependencies/@anthropic-ai~1claude-agent-sdk")
                 .and_then(Value::as_str),
-            Some("0.3.353")
+            Some("0.3.354")
         );
         assert_eq!(
             lock.pointer("/packages//dependencies/@anthropic-ai~1claude-agent-sdk")
                 .and_then(Value::as_str),
-            Some("0.3.353")
+            Some("0.3.354")
         );
         assert!(bridge.contains(
             "const CLAUDE_TASK_TOOLS = [\"TaskCreate\", \"TaskGet\", \"TaskUpdate\", \"TaskList\"]"

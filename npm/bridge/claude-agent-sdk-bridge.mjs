@@ -232,14 +232,14 @@ function applyClaudeExecutable(options, params) {
 
 // The SDK model list carries no window size, so the status line would stay
 // blank until a turn reports one — and a fresh session has no turn yet. Claude
-// defaults here stay unchanged. Fable 5.1/5.2 and the 5.5 models have a native 1M
-// window, so Claude Code 2.1.311 lists them without the `[1m]` suffix.
+// defaults here stay unchanged. Fable 5.1/5.2, the 5.5 models and Opus/Sonnet 5.6
+// have a native 1M window, so Claude Code lists them without the `[1m]` suffix.
 function claudeContextWindow(...names) {
   if (["1", "true"].includes(String(process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT || "").toLowerCase())) {
     return 200_000;
   }
   const oneMillion = names.some((name) => String(name || "").includes("[1m]")
-    || /claude-(?:(?:haiku|sonnet|opus)-5-5|fable-5-[12])(?:$|[-\[])/i.test(String(name || "")));
+    || /claude-(?:(?:haiku|sonnet|opus)-5-5|(?:sonnet|opus)-5-6|fable-5-[12])(?:$|[-\[])/i.test(String(name || "")));
   return oneMillion ? 1_000_000 : 200_000;
 }
 
@@ -3094,12 +3094,12 @@ function releaseHeldProgress(session, dropped) {
   emitItem(session, "completed", { id: held.id, type: "agentMessage", text: held.text, provider: "Claude" });
 }
 
-// Claude Opus 5.5 and Fable 5.1/5.2 send the notes they write between tool calls as
-// progress-update thinking blocks, and the CLI asks for their short summaries.
-// They are the reply's own words rather than reasoning, so they go out as text:
-// shown as reasoning, Super Vibe dropped them and the turn went silent before a
-// question.
-const PROGRESS_UPDATE_MODEL = /claude-(?:opus-5-5|(?:fable|mythos)-5-[12])/;
+// Claude Opus 5.5/5.6, Sonnet 5.6 and Fable 5.1/5.2 send the notes they write
+// between tool calls as progress-update thinking blocks, and the CLI asks for
+// their short summaries. They are the reply's own words rather than reasoning,
+// so they go out as text: shown as reasoning, Super Vibe dropped them and the
+// turn went silent before a question. Sonnet 5.5 still writes them as text.
+const PROGRESS_UPDATE_MODEL = /claude-(?:opus-5-[56]|sonnet-5-6|(?:fable|mythos)-5-[12])/;
 
 function isProgressUpdateModel(model) {
   return PROGRESS_UPDATE_MODEL.test(String(model || ""));
@@ -7485,7 +7485,8 @@ async function runSelfTest() {
     throw new Error("Claude model successor self-test failed");
   }
   if (!isProgressUpdateModel("claude-fable-5-2[1m]") || !isProgressUpdateModel("claude-mythos-5-2")
-    || isProgressUpdateModel("claude-fable-5")) {
+    || !isProgressUpdateModel("claude-opus-5-6") || !isProgressUpdateModel("claude-sonnet-5-6")
+    || isProgressUpdateModel("claude-sonnet-5-5") || isProgressUpdateModel("claude-fable-5")) {
     throw new Error("Claude progress update model self-test failed");
   }
   // Only a real, strictly newer installed CLI replaces the SDK bundle.
@@ -8007,8 +8008,10 @@ async function runSelfTest() {
       catalogEntry({ value: "claude-opus-5", resolvedModel: "claude-opus-5" }, "").contextWindow,
       catalogEntry({ value: "claude-fable-5-2" }, "").contextWindow,
       catalogEntry({ value: "claude-fable-5" }, "").contextWindow,
+      catalogEntry({ value: "opus", resolvedModel: "claude-opus-5-6" }, "").contextWindow,
+      catalogEntry({ value: "sonnet", resolvedModel: "claude-sonnet-5-6" }, "").contextWindow,
     ];
-    if (windows.join(",") !== "1000000,200000,300000,1000000,1000000,200000,1000000,1000000,1000000,200000,1000000,200000") {
+    if (windows.join(",") !== "1000000,200000,300000,1000000,1000000,200000,1000000,1000000,1000000,200000,1000000,200000,1000000,1000000") {
       throw new Error(`Claude context window self-test failed: ${windows.join(",")}`);
     }
     for (const disabled of ["1", "true"]) {

@@ -63,6 +63,7 @@ Claude Agent SDK 업데이트 영향 확인해
 - 실시간 모델 목록 조회가 실패해도 선택할 수 있도록 `src/claude.rs`의 예비 모델 목록을 함께 갱신한다.
 - `/model` 순서는 브리지 `sortClaudeModels`가 표시명의 계열·버전으로 정한다. 계열별 최신을 Fable→Opus→Sonnet→Haiku→미등록 계열 순으로 먼저 두고 이전 버전은 그 아래 계열·버전 역순으로 둔다. 신모델에 ID별 순서를 추가하지 말고, 예비 목록은 이 순서대로 직접 배치한다.
 - 새 모델 계열이면 브리지의 계열별 기능·표시명 정규화, 모델 검색 별칭, 렌더러 색상까지 함께 확인한다. 기존 계열이면 불필요한 분기를 추가하지 않는다.
+- 기존 계열의 새 버전도 브리지의 모델 ID 정규식 두 곳을 확인한다. `claudeContextWindow`는 `[1m]` 없이 나오는 1M 모델을, `PROGRESS_UPDATE_MODEL`은 도구 사이 설명을 진행 알림 `thinking` 블록으로 보내는 모델을 정한다. 후자는 번들에서 읽을 수 없어 도구 두 번 사이에 설명을 요청하는 실제 턴으로 확인한다. 설명이 `reasoning` 항목으로 나오면 목록에 넣는다.
 - 단가가 기존 계열과 다르면 `.knowledge/토큰사용량-단가-갱신.md` 절차를 따른다.
 - 검증·배포 후에는 [배포 절차](배포-버전-갱신.md)에 따라 `dvz update`로 다음 실행 버전까지 전환하고 새 프로세스에서 확인한다. 기존 세션은 기존 모델을 유지하므로 필요하면 `/model`에서 바꾼다.
 
@@ -197,6 +198,18 @@ TUI를 띄우지 않고 실제 에이전트 동작을 확인할 때는 브리지
 - CLI 내부 문자열 기준으로 advisor는 공개 별칭(opus, sonnet, fable)이나 순위가 있는 모델만 받고, 순위가 없는 모델 id는 `CLAUDE_CODE_ENABLE_EXPERIMENTAL_ADVISOR_TOOL=1`이 필요하다. `CLAUDE_CODE_DISABLE_ADVISOR_TOOL`로 끌 수 있다. 순정 CLI의 `/advisor`는 대화 도중 advisor 모델을 바꾸면 `/clear`나 `/compact` 전까지 이미 선언한 도구를 유지하고, 켜고 끄기는 바로 반영한다고 안내한다.
 
 ## 확인 기록
+
+### 2026-12-22 SDK 0.3.354(Claude Code 2.1.354) 상향, Opus 5.6과 Sonnet 5.6 반영 — 미배포
+
+- 0.3.353에서 0.3.354까지 `sdk.d.ts` 차이는 추가뿐이다. alpha 함수(`copyTranscriptForFork`, `copySubagentsForFork`, `loadRemoteControlHost`, `readUsageStats`)와 그 타입, 샌드박스 파일 시스템 `ask`, 네트워크 규칙 `yesCovers`, 주석 변경이다. `sdk-tools.d.ts`는 Glob, Grep 출력 `stoppedByMessage`, `ScheduleWakeup` 출력 `outsideLoop` 추가다. 시작 실패 사유 목록은 같고 브리지가 쓰는 `Query` 계약도 그대로다.
+- 2.1.354에서 Opus 5.6(`claude-opus-5-6`)과 Sonnet 5.6(`claude-sonnet-5-6`)이 생겼고 `opus`, `sonnet` 별칭이 이 두 모델로 바뀌었다. 공식 문서(2026-12-22 조회) 기준 둘 다 1M, 최대 출력 128K, thinking 항상 켜짐, API 기본 추론 수준 `medium`이다. 단가는 Opus 5.6 $4/$20, Sonnet 5.6 $2/$10, 캐시 읽기 0.05배로 5.5와 같다.
+- 새 브리지로 조회한 실제 목록은 14개(Opus 5.6, Sonnet 5.6 추가)이고 이 계정의 기본은 아직 Opus 5.5다. 변경 이력상 Enterprise 요금제는 관리자가 켜기 전까지 기본을 5.5로 둔다. 수정 전 두 모델이 200K로 표시돼 `claudeContextWindow`의 1M 판정에 넣었다.
+- 실제 턴(추론 `low`, Bash 두 번 사이 설명 요청)에서 Opus 5.6과 Sonnet 5.6은 도구 사이 설명을 Opus 5.5처럼 진행 알림 `thinking` 블록으로 보냈고, 수정 전 브리지는 이를 추론으로 표시했다. Sonnet 5.5는 같은 요청에서 일반 `text`로 보내 기존 판정이 맞았다. `PROGRESS_UPDATE_MODEL`에 두 5.6 모델을 넣었고, 수정 후 Opus 5.6 설명이 답변 글로 나오는 것을 확인했다.
+- 예비 목록의 `claude:opus`, `claude:sonnet` 표시명을 Opus 5.6, Sonnet 5.6으로, 단가 표에 `claude-opus-5-6`과 두 5.6 모델의 캐시 읽기 0.05배를 넣었다. Sonnet 5.6의 입력과 출력 단가는 기존 `claude-sonnet-5` 줄이 맡는다.
+- 안전장치 대체 카드는 모델과 관계없이 Opus 5로 보내므로 그대로 둔다. 공식 서버 대체는 Opus 5.6 거절을 Opus 5.5, Opus 5, Opus 4.8로 재시도할 수 있으나, 번들 CLI가 5.6 거절 때 어느 모델로 바꾸는지는 실행 파일이 바이트코드라 확인하지 못했다. 컴퓨터 사용 화면 크기는 기존 판정(5 이상 고해상도)이 5.6에 그대로 적용된다.
+- 변경 이력상 Sonnet 5.6은 `CLAUDE_CODE_EXTRA_BODY`로 thinking을 끄면 오류가 난다. 브리지는 이 값을 쓰지 않는다. 5.6 모델의 CLI 기본 추론 수준이 `medium`으로 바뀌었지만 DevezVibe는 선택한 추론 수준을 매번 보내므로 화면 기본값(`high`)은 그대로다.
+- 설치된 `claude`도 2.1.354로 올려 번들과 같다.
+- 검증: 브리지 자체 검사, Rust 전체 1,827개 통과와 41개 기본 제외, 실제 `live_claude_auto_permission_mode`와 `live_claude_released_session_restores_saved_turn` 통과. Opus 5.6에 붙는 advisor 조합, 실제 차단 대체 전환, Sonnet 5.6의 질문 흐름은 확인하지 않았다.
 
 ### 2026-12-19 SDK 0.3.353(Claude Code 2.1.353) 상향, 브리지 코드 변경 없음
 
