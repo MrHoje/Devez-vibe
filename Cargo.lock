@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "devez-vibe"
-version = "1.11.103"
+version = "1.11.104"
 dependencies = [
  "anyhow",
  "arboard",

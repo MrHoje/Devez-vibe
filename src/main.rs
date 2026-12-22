@@ -3018,7 +3018,7 @@ fn renderer_mouse_action(
 fn pick_action(state: &mut AppState, pick: Pick) -> Action {
     match pick {
         Pick::VibeMode if state.is_viewing_subagent() => {
-            state.toggle_subagent_vibe_mode();
+            state.cycle_subagent_vibe_mode();
             Action::Tick(true)
         }
         Pick::VibeMode => {

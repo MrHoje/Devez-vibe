@@ -37,7 +37,7 @@ use crate::{
     },
     state::{
         CHECKED_BOX, attachment_labels, COMPLETION_TAB_MARKER, DiffDisplayMode, QUESTION_TAB_CURSOR,
-        QUESTION_TAB_SEPARATOR, ShellDisplayMode,
+        QUESTION_TAB_SEPARATOR, ShellDisplayMode, VibeMode,
     },
     syntax::{self, SyntaxKind},
     terminal_width::{
@@ -620,8 +620,9 @@ pub struct SubagentTranscript<'a> {
     /// 하단 줄과 같은 `이름 · 설명`을 웰컴 UI의 제목 자리에 세운다.
     pub name: &'a str,
     pub description: &'a str,
-    /// 모든 하위 에이전트가 함께 쓰는 Vibe(켜짐이면 접어서, 꺼짐이면 펼쳐서 그린다).
-    pub vibe_on: bool,
+    /// 모든 하위 에이전트가 함께 쓰는 Vibe. 메인 대화의 모드와 따로다.
+    pub vibe: VibeMode,
+    pub fold_progress_groups: bool,
 }
 
 /// One page this session published as a claude.ai Artifact, listed under the
@@ -1063,7 +1064,7 @@ pub struct Renderer {
     expanded_tools: HashSet<u64>,
     /// 본문에 띄운 하위 에이전트 기록을 감싼 줄과, 그 줄을 만든 id·제목·판·폭·펼친 도구 수.
     subagent_view_lines: Option<Vec<PaintLine>>,
-    subagent_view_key: Option<(String, String, u64, u16, usize, bool)>,
+    subagent_view_key: Option<(String, String, u64, u16, usize, VibeMode, bool)>,
     response_collapse: Option<(u64, f32)>,
     fold_progress_groups: bool,
     /// Wrapped transcript rows owned by folded progress records. Double-click
@@ -4006,7 +4007,8 @@ impl Renderer {
                 view.revision,
                 width,
                 self.expanded_tools.len(),
-                view.vibe_on,
+                view.vibe,
+                view.fold_progress_groups,
             )
         });
         if key.as_ref().map(|key| &key.0) != self.subagent_view_key.as_ref().map(|key| &key.0) {
@@ -4020,13 +4022,18 @@ impl Renderer {
         if key == self.subagent_view_key {
             return;
         }
-        // 하위 에이전트 보기는 슈퍼 바이브가 없어 진행 중인 도구 줄을 숨기지 않는다.
-        let main_modes = (self.shell_display_mode, self.diff_display_mode);
-        (self.shell_display_mode, self.diff_display_mode) = if view.is_some_and(|view| view.vibe_on) {
-            (ShellDisplayMode::Collapse, DiffDisplayMode::Collapse)
-        } else {
-            (ShellDisplayMode::Expand, DiffDisplayMode::Expand)
+        // 아래 줄 생성은 메인 대화의 모드와 기록을 읽으므로 그리는 동안만 이 보기의 것으로 바꾼다.
+        let main_modes = (self.shell_display_mode, self.diff_display_mode, self.fold_progress_groups);
+        (self.shell_display_mode, self.diff_display_mode) = match view.map(|view| view.vibe) {
+            Some(VibeMode::SuperVibe) => (ShellDisplayMode::Hide, DiffDisplayMode::Hide),
+            Some(VibeMode::Vibe) => (ShellDisplayMode::Collapse, DiffDisplayMode::Collapse),
+            Some(VibeMode::Normal) | None => (ShellDisplayMode::Expand, DiffDisplayMode::Expand),
         };
+        self.fold_progress_groups = view.is_some_and(|view| view.fold_progress_groups);
+        // 접은 진행 묶음은 `history`에서 제 프롬프트를 찾아 그 카드에 붙는다.
+        let main_history = view
+            .filter(|view| view.fold_progress_groups)
+            .map(|view| std::mem::replace(&mut self.history, view.blocks.to_vec()));
         self.subagent_view_lines = view.map(|view| {
             // 웰컴 UI의 `DEVEZ VIBE` 자리에 이름·설명을 두고, `What's New`가 서는 줄부터
             // 프롬프트가 시작되도록 경로 줄과 빈 줄 몫을 그대로 비운다.
@@ -4039,7 +4046,11 @@ impl Renderer {
             let header_rows = lines.len();
             // 계획(Updated Plan)은 메인 대화에서만 보인다.
             for block in visible_transcript_blocks(
-                view.blocks.iter().filter(|block| !matches!(block.kind, BlockKind::Plan)),
+                view.blocks.iter().filter(|block| match block.kind {
+                    BlockKind::Plan => false,
+                    BlockKind::Reasoning => view.vibe != VibeMode::SuperVibe,
+                    _ => true,
+                }),
                 self.shell_display_mode,
                 self.diff_display_mode,
             ) {
@@ -4056,7 +4067,10 @@ impl Renderer {
             }
             lines
         });
-        (self.shell_display_mode, self.diff_display_mode) = main_modes;
+        (self.shell_display_mode, self.diff_display_mode, self.fold_progress_groups) = main_modes;
+        if let Some(history) = main_history {
+            self.history = history;
+        }
         self.subagent_view_key = key;
     }
 
@@ -6876,6 +6890,8 @@ fn compose_screen(
 }
 
 const RESPONSE_BULLET_PREFIX: &str = "• ";
+/// 긴 답변 끝의 결론 줄 앞에 붙는 막대.
+const CONCLUSION_PREFIX: &str = "  ▌ ";
 
 fn visible_response_bullet_row(
     wrapped: &[PaintLine],
@@ -8274,6 +8290,11 @@ fn selectable_content_columns(line: &PaintLine) -> Option<Range<usize>> {
         let start = UnicodeWidthStr::width(line.prefix.as_str());
         return Some(start..content.end.max(start));
     }
+    // 결론 막대는 장식이라 복사하지 않는다.
+    if line.prefix == CONCLUSION_PREFIX && line.prefix_tone == Tone::Accent {
+        let start = UnicodeWidthStr::width(CONCLUSION_PREFIX);
+        return Some(start..content.end.max(start));
+    }
     let columns = composer_content_columns(line).or_else(|| {
         let boxed_code =
             line.prefix.ends_with("│ ") && line.tail.last().is_some_and(|span| span.text == "│");
@@ -8509,13 +8530,41 @@ fn stable_streaming_markdown_body(body: &str) -> String {
     let content_end = body.trim_end_matches(['\r', '\n']).len();
     let line_start = body[..content_end].rfind('\n').map_or(0, |index| index + 1);
     let marker = body[line_start..content_end].trim_start();
-    let unfinished_at_physical_end =
-        content_end == body.len() && unfinished_marker_only(marker.trim_end());
+    let unfinished_at_physical_end = content_end == body.len()
+        && (unfinished_marker_only(marker.trim_end()) || unfinished_conclusion_label(marker));
     if unfinished_at_physical_end || marker.starts_with("```") {
         body[..line_start].to_owned()
     } else {
         body.to_owned()
     }
+}
+
+/// 결론 줄의 머리말(`> **결론:**`)과 그 뒤의 글. 일반 마크다운 화면(휴대폰, `/copy`)에서도
+/// 굵은 머리말의 인용으로 읽히는 문법이고, `prompts/agents/builder.md`가 이 형식을 쓰게 한다.
+fn conclusion_quote(line: &str) -> Option<(&'static str, &str)> {
+    let quote = line.strip_prefix('>')?.trim_start().strip_prefix("**")?;
+    CONCLUSION_LABELS.into_iter().find_map(|label| {
+        let rest = quote.strip_prefix(label)?;
+        let text = rest
+            .strip_prefix(":**")
+            .or_else(|| rest.strip_prefix("**:"))
+            .or_else(|| (rest.trim_end() == "**").then_some(""))?;
+        Some((label, text.trim()))
+    })
+}
+
+const CONCLUSION_LABELS: [&str; 2] = ["결론", "Conclusion"];
+
+/// 머리말이 다 오기 전의 줄은 일반 인용으로 보였다가 막대로 바뀌므로 그동안 그리지 않는다.
+fn unfinished_conclusion_label(marker: &str) -> bool {
+    let Some(quote) = marker.strip_prefix('>').map(str::trim_start) else {
+        return false;
+    };
+    !quote.is_empty()
+        && conclusion_quote(marker).is_none()
+        && CONCLUSION_LABELS
+            .into_iter()
+            .any(|label| format!("**{label}:**").starts_with(quote) || format!("**{label}**").starts_with(quote))
 }
 
 /// 표식만 도착하고 읽을 내용은 아직 없는 줄. 표식은 완성되는 순간 불릿·제목 모양으로
@@ -13051,12 +13100,12 @@ fn block_lines_with_mode_at(
             None => raw_lines.clear(),
         }
     }
+    let is_streaming_line = |index: usize| {
+        streaming && conversational && index + 1 == raw_lines.len() && !body.ends_with(['\r', '\n'])
+    };
     let mut line_index = 0;
     while let Some(raw_line) = raw_lines.get(line_index).copied() {
-        let streaming_line = streaming
-            && conversational
-            && line_index + 1 == raw_lines.len()
-            && !body.ends_with(['\r', '\n']);
+        let streaming_line = is_streaming_line(line_index);
         let trimmed = raw_line.trim_start();
         if let Some(language) = trimmed.strip_prefix("```") {
             if code {
@@ -13196,6 +13245,46 @@ fn block_lines_with_mode_at(
                 streaming_line,
                 expand_circled,
             ));
+        } else if let Some((label, text)) = conclusion_quote(trimmed).filter(|_| conversational) {
+            // 말풍선 배치에는 응답 점이 없으므로 첫 줄에도 막대를 그린다.
+            first_content &= !chat_layout;
+            let (prefix, prefix_tone) =
+                body_prefix(&mut first_content, marker, tone, CONCLUSION_PREFIX, Tone::Accent);
+            lines.extend(wrapped_line(
+                &prefix,
+                prefix_tone,
+                label,
+                Tone::Accent,
+                true,
+                conversational_width,
+            ));
+            let mut text = text;
+            loop {
+                if !text.is_empty() {
+                    let mut rows = markdown_line(
+                        CONCLUSION_PREFIX,
+                        Tone::Accent,
+                        text,
+                        content_tone,
+                        false,
+                        conversational_width,
+                        is_streaming_line(line_index),
+                        expand_circled,
+                    );
+                    for row in &mut rows {
+                        row.prefix = CONCLUSION_PREFIX.to_owned();
+                    }
+                    lines.extend(rows);
+                }
+                let Some(next) = raw_lines
+                    .get(line_index + 1)
+                    .and_then(|line| line.trim_start().strip_prefix('>'))
+                else {
+                    break;
+                };
+                text = next.trim();
+                line_index += 1;
+            }
         } else if let Some(quote) = trimmed.strip_prefix("> ") {
             let (prefix, prefix_tone) =
                 body_prefix(&mut first_content, marker, tone, "  │ ", Tone::Muted);
@@ -20287,6 +20376,50 @@ mod tests {
     }
 
     #[test]
+    fn a_conclusion_quote_is_drawn_as_an_accent_bar() {
+        // `block_lines`는 말풍선 배치로 되돌리므로 두 배치를 보려면 직접 부른다.
+        for chat in [false, true] {
+            set_chat_layout(chat);
+            let only = Block::new(BlockKind::Assistant, "Claude", "> **결론:** 내용");
+            let only = block_lines_with_expansion(&only, 30, false);
+            let title = only.iter().find(|line| line.text == "결론").expect("결론 제목");
+            assert_eq!(title.prefix, if chat { CONCLUSION_PREFIX } else { RESPONSE_BULLET_PREFIX });
+            for source in [
+                "자세한 설명\n\n> **결론:** 원인은 **빈 이름** 검사 누락이고 저장 경로를 함께 고쳤습니다.",
+                "자세한 설명\n\n> **결론**\n>\n> 원인은 **빈 이름** 검사 누락이고 저장 경로를 함께 고쳤습니다.",
+            ] {
+                let lines = block_lines_with_expansion(&Block::new(BlockKind::Assistant, "Claude", source), 30, false);
+                let bar = lines
+                    .iter()
+                    .filter(|line| line.prefix == CONCLUSION_PREFIX)
+                    .collect::<Vec<_>>();
+                assert!(bar.len() >= 3, "접힌 줄에도 막대가 이어져야 한다: {source}");
+                assert_eq!((bar[0].text.as_str(), bar[0].tone, bar[0].bold), ("결론", Tone::Accent, true));
+                assert!(bar.iter().all(|line| line.prefix_tone == Tone::Accent));
+                assert!(bar[1..].iter().all(|line| line.tone != Tone::Muted));
+                assert!(lines.iter().all(|line| !painted(line).contains(['*', '>'])));
+                assert_eq!(selectable_content_columns(bar[1]).map(|columns| columns.start), Some(4));
+            }
+            for source in ["앞\n> 결론만 인용한 글", "앞\n> **결론**은 다음과 같다"] {
+                let lines = block_lines_with_expansion(&Block::new(BlockKind::Assistant, "Claude", source), 60, false);
+                assert!(lines.iter().all(|line| line.prefix != CONCLUSION_PREFIX), "{source}");
+            }
+        }
+        set_chat_layout(true);
+    }
+
+    #[test]
+    fn a_streaming_conclusion_waits_for_its_whole_label() {
+        for label in ["> **결", "> **결론", "> **결론:", "> **결론:*", "> **Conclu"] {
+            assert_eq!(stable_streaming_markdown_body(&format!("설명\n\n{label}")), "설명\n\n", "{label}");
+        }
+        for shown in ["> **결론:**", "> **결론:** 원인", "> **결과", "> 인용"] {
+            let body = format!("설명\n\n{shown}");
+            assert_eq!(stable_streaming_markdown_body(&body), body);
+        }
+    }
+
+    #[test]
     fn powershell_code_block_renders_without_a_frame() {
         let lines = block_lines(
             &Block::new(
@@ -22048,7 +22181,8 @@ mod tests {
                 blocks: &blocks,
                 name: "explore",
                 description: "Find auth code",
-                vibe_on: false,
+                vibe: VibeMode::Normal,
+                fold_progress_groups: false,
             }),
             80,
         );
@@ -22081,26 +22215,61 @@ mod tests {
         assert!(lines[news_row..] == renderer.history_block_lines(&blocks[0], 80)[..]);
     }
 
-    /// 메인 대화가 슈퍼 바이브여도 하위 에이전트 보기는 자기 Vibe(켜짐/꺼짐)로 그리고 도구 줄을 숨기지 않는다.
+    /// 하위 에이전트 보기는 메인 대화의 모드와 관계없이 자기 Vibe로 그리고, 메인의 모드와 기록은 그대로 둔다.
     #[test]
     fn the_subagent_view_follows_its_own_vibe() {
         let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
         renderer.shell_display_mode = ShellDisplayMode::Hide;
         renderer.diff_display_mode = DiffDisplayMode::Hide;
         let (_, shell) = expanding_shell_replacement();
-        let blocks = [Block::new(BlockKind::Tool, "Agent", "ok"), shell];
-        let mut paint = |vibe_on| {
+        renderer.fold_progress_groups = true;
+        renderer.history = vec![Block::new(BlockKind::User, "claude:claude-opus-5-5", "main prompt")];
+        let progress = Block::progress_group(vec![Block::new(BlockKind::Assistant, "Claude", "progress note")]);
+        let progress_id = progress.id();
+        let blocks = [
+            Block::new(BlockKind::User, "claude:claude-opus-5-5", "Find auth code"),
+            Block::new(BlockKind::Reasoning, THINKING_TITLE, "a thought"),
+            progress,
+            Block::new(BlockKind::Tool, "Agent", "ok"),
+            shell,
+            Block::new(BlockKind::FileChange, "Update(src/a.rs)", "Added 1 line"),
+            Block::new(BlockKind::Assistant, "Claude", "final answer"),
+        ];
+        let paint = |renderer: &mut Renderer, vibe| {
             renderer.update_subagent_view(
-                Some(&SubagentTranscript { id: "toolu_1", revision: 1, blocks: &blocks, name: "explore", description: "", vibe_on }),
+                Some(&SubagentTranscript {
+                    id: "toolu_1", revision: 1, blocks: &blocks, name: "explore", description: "", vibe,
+                    fold_progress_groups: vibe == VibeMode::SuperVibe,
+                }),
                 80,
             );
             renderer.subagent_view_lines.clone().expect("body lines").iter().map(painted).collect::<Vec<_>>()
         };
-        let off = paint(false);
-        let on = paint(true);
-        assert!(off.iter().chain(&on).any(|line| line.contains("Agent")));
-        assert!(off.iter().any(|line| line.contains("output one")));
-        assert!(on.iter().any(|line| line.contains("▸ Shell")) && !on.iter().any(|line| line.contains("output one")));
+        let has = |lines: &[String], text: &str| lines.iter().any(|line| line.contains(text));
+        let off = paint(&mut renderer, VibeMode::Normal);
+        let on = paint(&mut renderer, VibeMode::Vibe);
+        for text in ["Agent", "a thought", "progress note", "final answer"] {
+            assert!(has(&off, text) && has(&on, text), "{text}");
+        }
+        assert!(has(&off, "output one"));
+        assert!(has(&on, "▸ Shell") && !has(&on, "output one"));
+
+        let super_vibe = paint(&mut renderer, VibeMode::SuperVibe);
+        assert!(has(&super_vibe, "Find auth code") && has(&super_vibe, "final answer"));
+        for text in ["Agent", "Shell", "a.rs", "a thought", "progress note", "main prompt"] {
+            assert!(!has(&super_vibe, text), "{text}");
+        }
+        let lines = renderer.subagent_view_lines.as_ref().unwrap();
+        assert!(
+            lines.iter().filter_map(|line| line.pick.as_ref()).any(|picks| {
+                picks.0.iter().any(|(_, _, pick)| *pick == Pick::History(progress_id))
+            }),
+            "프롬프트 카드에서 접은 진행 글을 다시 펼칠 수 있어야 한다"
+        );
+        assert!(renderer.toggle_tool(progress_id));
+        assert!(has(&paint(&mut renderer, VibeMode::SuperVibe), "progress note"));
+
+        assert!(renderer.fold_progress_groups && renderer.history.len() == 1);
         assert!(renderer.shell_display_mode == ShellDisplayMode::Hide);
         assert!(renderer.diff_display_mode == DiffDisplayMode::Hide);
     }
@@ -22544,7 +22713,7 @@ mod tests {
         };
 
         renderer.update_subagent_view(
-            Some(&SubagentTranscript { id: "toolu_1", revision: 1, blocks: &blocks, name: "explore", description: "Find auth code", vibe_on: false }),
+            Some(&SubagentTranscript { id: "toolu_1", revision: 1, blocks: &blocks, name: "explore", description: "Find auth code", vibe: VibeMode::Normal, fold_progress_groups: false }),
             60,
         );
         assert_eq!(renderer.scroll_back, 0);
@@ -22555,7 +22724,7 @@ mod tests {
         );
 
         renderer.update_subagent_view(
-            Some(&SubagentTranscript { id: "toolu_1", revision: 1, blocks: &[], name: "explore", description: "Find auth code", vibe_on: false }),
+            Some(&SubagentTranscript { id: "toolu_1", revision: 1, blocks: &[], name: "explore", description: "Find auth code", vibe: VibeMode::Normal, fold_progress_groups: false }),
             60,
         );
         assert!(shown(&renderer));

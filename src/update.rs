@@ -23,12 +23,14 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "사소한 오류를 수정했습니다.",
+    "Builder의 긴 답변 끝에 핵심만 담은 결론을 색 막대로 강조해 보여 줍니다.",
+    "하위 에이전트 화면에서도 Super Vibe를 쓸 수 있고, 선택한 모드는 메인 대화와 따로 저장됩니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Fixed minor bugs.",
+    "Long Builder answers now end with a short conclusion highlighted by a colored bar.",
+    "Super Vibe now works in the subagent view, and its mode is saved separately from the main conversation.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

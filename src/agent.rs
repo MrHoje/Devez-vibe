@@ -497,6 +497,17 @@ mod tests {
         ] {
             assert!(builder.contains(requirement), "missing Builder rule: {requirement}");
         }
+        // renderer.rs의 `conclusion_quote`가 알아보는 형식이다. 결론 줄은 Builder만 쓴다.
+        let labels = ["`> **Conclusion:** text`", "`> **결론:** text`"];
+        assert!(labels.iter().all(|label| builder.contains(label)));
+        for mode in choices().into_iter().filter(|mode| *mode != AgentMode::Standard) {
+            let block = mode.render_turn_block();
+            let bodies = mode.guides().iter().map(|guide| guide.body).chain([block.as_str()]).collect::<Vec<_>>();
+            assert!(bodies.iter().all(|body| labels.iter().all(|label| !body.contains(label))), "{}", mode.id());
+        }
+        for shared in [crate::DEVEZ_INSTRUCTIONS, crate::CLAUDE_DEVEZ_INSTRUCTIONS, crate::KOREAN_RESPONSE_RULES] {
+            assert!(!shared.contains("Conclusion:") && !shared.contains("결론:"));
+        }
         for removed_cap in ["불릿 두세 개", "두 문장을 넘기지", "수정이 셋을 넘으면"] {
             assert!(!builder.contains(removed_cap));
         }

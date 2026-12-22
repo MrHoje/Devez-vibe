@@ -4453,8 +4453,8 @@ pub struct AppState {
     side_panel_subagents_expanded: bool,
     /// 본문에 띄운 하위 에이전트 행 id. None이면 메인 대화를 본다.
     viewing_subagent: Option<String>,
-    /// 모든 하위 에이전트 보기가 함께 쓰는 Vibe 켜짐/꺼짐. 저장한 적 없으면 None이다.
-    subagent_vibe_on: Option<bool>,
+    /// 모든 하위 에이전트 보기가 함께 쓰는 Vibe. 저장한 적 없으면 None이다.
+    subagent_vibe: Option<VibeMode>,
     /// 목록에서 빠진 에이전트 줄과 빠진 시각. 순정처럼 30초 더 보여 주고,
     /// 본문에 띄운 줄은 보는 동안 남긴다.
     finished_subagents: Vec<(SubagentView, Instant)>,
@@ -4800,7 +4800,7 @@ impl AppState {
             side_panel_prompts_expanded: true,
             side_panel_subagents_expanded: true,
             viewing_subagent: None,
-            subagent_vibe_on: read_vibe_setting(SUBAGENT_VIBE_KEY).map(|value| value == "true"),
+            subagent_vibe: read_vibe_setting(SUBAGENT_VIBE_KEY).map(|value| subagent_vibe_from_config(&value)),
             finished_subagents: Vec::new(),
             task_output: None,
             task_output_requested_at: None,
@@ -8845,7 +8845,9 @@ impl AppState {
                     blocks: &self.subagent_view_blocks,
                     name,
                     description,
-                    vibe_on: self.subagent_vibe_mode() == VibeMode::Vibe,
+                    vibe: self.subagent_vibe_mode(),
+                    fold_progress_groups: self.subagent_vibe_mode() == VibeMode::SuperVibe
+                        && self.response_display_mode == ResponseDisplayMode::Completed,
                 }
             }),
             artifacts: self
@@ -17208,21 +17210,22 @@ impl AppState {
         self.viewing_subagent.is_some()
     }
 
-    /// 하위 에이전트 보기에는 켜짐/꺼짐만 있다. 저장한 적 없으면 메인이 꺼짐일 때만 꺼짐이다.
+    /// 저장한 적 없으면 메인이 꺼짐일 때만 꺼짐이고, 그 밖에는 켜짐이다.
     fn subagent_vibe_mode(&self) -> VibeMode {
-        if self.subagent_vibe_on.unwrap_or(self.vibe_mode != VibeMode::Normal) {
-            VibeMode::Vibe
-        } else {
-            VibeMode::Normal
-        }
+        self.subagent_vibe.unwrap_or(match self.vibe_mode {
+            VibeMode::Normal => VibeMode::Normal,
+            VibeMode::Vibe | VibeMode::SuperVibe => VibeMode::Vibe,
+        })
     }
 
-    /// 메인과 따로, 모든 하위 에이전트가 함께 쓰는 Vibe를 뒤집어 저장한다.
-    pub fn toggle_subagent_vibe_mode(&mut self) {
-        let on = self.subagent_vibe_mode() == VibeMode::Normal;
-        self.subagent_vibe_on = Some(on);
+    /// 메인과 따로, 모든 하위 에이전트가 함께 쓰는 Vibe를 다음 단계로 넘겨 저장한다.
+    pub fn cycle_subagent_vibe_mode(&mut self) {
+        let mode = self.subagent_vibe_mode().next();
+        self.subagent_vibe = Some(mode);
+        // 슈퍼 바이브는 기록을 블록으로 바꿀 때 일부 항목을 빼므로 전체 기록을 다시 받는다.
+        self.watched_subagent = None;
         if !cfg!(test)
-            && let Err(error) = write_vibe_config_value(SUBAGENT_VIBE_KEY, &on.to_string())
+            && let Err(error) = write_vibe_config_value(SUBAGENT_VIBE_KEY, mode.config_value())
         {
             self.push_notice(BlockKind::Warning, "Failed to save Vibe display setting", error.to_string());
         }
@@ -18193,6 +18196,7 @@ impl AppState {
         self.subagent_turn_ends.truncate(prefix);
         let keep_blocks = self.subagent_turn_ends.last().copied().unwrap_or(0);
         self.subagent_view_blocks.truncate(keep_blocks);
+        let super_vibe = self.subagent_vibe_mode() == VibeMode::SuperVibe;
         let mut previous = self.subagent_last_items.take();
         for (index, turn) in turns.iter().enumerate() {
             let items = turn.get("items").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
@@ -18204,7 +18208,14 @@ impl AppState {
             } else {
                 None
             };
-            self.subagent_view_blocks.extend(merged_turn_blocks(&self.cwd, turn, restored.as_deref().unwrap_or(items), None));
+            let all = restored.as_deref().unwrap_or(items);
+            let blocks = if super_vibe {
+                let kept = all.iter().filter(|item| !is_unread_edit_refusal(item)).cloned().collect::<Vec<_>>();
+                merged_turn_blocks(&self.cwd, turn, &kept, None)
+            } else {
+                merged_turn_blocks(&self.cwd, turn, all, None)
+            };
+            self.subagent_view_blocks.extend(blocks);
             self.subagent_turn_ends.push(self.subagent_view_blocks.len());
             if keep.is_some() && index + 1 == turns.len() && let Some(id) = turn["id"].as_str() {
                 self.subagent_last_items = Some((id.to_owned(), restored.unwrap_or_else(|| items.to_vec())));
@@ -21966,6 +21977,16 @@ fn read_vibe_config_value(key: &str) -> Option<String> {
 
 pub(crate) const PROMPT_SUGGESTIONS_KEY: &str = "prompt_suggestions";
 const SUBAGENT_VIBE_KEY: &str = "subagent_vibe";
+
+/// 1.11.103까지는 켜짐/꺼짐만 있어 `true`/`false`로 저장했다.
+fn subagent_vibe_from_config(value: &str) -> VibeMode {
+    match value {
+        "super_vibe" => VibeMode::SuperVibe,
+        "vibe" | "true" => VibeMode::Vibe,
+        _ => VibeMode::Normal,
+    }
+}
+
 pub(crate) const CLAUDE_API_KEY_KEY: &str = "claude_api_key";
 pub(crate) const CLAUDE_API_SERVING_KEY: &str = "claude_api_serving";
 
@@ -31382,27 +31403,64 @@ mod tests {
         assert_eq!(state.composer_mode().label, "Full access");
     }
 
-    /// 하위 에이전트 보기는 메인의 슈퍼 바이브를 켜짐으로 보이고, 켜짐/꺼짐만 오가며 메인과 따로 남는다.
+    /// 하위 에이전트 보기도 메인처럼 세 단계를 돌고, 서로의 모드를 바꾸지 않는다.
     #[test]
-    fn the_subagent_vibe_toggles_on_and_off_apart_from_the_main_mode() {
+    fn the_subagent_vibe_cycles_apart_from_the_main_mode() {
         let mut state = test_state();
         state.apply_vibe_mode(VibeMode::Normal);
         state.viewing_subagent = Some("child".to_owned());
         assert_eq!(state.composer_mode().vibe_mode, "Vibe: Off");
         state.apply_vibe_mode(VibeMode::SuperVibe);
         assert_eq!(state.composer_mode().vibe_mode, "Vibe: On");
-
-        state.toggle_subagent_vibe_mode();
-        assert_eq!(state.composer_mode().vibe_mode, "Vibe: Off");
-        state.viewing_subagent = Some("other".to_owned());
-        assert_eq!(state.composer_mode().vibe_mode, "Vibe: Off");
-        state.toggle_subagent_vibe_mode();
-        assert_eq!(state.composer_mode().vibe_mode, "Vibe: On");
         state.apply_vibe_mode(VibeMode::Normal);
-        assert_eq!(state.composer_mode().vibe_mode, "Vibe: On");
+
+        for expected in ["Vibe: On", "Vibe: Super Vibe", "Vibe: Off", "Vibe: On", "Vibe: Super Vibe"] {
+            state.cycle_subagent_vibe_mode();
+            assert_eq!(state.composer_mode().vibe_mode, expected);
+            assert_eq!(state.vibe_mode(), VibeMode::Normal);
+        }
+        state.viewing_subagent = Some("other".to_owned());
+        assert_eq!(state.composer_mode().vibe_mode, "Vibe: Super Vibe");
+        assert!(state.view().subagent_view.unwrap().fold_progress_groups);
+        assert!(!state.view().fold_progress_groups);
+        state.apply_vibe_mode(VibeMode::Vibe);
+        assert_eq!(state.composer_mode().vibe_mode, "Vibe: Super Vibe");
 
         state.viewing_subagent = None;
-        assert_eq!(state.composer_mode().vibe_mode, "Vibe: Off");
+        assert_eq!(state.composer_mode().vibe_mode, "Vibe: On");
+    }
+
+    #[test]
+    fn the_saved_subagent_vibe_reads_both_the_old_and_new_values() {
+        for mode in VibeMode::PICKER_CHOICES {
+            assert_eq!(subagent_vibe_from_config(mode.config_value()), mode);
+        }
+        assert_eq!(subagent_vibe_from_config("true"), VibeMode::Vibe);
+        assert_eq!(subagent_vibe_from_config("false"), VibeMode::Normal);
+    }
+
+    #[test]
+    fn subagent_super_vibe_drops_unread_edit_refusals_and_refetches_the_history() {
+        let mut state = state_with_a_running_subagent();
+        state.view_subagent(Some("toolu_1".to_owned()));
+        state.take_subagent_watch_change();
+        let history = json!({ "id": "toolu_1", "turns": [{ "id": "t1", "items": [
+            { "type": "fileChange", "id": "e1", "status": "failed", "result": "File has not been read yet. Read it first before writing to it.",
+              "changes": [{ "path": "cwd/a.rs", "kind": { "type": "update" }, "diff": "" }] },
+            { "type": "agentMessage", "id": "a1", "text": "done" },
+        ] }] });
+        let warned = |state: &AppState| {
+            state.subagent_view_blocks.iter().any(|block| matches!(block.kind, BlockKind::Warning))
+        };
+        state.handle_notification("turn/subagent/history", &history);
+        assert!(warned(&state));
+
+        while state.subagent_vibe_mode() != VibeMode::SuperVibe {
+            state.cycle_subagent_vibe_mode();
+        }
+        assert_eq!(state.take_subagent_watch_change(), Some(Some("toolu_1".to_owned())));
+        state.handle_notification("turn/subagent/history", &history);
+        assert!(!warned(&state) && state.subagent_view_blocks.iter().any(|block| block.body == "done"));
     }
 
     #[test]
