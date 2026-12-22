@@ -316,30 +316,16 @@ impl BackendServer {
 
     pub async fn request(&self, method: &str, mut params: Value) -> Result<Value> {
         match method {
-            "model/list" => {
-                let mut response = if let Some(codex) = self.codex.as_ref() {
-                    codex.request(method, params).await?
-                } else {
-                    empty_list_response()
-                };
-                if let Some(open_code) = &self.open_code
-                    && let Ok(catalog) = open_code.model_catalog(&self.cwd).await
-                    && let (Some(target), Some(extra)) = (
-                        response.get_mut("data").and_then(Value::as_array_mut),
-                        catalog.get("data").and_then(Value::as_array),
-                    )
-                {
-                    target.extend(extra.iter().cloned());
-                }
-                let claude_catalog = self.claude_model_catalog().await;
-                if let (Some(target), Some(extra)) = (
-                    response.get_mut("data").and_then(Value::as_array_mut),
-                    claude_catalog.get("data").and_then(Value::as_array),
-                ) {
-                    target.extend(extra.iter().cloned());
-                }
-                Ok(response)
-            }
+            "model/list" => combined_model_catalog(
+                async {
+                    match &self.codex {
+                        Some(codex) => codex.request(method, params).await,
+                        None => Ok(empty_list_response()),
+                    }
+                },
+                async { self.open_code.as_ref()?.model_catalog(&self.cwd).await.ok() },
+                self.claude_model_catalog(),
+            ).await,
             "thread/list" => Ok(self.finish_session_list(self.fetch_session_list(params).await?)),
             "thread/start" => {
                 let model = params.get("model").and_then(Value::as_str);
@@ -2242,6 +2228,27 @@ fn empty_list_response() -> Value {
     json!({ "data": [], "nextCursor": null })
 }
 
+async fn combined_model_catalog(
+    codex: impl Future<Output = Result<Value>>,
+    open_code: impl Future<Output = Option<Value>>,
+    claude: impl Future<Output = Value>,
+) -> Result<Value> {
+    // 응답 순서에 따라 기본 모델이 달라지지 않도록 조회만 겹치고 기존 순서로 합친다.
+    let (mut catalog, (open_code, claude)) = tokio::try_join!(
+        biased;
+        codex,
+        async { Ok(tokio::join!(open_code, claude)) },
+    )?;
+    if let Some(target) = catalog.get_mut("data").and_then(Value::as_array_mut) {
+        for mut source in open_code.into_iter().chain([claude]) {
+            if let Some(models) = source.get_mut("data").and_then(Value::as_array_mut) {
+                target.append(models);
+            }
+        }
+    }
+    Ok(catalog)
+}
+
 fn store_timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3239,6 +3246,37 @@ mod tests {
         assert_eq!(server.request("task/output", params.clone()).await.unwrap(), json!({}));
         assert!(server.request("task/stop", params).await.is_err());
         server.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_catalogs_overlap_without_changing_priority_or_error_handling() {
+        let start = tokio::time::Instant::now();
+        let catalog = combined_model_catalog(
+            async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Ok(json!({"data": ["codex"], "nextCursor": "more"}))
+            },
+            async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Some(json!({"data": ["open"]}))
+            },
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                json!({"data": ["claude"]})
+            },
+        ).await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert_eq!(catalog, json!({"data": ["codex", "open", "claude"], "nextCursor": "more"}));
+        let catalog = combined_model_catalog(
+            async { Ok(empty_list_response()) }, async { None }, async { json!({"data": ["only"]}) },
+        ).await.unwrap();
+        assert_eq!(catalog["data"], json!(["only"]));
+        let failure = combined_model_catalog(
+            async { anyhow::bail!("목록 조회 실패") },
+            async { panic!("실패 후 추가 조회") },
+            async { panic!("실패 후 추가 조회") },
+        ).await.unwrap_err();
+        assert_eq!(failure.to_string(), "목록 조회 실패");
     }
 
     #[tokio::test]

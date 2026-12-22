@@ -279,21 +279,27 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
     let fallback_to_claude = should_fallback_to_claude(server.has_codex(), requested_model);
     let mut codex_login_needed = false;
     let mut codex_account_error = None;
+    let mut startup_catalog = None;
     let (account, prefer_open_code) = if requested_claude || default_to_claude || fallback_to_claude
     {
         ("Claude subscription".to_owned(), false)
     } else if requested_open_code {
         ("OpenCode".to_owned(), false)
     } else {
-        // The account probe waits on ChatGPT workspace routing, which can time out
-        // for a moment; one retry rides out most of those blips.
-        let account = match ensure_account(server).await {
-            Err(_) => {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                ensure_account(server).await
-            }
-            done => done,
-        };
+        // 계정 확인은 토큰을 갱신하지 않는다. 조회 대상이 이미 정해진 목록만 함께 읽는다.
+        let (account, catalog) = tokio::join!(
+            startup_account(server),
+            async {
+                if is_resuming {
+                    Some(resume_models(server).await)
+                } else if requested_codex && server.has_codex() && !server.has_open_code() {
+                    Some(server.codex_model_catalog().await)
+                } else {
+                    None
+                }
+            },
+        );
+        startup_catalog = catalog;
         match account {
             Ok(Some(account)) => (account, false),
             // A missing or expired sign-in opens the session anyway, as Claude does,
@@ -320,8 +326,10 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
                 && cli.effort.as_deref().is_none_or(|effort| model.supports_effort(effort)))
         }));
     let confirming_claude = preview.is_some();
-    let mut models = if is_resuming || prefer_open_code {
-        parse_models(&server.request("model/list", json!({ "includeHidden": false, "limit": 100 })).await?)
+    let mut models = if let Some(catalog) = startup_catalog {
+        parse_models(&catalog?)
+    } else if is_resuming || prefer_open_code {
+        parse_models(&resume_models(server).await?)
     } else if requested_codex && server.has_codex() {
         parse_models(&server.codex_model_catalog().await?)
     } else if requested_open_code {
@@ -8226,6 +8234,21 @@ fn apply_claude_account_metadata(state: &mut AppState, response: &Value) {
 
 /// The Codex account label, or `None` when Codex needs a sign-in — never signed
 /// in, or a login that expired and could not be refreshed.
+async fn resume_models(server: &BackendServer) -> Result<Value> {
+    server.request("model/list", json!({ "includeHidden": false, "limit": 100 })).await
+}
+
+async fn startup_account(server: &BackendServer) -> Result<Option<String>> {
+    // 일시적인 워크스페이스 연결 실패는 한 번만 다시 확인한다.
+    match ensure_account(server).await {
+        Err(_) => {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            ensure_account(server).await
+        }
+        done => done,
+    }
+}
+
 async fn ensure_account(server: &BackendServer) -> Result<Option<String>> {
     let response = server
         .request("account/read", json!({ "refreshToken": false }))
