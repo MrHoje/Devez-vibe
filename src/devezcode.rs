@@ -51,6 +51,7 @@ const CHAT_LIVE_INTERVAL: Duration = Duration::from_millis(250);
 const PHONE_COMMANDS: [&str; 8] = [
     "/provider", "/model", "/effort", "/ultracode", "/vibemode", "/agent", "/stop-task", "/scroll-row",
 ];
+pub const PREPARE_TURN: &str = "/prepare-turn";
 
 static REPORTER: Mutex<Option<Reporter>> = Mutex::new(None);
 
@@ -70,6 +71,8 @@ struct Reporter {
 /// 화면에 넘긴 블록은 상태에 남지 않으므로 휴대폰 대화 보기용으로 여기 모은다.
 #[derive(Default)]
 struct Chat {
+    prepare_id: u32,
+    offers_preparation: bool,
     items: Vec<(u64, Value)>,
     live: Vec<Value>,
     question: Option<Value>,
@@ -220,6 +223,12 @@ pub fn publish_chat(
 pub fn take_command() -> Option<String> {
     let mut slot = REPORTER.lock().unwrap_or_else(PoisonError::into_inner);
     slot.as_mut()?.take_command()
+}
+
+/// 첫 모델 목록을 기다리는 동안에는 일반 명령을 대기열에 남긴다.
+pub fn take_preparation() -> bool {
+    let mut slot = REPORTER.lock().unwrap_or_else(PoisonError::into_inner);
+    slot.as_mut().is_some_and(Reporter::take_preparation)
 }
 
 pub fn command_pending() -> bool {
@@ -407,6 +416,14 @@ impl Reporter {
         let question = state.mobile_question();
         let busy = state.host_busy();
         let settings = state.mobile_settings();
+        let offers_preparation = state.can_prepare_mobile_turn();
+        // 같은 프로세스에서 새 대화를 열거나 모델을 바꾸면 이전 화면의 신호는 만료된다.
+        if offers_preparation && (!self.chat.offers_preparation
+            || self.chat.settings["model"] != settings["model"]
+            || self.chat.settings["effort"] != settings["effort"])
+        {
+            self.chat.prepare_id = self.chat.prepare_id.wrapping_add(1).max(1);
+        }
         let subagents = state.mobile_subagents();
         self.chat.items.retain(|(id, _)| !discarded.contains(id));
         for block in committed {
@@ -423,12 +440,14 @@ impl Reporter {
             || prompt_id(&live) != prompt_id(&self.chat.live)
             || question != self.chat.question
             || busy != self.chat.busy
+            || offers_preparation != self.chat.offers_preparation
             || settings != self.chat.settings;
         self.chat.dirty |= settled || live != self.chat.live || subagents != self.chat.subagents;
         self.chat.live = live;
         self.chat.subagents = subagents;
         self.chat.question = question;
         self.chat.busy = busy;
+        self.chat.offers_preparation = offers_preparation;
         self.chat.settings = settings;
         self.flush_chat(settled);
     }
@@ -438,6 +457,13 @@ impl Reporter {
     }
 
     fn take_command(&mut self) -> Option<String> {
+        if self.take_preparation() {
+            return Some(PREPARE_TURN.to_owned());
+        }
+        self.chat.commands.pop_front()
+    }
+
+    fn take_preparation(&mut self) -> bool {
         let path = command_path(&self.base, &self.room);
         if self.chat.commands.is_empty() && path.exists() && owns_room(&self.base, &self.room, &self.owner_token) {
             // 이름을 바꿔 가져가야 DevezCode가 그사이 덧붙인 줄을 함께 지우지 않는다.
@@ -448,9 +474,14 @@ impl Reporter {
                 self.chat.commands.extend(
                     text.lines().map(str::trim).filter(|line| phone_command(line)).map(str::to_owned),
                 );
+                // 전송 대상을 바꿀 수 있는 설정이 함께 왔다면 준비 신호만 버린다.
+                if self.chat.commands.is_empty() && self.chat.offers_preparation {
+                    let expected = format!("{PREPARE_TURN} {}", self.chat.prepare_id);
+                    return text.lines().any(|line| line == expected);
+                }
             }
         }
-        self.chat.commands.pop_front()
+        false
     }
 
     fn flush_chat(&mut self, now: bool) {
@@ -460,7 +491,7 @@ impl Reporter {
             return;
         }
         let items: Vec<&Value> = self.chat.items.iter().map(|(_, item)| item).collect();
-        let chat = json!({
+        let mut chat = json!({
             "v": 1,
             "busy": self.chat.busy,
             "items": items,
@@ -469,6 +500,10 @@ impl Reporter {
             "settings": self.chat.settings,
             "subagents": self.chat.subagents,
         });
+        // 준비 상태만으로 휴대폰의 모델 설정 창과 아이콘을 다시 그리지 않게 한다.
+        if self.chat.offers_preparation {
+            chat["prepareTurn"] = json!(self.chat.prepare_id);
+        }
         if self.write("chat", &chat.to_string()) {
             self.chat.dirty = false;
             self.chat.written_at = Some(Instant::now());
@@ -945,6 +980,36 @@ mod tests {
         assert!(reporter.command_pending());
         assert_eq!(reporter.take_command().as_deref(), Some("/vibemode super"));
         assert!(!reporter.command_pending());
+        assert_eq!(reporter.take_command(), None);
+        let path = command_path(&base, room);
+        fs::write(&path, "/prepare-turn 0\n").unwrap();
+        assert_eq!(reporter.take_command(), None);
+        let mut state = AppState::new(String::new(), "cwd".into(), "account".into(),
+            crate::parse_models(&crate::claude::model_catalog()), "claude:opus", Some("high"));
+        state.run_command("/provider claude");
+        let chat = || {
+            let bytes = fs::read(base.join("chat/command-test.txt")).unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        reporter.publish_chat(&state, &[], &[], &[]);
+        let initial = chat();
+        assert_eq!(initial["prepareTurn"], 1);
+        state.preparing_model = Some((String::new(), state.selected_model_name().to_owned()));
+        reporter.publish_chat(&state, &[], &[], &[]);
+        assert!(chat().get("prepareTurn").is_none());
+        assert_eq!(initial["settings"], chat()["settings"]);
+        state.preparing_model = None;
+        reporter.publish_chat(&state, &[], &[], &[]);
+        assert_eq!(chat()["prepareTurn"], 2);
+        fs::write(&path, "/prepare-turn 1\n/prepare-turn 2 extra\n/prepare-turn -1\n").unwrap();
+        assert_eq!(reporter.take_command(), None);
+        fs::write(&path, "/prepare-turn 2\n/prepare-turn 2\n").unwrap();
+        assert_eq!(reporter.take_command().as_deref(), Some(PREPARE_TURN));
+        assert_eq!(reporter.take_command(), None);
+        fs::write(&path, "/prepare-turn 2\n/provider codex\n").unwrap();
+        assert!(!reporter.take_preparation());
+        assert!(reporter.command_pending());
+        assert_eq!(reporter.take_command().as_deref(), Some("/provider codex"));
         assert_eq!(reporter.take_command(), None);
         fs::remove_dir_all(base).unwrap();
     }

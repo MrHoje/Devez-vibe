@@ -417,7 +417,7 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
     let ui_result = async {
         // 저장된 선택으로 입력창부터 연다. 실제 목록으로 모델과 추론 수준을 검증한 뒤에만 전송한다.
         if confirming_claude {
-            state.set_host_activity(Some("Loading models".to_owned()));
+            state.set_loading_initial_models(true);
             let loaded = await_thread(ThreadWait::Catalog(server), &mut state, &mut renderer,
                 async { Ok(server.claude_model_catalog().await) }, None).await?;
             let Startup::Ready { thread_response, .. } = loaded else { return Ok(()) };
@@ -425,7 +425,7 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
             let actual = resolve_startup_model(&models, cli.model.as_deref(), cli.effort.as_deref(), &startup_config)?;
             state.replace_models(models);
             state.select_model_and_effort(&actual.model, Some(&actual.effort));
-            state.set_host_activity(None);
+            state.set_loading_initial_models(false);
         }
         start_session(
             server, &mut state, &mut renderer, cli, &cwd, &resume_id,
@@ -1003,7 +1003,16 @@ async fn await_thread<T>(
             _ = wait_for_deadline(wheel_deadline), if wheel_deadline.is_some() => {
                 Action::Tick(renderer.drain_wheel(Instant::now()))
             }
-            _ = spinner_tick.tick() => Action::Tick(state.tick()),
+            _ = spinner_tick.tick() => {
+                let mut redraw = state.tick();
+                if let ThreadWait::Catalog(server) = wait
+                    && state.can_prepare_mobile_turn() && devezcode::take_preparation()
+                {
+                    prepare_selected_thread(server, state);
+                    redraw = true;
+                }
+                Action::Tick(redraw)
+            }
         };
 
         let force_paint = composer_paste.take_force_paint();
@@ -1926,9 +1935,13 @@ fn prepare_composer(server: &BackendServer, state: &mut AppState) {
     if state.preparing_model.is_none() && state.can_prepare_thread()
         && server.needs_thread(&state.thread_id, state.selected_model_name())
     {
-        server.prepare_thread(&state.thread_id, pending_thread_params(state));
-        state.preparing_model = Some((state.thread_id.clone(), state.selected_model_name().to_owned()));
+        prepare_selected_thread(server, state);
     }
+}
+
+fn prepare_selected_thread(server: &BackendServer, state: &mut AppState) {
+    server.prepare_thread(&state.thread_id, pending_thread_params(state));
+    state.preparing_model = Some((state.thread_id.clone(), state.selected_model_name().to_owned()));
 }
 
 async fn event_loop(
@@ -2130,7 +2143,7 @@ async fn event_loop(
                         // 적용하고 같은 Enter를 뒤따르는 입력보다 앞에 돌려놓는다.
                         if (!has_btw || split_focus == SplitFocus::Main)
                             && input_state.is_host_enter(&key)
-                            && let Some(action) = take_phone_action(input_state, renderer)
+                            && let Some(action) = take_phone_action(server, input_state, renderer)
                         {
                             input_hub::defer_front(Ok(Event::Key(key)));
                             action
@@ -2569,7 +2582,7 @@ async fn event_loop(
                 sync_host_state(state, renderer);
                 if !state.host_enter_pending && !preedit_capture.in_frame()
                     && !composer_paste.is_buffering()
-                    && let Some(action) = take_phone_action(state, renderer)
+                    && let Some(action) = take_phone_action(server, state, renderer)
                 {
                     action_focus = SplitFocus::Main;
                     action
@@ -2745,12 +2758,19 @@ async fn event_loop(
     Ok(())
 }
 
-fn take_phone_action(state: &mut AppState, renderer: &mut Renderer) -> Option<Action> {
+fn take_phone_action(server: &BackendServer, state: &mut AppState, renderer: &mut Renderer) -> Option<Action> {
     // 선택지나 승인 창이 열려 있으면 명령이 버려지므로 닫힐 때까지 꺼내지 않는다.
     if state.has_pending_interaction() {
         return None;
     }
     let command = devezcode::take_command()?;
+    if command == devezcode::PREPARE_TURN {
+        if !state.can_prepare_mobile_turn() {
+            return None;
+        }
+        prepare_selected_thread(server, state);
+        return Some(Action::Tick(true));
+    }
     Some(match scroll_row_command(renderer, &command) {
         Some(redraw) => Action::Tick(redraw),
         None => state.run_phone_command(&command),

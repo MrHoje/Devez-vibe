@@ -4253,6 +4253,7 @@ pub struct AppState {
     quit_armed_at: Option<Instant>,
     pub busy: bool,
     host_loading: bool,
+    loading_initial_models: bool,
     /// Names a wait that is not a session load — a provider swap or a plugin
     /// reload — so the activity row says what the screen is waiting for.
     host_loading_label: Option<String>,
@@ -4687,6 +4688,7 @@ impl AppState {
             quit_armed_at: None,
             busy: false,
             host_loading: false,
+            loading_initial_models: false,
             host_loading_label: None,
             host_loading_since: Instant::now(),
             cwd,
@@ -5751,13 +5753,23 @@ impl AppState {
     }
 
     // 명령, 셸, 선택 창에는 새 대화가 필요하지 않다. 초안은 아직 백엔드로 보내지 않는다.
-    pub fn can_prepare_thread(&self) -> bool {
-        let changed = self.active_turn_model.as_deref().is_some_and(|model| !self.is_selected_provider_model(model));
-        (self.thread_pending() || changed) && !self.busy && !self.shell_mode
+    fn provider_ready_for_preparation(&self) -> bool {
+        !self.busy && !self.shell_mode
             && !self.provider_choice_pending && self.pending.is_none()
             && self.runtime_connected(self.runtime_choice_index())
             && self.selected_provider() != ModelProvider::OpenCode
+    }
+
+    pub fn can_prepare_thread(&self) -> bool {
+        let changed = self.active_turn_model.as_deref().is_some_and(|model| !self.is_selected_provider_model(model));
+        (self.thread_pending() || changed) && self.provider_ready_for_preparation()
             && self.editor.chars().first().is_some_and(|ch| *ch != '/')
+    }
+
+    pub fn can_prepare_mobile_turn(&self) -> bool {
+        self.thread_pending() && self.preparing_model.is_none() && self.provider_ready_for_preparation()
+            && (!self.host_loading || self.loading_initial_models) && !self.host_busy() && !self.compacting()
+            && !self.host_enter_pending && self.editor.is_empty() && self.composer_images.is_empty()
     }
 
     pub fn note_untitled_thread(&mut self) {
@@ -5790,6 +5802,11 @@ impl AppState {
     }
 
     /// Holds the activity row on `label` while a host-side wait runs.
+    pub fn set_loading_initial_models(&mut self, loading: bool) {
+        self.loading_initial_models = loading;
+        self.set_host_activity(loading.then(|| "Loading models".to_owned()));
+    }
+
     pub fn set_host_activity(&mut self, label: Option<String>) {
         self.set_host_loading(label.is_some());
         self.host_loading_label = label;
@@ -40201,6 +40218,43 @@ mod tests {
         state.provider_choice_pending = false;
         state.thread_id = "bound".to_owned();
         assert!(!state.can_prepare_thread());
+    }
+
+    #[test]
+    fn mobile_preparation_requires_an_idle_unbound_session_and_no_pc_draft() {
+        let mut state = provider_picker_state();
+        assert!(!state.can_prepare_mobile_turn());
+        state.thread_id.clear();
+        assert!(state.can_prepare_mobile_turn());
+        assert!(!state.can_prepare_thread());
+        state.editor.set_text("/model");
+        assert!(!state.can_prepare_mobile_turn());
+        state.editor.clear();
+        state.set_host_loading(true);
+        assert!(!state.can_prepare_mobile_turn());
+        state.set_loading_initial_models(true);
+        assert!(state.can_prepare_mobile_turn());
+        state.set_loading_initial_models(false);
+        state.set_provider_changing(Some("Claude"));
+        assert!(!state.can_prepare_mobile_turn());
+        state.set_provider_changing(None);
+        state.host_enter_pending = true;
+        assert!(!state.can_prepare_mobile_turn());
+        state.host_enter_pending = false;
+        state.open_runtime_picker();
+        assert!(!state.can_prepare_mobile_turn());
+        state.pending = None;
+        state.switch_to_codex();
+        assert!(state.can_prepare_mobile_turn());
+        state.preparing_model = Some((String::new(), state.selected_model_name().to_owned()));
+        assert!(!state.can_prepare_mobile_turn());
+        state.preparing_model = None;
+        state.busy = true;
+        assert!(!state.can_prepare_mobile_turn());
+        state.busy = false;
+        state.provider_choice_pending = true;
+        assert!(!state.can_prepare_mobile_turn());
+        assert!(state.editor.is_empty() && state.turn_prompts.is_empty());
     }
 
     #[test]
