@@ -7751,12 +7751,11 @@ fn apply_composer_preedit_input(
     let (text, host_enter) = match input {
         PreeditInput::Update(text) => (text, false),
         PreeditInput::EnterBoundary => (String::new(), true),
-        _ => return Action::None,
+        PreeditInput::Swallowed => return Action::Tick(false),
+        PreeditInput::Key(_) => return Action::None,
     };
     input_log::record(|| format!("preedit {text:?} host_enter={host_enter}"));
-    // A syllable and the key that ended its composition can still be waiting in
-    // the paste classifier. Flushing them changes the editor even when that same
-    // text already settled the preedit, so either change must request a repaint.
+    // 한글 조합이 끝날 때 버퍼에 남은 음절과 구두점도 함께 확정한다.
     let flushed = flush_composer_paste_now(state, buffer);
     // DevezCode's mobile upload ends its image path with an empty frame. A busy
     // loop can split that path into typed-looking pieces, so look across them.
@@ -7768,7 +7767,9 @@ fn apply_composer_preedit_input(
     let flushed = flushed || state.composer_image_count() != images;
     state.host_enter_pending = host_enter;
     let preedit_changed = state.set_composer_preedit(&text);
-    Action::Tick(flushed || preedit_changed)
+    // 호스트의 전송 표식 바로 뒤에 Enter가 온다. 여기서 그리면 휴대폰이 비운
+    // 입력창에 같은 질문이 다시 나타나므로 전송 결과를 그릴 때까지 기다린다.
+    Action::Tick(!host_enter && (flushed || preedit_changed))
 }
 
 fn handle_host_enter(state: &mut AppState, renderer: &mut Renderer, key: KeyEvent) -> Option<Action> {
@@ -8902,6 +8903,39 @@ mod tests {
         assert_eq!(state.editor.text(), "note ");
         assert_eq!(state.composer_image_count(), 1);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn host_enter_flushes_text_without_painting_it_back_into_the_composer() {
+        let mut state = starting_state();
+        let mut buffer = ComposerPasteBuffer::default();
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        let now = Instant::now();
+        for ch in "질문".chars() {
+            assert!(
+                buffer
+                    .observe(press(KeyCode::Char(ch), KeyModifiers::NONE), now)
+                    .is_empty()
+            );
+        }
+        state.set_composer_preedit("문");
+        let action =
+            apply_composer_preedit_input(&mut state, &mut buffer, PreeditInput::EnterBoundary);
+        assert!(matches!(action, Action::Tick(false)));
+        assert_eq!(state.editor.text(), "질문");
+        assert_eq!(state.composer_preedit(), "");
+        assert!(!buffer.is_buffering());
+        assert!(matches!(
+            apply_composer_preedit_input(&mut state, &mut buffer, PreeditInput::Swallowed),
+            Action::Tick(false)
+        ));
+        let enter = press(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            handle_host_enter(&mut state, &mut renderer, enter),
+            Some(Action::Submit(text)) if text == "질문"
+        ));
+        assert!(state.editor.is_empty());
+        assert!(handle_host_enter(&mut state, &mut renderer, enter).is_none());
     }
 
     #[test]
