@@ -11811,10 +11811,10 @@ fn fixed_plan_summary_lines(
         let time_width = elapsed
             .map(|time| UnicodeWidthStr::width(time) + 3)
             .unwrap_or_default();
-        // 단계 글이 오른쪽 테두리에 붙지 않게 마지막 한 칸을 비운다.
+        // 단계 글이 오른쪽 테두리에 붙지 않게 총 시간 줄처럼 끝 두 칸을 비운다.
         let task_width = line_width
             .saturating_sub(UnicodeWidthStr::width(prefix.as_str()))
-            .saturating_sub(time_width + 1);
+            .saturating_sub(time_width + 2);
         let task_text = compact_right(&step.text, task_width);
         let is_completed = step.status == PlanStepStatus::Completed && !response_cleanup_step;
         let in_progress = step.status == PlanStepStatus::InProgress || response_cleanup_step;
@@ -31692,7 +31692,7 @@ mod tests {
     }
 
     #[test]
-    fn expanded_plan_steps_leave_a_blank_column_before_the_right_border() {
+    fn expanded_plan_steps_leave_two_blank_columns_on_the_right() {
         let step = |text: &str, elapsed| PlanStep {
             id: None,
             text: text.to_owned(),
@@ -31703,7 +31703,7 @@ mod tests {
         let summary = PlanSummary {
             explanation: None,
             steps: vec![
-                step(&"a".repeat(63), None),
+                step(&"a".repeat(62), None),
                 step("1. 과거 DevezCode와 Devez Vibe의 시머 갱신 방식과 변경 시점 확인", None),
                 step(&"a".repeat(80), Some(Duration::from_secs(94))),
             ],
@@ -31718,7 +31718,8 @@ mod tests {
         assert!(painted(&lines[2]).ends_with('a'), "a step that fits stays whole");
         assert!(painted(&lines[3]).ends_with('…'));
         assert!(painted(&lines[4]).ends_with("… (1m 34s)"));
-        assert_eq!(lines[2..5].iter().map(painted_width).collect::<Vec<_>>(), vec![68; 3]);
+        // 두 칸짜리 한글은 남은 한 칸에 들어가지 못해 그만큼 더 비운다.
+        assert_eq!(lines[2..5].iter().map(painted_width).collect::<Vec<_>>(), vec![67, 66, 67]);
     }
 
     #[test]
