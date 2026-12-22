@@ -7552,10 +7552,11 @@ fn attach_split_image_path(state: &mut AppState, piece_start: usize) {
         let head = head.strip_prefix(&['@']).unwrap_or(head);
         let path = head.strip_prefix(&['"']).or_else(|| head.strip_prefix(&['\''])).unwrap_or(head);
         let bounded = start == line_start || !chars[start - 1].is_alphanumeric();
+        // 드라이브 문자로 시작하면 띄어쓰기 없이 앞 글에 붙어 와도 경로의 시작이 분명하다.
         let rooted = matches!(path, [drive, ':', '\\' | '/', next, ..]
             if drive.is_ascii_alphabetic() && !matches!(next, '\\' | '/'))
-            || path.starts_with(&['\\', '\\']);
-        (bounded && rooted)
+            || bounded && path.starts_with(&['\\', '\\']);
+        rooted
             .then(|| local_attachment_path_from_paste(&head.iter().collect::<String>()))
             .flatten()
             .map(|path| (start, path))
@@ -8884,25 +8885,33 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn host_empty_frame_attaches_an_image_path_that_arrived_as_typing() {
-        let path = std::env::temp_dir().join(format!(
-            "devez-mobile-frame-image-{}.png",
-            std::process::id()
-        ));
-        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
-        let text = path.to_string_lossy().into_owned();
         let mut state = starting_state();
         let mut buffer = ComposerPasteBuffer::new();
-        // A busy loop let the path arrive slowly, so it reached the editor as typing.
-        state.handle_buffered_composer_text("note ", false);
-        state.handle_buffered_composer_text(&text, false);
-        assert_eq!(state.composer_image_count(), 0);
+        // 앞 글은 띄어쓰기 없이 경로와 붙어 올 수 있다.
+        let paths = ["note ", "이거 봐줘", "abc"].into_iter().enumerate().map(|(index, note)| {
+            let path = std::env::temp_dir().join(format!(
+                "devez-mobile-frame-image-{}-{index}.png",
+                std::process::id()
+            ));
+            std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+            // A busy loop let the path arrive slowly, so it reached the editor as typing.
+            state.handle_buffered_composer_text(note, false);
+            state.handle_buffered_composer_text(&path.to_string_lossy(), false);
+            assert_eq!(state.composer_image_count(), index);
 
-        let action = apply_composer_preedit_input(&mut state, &mut buffer, PreeditInput::Update(String::new()));
+            let action = apply_composer_preedit_input(&mut state, &mut buffer, PreeditInput::Update(String::new()));
 
-        assert!(matches!(action, Action::Tick(true)));
-        assert_eq!(state.editor.text(), "note ");
-        assert_eq!(state.composer_image_count(), 1);
-        std::fs::remove_file(path).unwrap();
+            assert!(matches!(action, Action::Tick(true)));
+            assert_eq!(state.composer_image_count(), index + 1);
+            path
+        }).collect::<Vec<_>>();
+        assert_eq!(state.editor.text(), "note 이거 봐줘abc");
+        // 바로 뒤에서 지우기 한 번이면 사진만 사라지고 앞 글은 남는다.
+        state.handle_key(press(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!((state.editor.text().as_str(), state.composer_image_count()), ("note 이거 봐줘abc", 2));
+        for path in paths {
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
