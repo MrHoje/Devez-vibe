@@ -801,7 +801,6 @@ async fn await_thread<T>(
     };
     let mut composer_paste = ComposerPasteBuffer::new();
     let mut preedit_capture = PreeditCapture::new();
-    let mut alt_code = AltCodeKeys::default();
     let mut spinner_tick = tokio::time::interval(Duration::from_millis(120));
     spinner_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut queued = None;
@@ -875,7 +874,7 @@ async fn await_thread<T>(
                         }) =>
                     {
                         if let Some(held) = held.as_mut() {
-                            hold_for_session(held, state, &mut alt_code, event);
+                            hold_for_session(held, state, event);
                         }
                         Action::Tick(false)
                     }
@@ -912,7 +911,7 @@ async fn await_thread<T>(
                                 if host_enter {
                                     state.host_enter_pending = true;
                                 }
-                                hold_for_session(held, state, &mut alt_code, Ok(Event::Key(key)));
+                                hold_for_session(held, state, Ok(Event::Key(key)));
                             }
                             action
                         } else {
@@ -927,11 +926,10 @@ async fn await_thread<T>(
                         apply_composer_preedit_input(
                             state,
                             &mut composer_paste,
-                            preedit_capture.observe(alt_code.normalize(key)),
+                            preedit_capture.observe(key),
                         )
                     }
                     Some(Ok(Event::Key(key))) => {
-                        let key = alt_code.normalize(key);
                         renderer.clear_selection();
                         if let Some(action) = handle_host_enter(state, renderer, key) {
                             action
@@ -1015,6 +1013,7 @@ async fn await_thread<T>(
                 let mut redraw = state.tick();
                 if let ThreadWait::Catalog(server) = wait
                     && state.can_prepare_mobile_turn() && devezcode::take_preparation()
+                    && server.needs_thread(&state.thread_id, state.selected_model_name())
                 {
                     prepare_selected_thread(server, state);
                     redraw = true;
@@ -1139,20 +1138,15 @@ fn split_session_key(
     (text, !keys.is_empty())
 }
 
-/// Sets an event aside for the event loop, as [`await_with_activity`] does. The
-/// release of a key this wait already typed is dropped instead: replayed alone,
-/// it would read as an Alt code and type the character a second time.
+/// 문자로 입력된 Alt 코드는 이미 누름으로 바뀌었다. 일반 문자의 뗌은 보관하지 않는다.
 fn hold_for_session(
     held: &mut Vec<input_hub::Incoming>,
     state: &mut AppState,
-    alt_code: &mut AltCodeKeys,
     event: input_hub::Incoming,
 ) {
     let typed = match &event {
         Ok(Event::Key(key)) if key.kind == KeyEventKind::Release => {
-            if matches!(key.code, KeyCode::Char(_))
-                && alt_code.normalize(*key).kind == KeyEventKind::Release
-            {
+            if matches!(key.code, KeyCode::Char(_)) {
                 return;
             }
             false
@@ -1962,7 +1956,6 @@ async fn event_loop(
     let mut composer_paste = ComposerPasteBuffer::new();
     let mut rex_composer_paint_at = None;
     let mut preedit_capture = PreeditCapture::new();
-    let mut alt_code = AltCodeKeys::default();
     let mut activity_tick = tokio::time::interval(Duration::from_millis(80));
     activity_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // Streamed text is revealed here rather than when a delta lands, so the pace
@@ -1993,6 +1986,7 @@ async fn event_loop(
     draw(state, renderer)?;
 
     loop {
+        server.prepare_picker(state.picker_preparation());
         if !state.host_loading() { prepare_composer(server, state); }
         if let Some(thread_id) = state.take_cost_restore() {
             cost_restore_rx = Some(start_cost_restore(thread_id));
@@ -2099,8 +2093,6 @@ async fn event_loop(
                     // 하단 작업 알약을 고른 동안 알약 키는 다른 처리보다 먼저 알약이 받는다.
                     _ if pill.is_some() => {
                         if let Some(Ok(Event::Key(key))) = terminal_event {
-                            // 눌림을 적어 두어, 그 뗌이 홀로 와 누름으로 바뀌지 않게 한다.
-                            let key = alt_code.normalize(key);
                             input_log::record(|| {
                                 format!(
                                     "task pill key {:?} mods={:?} kind={:?}",
@@ -2115,11 +2107,10 @@ async fn event_loop(
                         apply_composer_preedit_input(
                             input_state,
                             &mut composer_paste,
-                            preedit_capture.observe(alt_code.normalize(key)),
+                            preedit_capture.observe(key),
                         )
                     }
                     Some(Ok(Event::Key(key))) => {
-                        let key = alt_code.normalize(key);
                         if input_log::enabled() {
                             let selection = renderer.composer_selection_range();
                             let select_all = renderer.composer_select_all_active();
@@ -2592,6 +2583,10 @@ async fn event_loop(
                     && !composer_paste.is_buffering()
                     && let Some(action) = take_phone_action(server, state, renderer)
                 {
+                    // 이미 한꺼번에 받은 설정은 항목마다 다음 80ms 틱까지 기다리지 않는다.
+                    if devezcode::has_queued_setting() {
+                        activity_tick.reset_immediately();
+                    }
                     action_focus = SplitFocus::Main;
                     action
                 } else {
@@ -2771,9 +2766,11 @@ fn take_phone_action(server: &BackendServer, state: &mut AppState, renderer: &mu
     if state.has_pending_interaction() {
         return None;
     }
-    let command = devezcode::take_command()?;
+    let command = devezcode::take_command(state.selected_provider())?;
     if command == devezcode::PREPARE_TURN {
-        if !state.can_prepare_mobile_turn() {
+        if !state.can_prepare_mobile_turn()
+            || !server.needs_thread(&state.thread_id, state.selected_model_name())
+        {
             return None;
         }
         prepare_selected_thread(server, state);
@@ -3622,7 +3619,7 @@ async fn run_action(
         }
         Action::ActivateClaude(query) => {
             begin_provider_change(state, renderer, "Claude")?;
-            let catalog = await_provider(state, renderer, server.claude_model_catalog()).await?;
+            let catalog = await_provider(state, renderer, server.activate_claude_catalog()).await?;
             state.set_provider_changing(None);
             let next = state.activate_claude_models(parse_models(&catalog), query.as_deref());
             return Box::pin(run_action(server, state, renderer, management_tx, next)).await;
@@ -9048,15 +9045,13 @@ mod tests {
         assert!(text.is_empty() && !passes);
 
         let mut state = starting_state();
-        let mut alt_code = AltCodeKeys::default();
         let mut held = Vec::new();
-        alt_code.normalize(press(KeyCode::Char('a'), KeyModifiers::NONE));
         for event in [
             key(KeyCode::Enter, KeyModifiers::NONE),
             release('a'),
-            release('★'),
+            key(KeyCode::Char('★'), KeyModifiers::NONE),
         ] {
-            hold_for_session(&mut held, &mut state, &mut alt_code, event);
+            hold_for_session(&mut held, &mut state, event);
         }
         let held = held
             .into_iter()
@@ -9069,7 +9064,7 @@ mod tests {
             held,
             [
                 (KeyCode::Enter, KeyEventKind::Press),
-                (KeyCode::Char('★'), KeyEventKind::Release),
+                (KeyCode::Char('★'), KeyEventKind::Press),
             ]
         );
     }

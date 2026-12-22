@@ -11,7 +11,7 @@
 //! a plain `dvz` in a plain terminal writes nothing.
 
 use crate::renderer::{AssistantPhase, Block, BlockKind, LiveBlockView};
-use crate::state::AppState;
+use crate::state::{AppState, ModelProvider};
 use serde_json::{Value, json};
 use std::{
     collections::{HashSet, VecDeque},
@@ -83,6 +83,7 @@ struct Chat {
     subagents: Value,
     /// 설정 시트가 보내 아직 적용하지 않은 명령.
     commands: VecDeque<String>,
+    settings_provider: Option<ModelProvider>,
     dirty: bool,
     written_at: Option<Instant>,
 }
@@ -220,9 +221,9 @@ pub fn publish_chat(
 
 /// 휴대폰 설정 시트가 DevezCode를 거쳐 `command/<room>.txt`에 남긴 명령을 하나씩 꺼낸다.
 /// 컴포저에 글자로 치지 않으므로 PC에서 쓰던 입력과 섞이지 않는다.
-pub fn take_command() -> Option<String> {
+pub(crate) fn take_command(provider: ModelProvider) -> Option<String> {
     let mut slot = REPORTER.lock().unwrap_or_else(PoisonError::into_inner);
-    slot.as_mut()?.take_command()
+    slot.as_mut()?.take_command_for(provider)
 }
 
 /// 첫 모델 목록을 기다리는 동안에는 일반 명령을 대기열에 남긴다.
@@ -234,6 +235,13 @@ pub fn take_preparation() -> bool {
 pub fn command_pending() -> bool {
     let slot = REPORTER.lock().unwrap_or_else(PoisonError::into_inner);
     slot.as_ref().is_some_and(Reporter::command_pending)
+}
+
+pub fn has_queued_setting() -> bool {
+    let slot = REPORTER.lock().unwrap_or_else(PoisonError::into_inner);
+    let next = slot.as_ref().and_then(|reporter| reporter.chat.commands.front());
+    matches!(next.and_then(|line| line.split_whitespace().next()),
+        Some("/provider" | "/model" | "/effort" | "/ultracode" | "/agent"))
 }
 
 /// Records the prompt that was just sent, which DevezCode shows in the session
@@ -454,6 +462,27 @@ impl Reporter {
 
     fn command_pending(&self) -> bool {
         !self.chat.commands.is_empty() || command_path(&self.base, &self.room).exists()
+    }
+
+    fn take_command_for(&mut self, provider: ModelProvider) -> Option<String> {
+        // 같은 묶음의 제공자 전환이 실패한 경우 기존 대화에 후속 설정을 적용하지 않는다.
+        // 다음 제공자 선택이나 독립 명령은 보존하고 새 파일에는 영향을 주지 않는다.
+        if self.chat.settings_provider.take().is_some_and(|target| target != provider) {
+            while matches!(self.chat.commands.front().and_then(|line| line.split_whitespace().next()),
+                Some("/model" | "/effort" | "/ultracode" | "/agent"))
+            {
+                self.chat.commands.pop_front();
+            }
+        }
+        let command = self.take_command()?;
+        if !self.chat.commands.is_empty() {
+            self.chat.settings_provider = match command.as_str() {
+                "/provider claude" => Some(ModelProvider::Claude),
+                "/provider codex" => Some(ModelProvider::Codex),
+                _ => None,
+            };
+        }
+        Some(command)
     }
 
     fn take_command(&mut self) -> Option<String> {
@@ -982,6 +1011,11 @@ mod tests {
         assert!(!reporter.command_pending());
         assert_eq!(reporter.take_command(), None);
         let path = command_path(&base, room);
+        fs::write(&path, "/provider codex\n/model gpt-5.6-sol\n/effort low\n/ultracode on\n/agent planner\n/provider claude\n/effort high\n").unwrap();
+        assert_eq!(reporter.take_command_for(ModelProvider::Claude).as_deref(), Some("/provider codex"));
+        assert_eq!(reporter.take_command_for(ModelProvider::Claude).as_deref(), Some("/provider claude"));
+        assert_eq!(reporter.take_command_for(ModelProvider::Claude).as_deref(), Some("/effort high"));
+        assert!(!reporter.command_pending());
         fs::write(&path, "/prepare-turn 0\n").unwrap();
         assert_eq!(reporter.take_command(), None);
         let mut state = AppState::new(String::new(), "cwd".into(), "account".into(),

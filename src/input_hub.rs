@@ -12,13 +12,31 @@ use std::{
 };
 
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind};
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use tokio::sync::Mutex;
+
+use crate::alt_code::AltCodeKeys;
 
 pub type Incoming = io::Result<Event>;
 
+// 누른 키와 뗀 키를 서로 다른 루프가 읽을 수 있다. 터미널에서 처음 읽을 때만
+// 한 번 변환하고, 대기 후 재생하는 이벤트는 그대로 전달한다.
+struct TerminalEvents<S = EventStream> {
+    stream: S,
+    keys: AltCodeKeys,
+}
+
+impl<S: Stream<Item = Incoming> + Unpin> TerminalEvents<S> {
+    async fn next(&mut self) -> Option<Incoming> {
+        Some(match self.stream.next().await? {
+            Ok(Event::Key(key)) => Ok(Event::Key(self.keys.normalize(key))),
+            event => event,
+        })
+    }
+}
+
 struct InputHub {
-    events: Mutex<EventStream>,
+    events: Mutex<TerminalEvents>,
     deferred: StdMutex<VecDeque<Incoming>>,
 }
 
@@ -26,7 +44,10 @@ static HUB: OnceLock<InputHub> = OnceLock::new();
 
 fn hub() -> &'static InputHub {
     HUB.get_or_init(|| InputHub {
-        events: Mutex::new(EventStream::new()),
+        events: Mutex::new(TerminalEvents {
+            stream: EventStream::new(),
+            keys: AltCodeKeys::default(),
+        }),
         deferred: StdMutex::new(VecDeque::new()),
     })
 }
@@ -58,7 +79,7 @@ pub async fn query_graphics() {
 }
 
 async fn terminal_report(
-    events: &mut EventStream,
+    events: &mut TerminalEvents,
     query: &str,
     prefix: &str,
     final_char: char,
@@ -144,4 +165,30 @@ pub fn defer(event: Incoming) {
 /// 설정 적용 중에도 이미 읽은 전송 키가 다음 초안 뒤로 밀리지 않게 한다.
 pub fn defer_front(event: Incoming) {
     deferred().push_front(event);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyEvent, KeyModifiers};
+
+    #[tokio::test]
+    async fn picker_press_and_wait_release_share_the_same_key_state() {
+        use KeyEventKind::{Press, Release};
+        let key = |ch, kind| Ok(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char(ch), KeyModifiers::NONE, kind,
+        )));
+        let events = Mutex::new(TerminalEvents {
+            stream: futures_util::stream::iter([
+                key('2', Press), key('2', Release), key('★', Release),
+            ]),
+            keys: AltCodeKeys::default(),
+        });
+        for (ch, expected) in [('2', Press), ('2', Release), ('★', Press)] {
+            let Some(Ok(Event::Key(event))) = events.lock().await.next().await else {
+                panic!("키 이벤트 누락");
+            };
+            assert_eq!((event.code, event.kind), (KeyCode::Char(ch), expected));
+        }
+    }
 }

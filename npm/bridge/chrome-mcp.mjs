@@ -53,10 +53,21 @@ const { McpContext } = await load("McpContext.js");
 const { StdioServerTransport } = await load("third_party/index.js");
 const context = McpContext.prototype;
 if (typeof context.closePage !== "function" || typeof context.getPageById !== "function"
-    || typeof context.createPagesSnapshot !== "function") {
+    || typeof context.createPagesSnapshot !== "function" || typeof context.newPage !== "function") {
   throw new Error("Incompatible Chrome MCP page API.");
 }
 context.closePage = closePage;
+
+// Chrome opens every isolated context in a window of its own, outside the one window
+// and the sign-ins all sessions share. An error, since a plain tab would pass for a
+// clean one in a sign-in test.
+const newPage = context.newPage;
+context.newPage = function (background, isolatedContext) {
+  if (isolatedContext !== undefined) {
+    throw new Error("isolatedContext is not available: every session shares this one Chrome window. Call new_page again without it.");
+  }
+  return newPage.call(this, background);
+};
 
 // MCP starts numbering again at 1 after a restart. Give each page object a
 // number in this process's own range, before any snapshot can advertise it.
@@ -84,11 +95,14 @@ context.getPageById = function (id) {
   throw new Error("Unknown or expired pageId. Call list_pages and verify your tab before using its current ID.");
 };
 
-// The stock tool description explicitly prohibits closing the last tab.
+// The stock tool description explicitly prohibits closing the last tab, and the stock
+// schema offers the isolated contexts refused above.
 const send = StdioServerTransport.prototype.send;
 StdioServerTransport.prototype.send = function (message, ...rest) {
-  const close = message.result?.tools?.find?.((tool) => tool.name === "close_page");
+  const tool = (name) => message.result?.tools?.find?.((entry) => entry.name === name);
+  const close = tool("close_page");
   if (close) close.description = "Close a tab by its current pageId, including the last tab. Check for unsaved work first.";
+  delete tool("new_page")?.inputSchema?.properties?.isolatedContext;
   return send.call(this, message, ...rest);
 };
 

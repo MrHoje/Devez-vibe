@@ -1034,7 +1034,7 @@ pub struct EffortInfo {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ModelProvider {
+pub(crate) enum ModelProvider {
     Codex,
     Claude,
     OpenCode,
@@ -4898,7 +4898,7 @@ impl AppState {
         &self.models
     }
 
-    fn selected_provider(&self) -> ModelProvider {
+    pub(crate) fn selected_provider(&self) -> ModelProvider {
         ModelProvider::from_model(self.selected_model_name())
     }
 
@@ -5324,6 +5324,27 @@ impl AppState {
         self.pending = Some(PendingInteraction::RuntimePicker {
             selected: self.runtime_choice_index(),
         });
+    }
+
+    // 현재 제공자는 이미 준비되어 있다. 연결을 허용한 전환 후보 하나만 조회한다.
+    pub(crate) fn picker_preparation(&self) -> Option<ModelProvider> {
+        let Some(PendingInteraction::RuntimePicker { selected }) = self.pending else {
+            return None;
+        };
+        if self.busy || self.host_loading() {
+            return None;
+        }
+        let current = self.runtime_choice_index();
+        let target = if selected == current && current < 2 { 1 - current } else { selected };
+        match target {
+            0 if current != 0 && self.claude_provider_enabled
+                && !self.models.iter().any(|m| ModelProvider::Claude.matches(m)) =>
+            {
+                Some(ModelProvider::Claude)
+            }
+            1 if current != 1 && self.codex_provider_enabled => Some(ModelProvider::Codex),
+            _ => None,
+        }
     }
 
     pub fn protect_provider_draft(&mut self, held_input: bool) {
@@ -5760,14 +5781,18 @@ impl AppState {
             && self.selected_provider() != ModelProvider::OpenCode
     }
 
+    fn may_need_provider_thread(&self) -> bool {
+        self.thread_pending()
+            || self.active_turn_model.as_deref().is_some_and(|model| !self.is_selected_provider_model(model))
+    }
+
     pub fn can_prepare_thread(&self) -> bool {
-        let changed = self.active_turn_model.as_deref().is_some_and(|model| !self.is_selected_provider_model(model));
-        (self.thread_pending() || changed) && self.provider_ready_for_preparation()
+        self.may_need_provider_thread() && self.provider_ready_for_preparation()
             && self.editor.chars().first().is_some_and(|ch| *ch != '/')
     }
 
     pub fn can_prepare_mobile_turn(&self) -> bool {
-        self.thread_pending() && self.preparing_model.is_none() && self.provider_ready_for_preparation()
+        self.may_need_provider_thread() && self.preparing_model.is_none() && self.provider_ready_for_preparation()
             && (!self.host_loading || self.loading_initial_models) && !self.host_busy() && !self.compacting()
             && !self.host_enter_pending && self.editor.is_empty() && self.composer_images.is_empty()
     }
@@ -40202,6 +40227,33 @@ mod tests {
     }
 
     #[test]
+    fn picker_only_prepares_an_enabled_alternative_before_selection() {
+        let mut state = provider_picker_state();
+        assert!(state.picker_preparation().is_none());
+        state.open_runtime_picker();
+        assert!(matches!(state.picker_preparation(), Some(ModelProvider::Codex)));
+        state.codex_provider_enabled = false;
+        assert!(state.picker_preparation().is_none());
+        state.codex_provider_enabled = true;
+        state.pending = Some(PendingInteraction::RuntimePicker { selected: 2 });
+        assert!(state.picker_preparation().is_none());
+        state.switch_to_codex();
+        state.open_runtime_picker();
+        assert!(state.picker_preparation().is_none());
+        state.models.retain(|model| !ModelProvider::Claude.matches(model));
+        state.selected_model = 0;
+        assert!(matches!(state.picker_preparation(), Some(ModelProvider::Claude)));
+        state.busy = true;
+        assert!(state.picker_preparation().is_none());
+        state.busy = false;
+        state.claude_provider_enabled = false;
+        assert!(state.picker_preparation().is_none());
+        state.claude_provider_enabled = true;
+        state.pending = None;
+        assert!(state.picker_preparation().is_none());
+    }
+
+    #[test]
     fn only_a_fresh_connected_prompt_can_prepare_a_thread() {
         let mut state = provider_picker_state();
         state.thread_id.clear();
@@ -40221,7 +40273,24 @@ mod tests {
     }
 
     #[test]
-    fn mobile_preparation_requires_an_idle_unbound_session_and_no_pc_draft() {
+    fn mobile_preparation_after_switch_keeps_the_previous_turn_and_never_uses_a_pc_draft() {
+        let mut state = provider_picker_state();
+        state.active_turn_model = Some("claude:opus".to_owned());
+        assert!(!state.can_prepare_mobile_turn());
+        state.switch_to_codex();
+        assert!(state.can_prepare_mobile_turn());
+        assert_eq!(state.active_turn_model.as_deref(), Some("claude:opus"));
+        assert_eq!(state.thread_id, "thread");
+        state.editor.set_text("작성 중");
+        assert!(!state.can_prepare_mobile_turn());
+        assert!(state.can_prepare_thread());
+        state.editor.clear();
+        state.active_turn_model = Some(state.selected_model_name().to_owned());
+        assert!(!state.can_prepare_mobile_turn());
+    }
+
+    #[test]
+    fn mobile_preparation_requires_an_idle_session_and_no_pc_draft() {
         let mut state = provider_picker_state();
         assert!(!state.can_prepare_mobile_turn());
         state.thread_id.clear();

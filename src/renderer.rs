@@ -11811,9 +11811,10 @@ fn fixed_plan_summary_lines(
         let time_width = elapsed
             .map(|time| UnicodeWidthStr::width(time) + 3)
             .unwrap_or_default();
+        // 단계 글이 오른쪽 테두리에 붙지 않게 마지막 한 칸을 비운다.
         let task_width = line_width
             .saturating_sub(UnicodeWidthStr::width(prefix.as_str()))
-            .saturating_sub(time_width);
+            .saturating_sub(time_width + 1);
         let task_text = compact_right(&step.text, task_width);
         let is_completed = step.status == PlanStepStatus::Completed && !response_cleanup_step;
         let in_progress = step.status == PlanStepStatus::InProgress || response_cleanup_step;
@@ -31688,6 +31689,36 @@ mod tests {
         assert!(lines[9].text.is_empty());
         assert!(painted(&lines[10]).starts_with('└'));
         assert!(painted(&lines[10]).ends_with('┘'));
+    }
+
+    #[test]
+    fn expanded_plan_steps_leave_a_blank_column_before_the_right_border() {
+        let step = |text: &str, elapsed| PlanStep {
+            id: None,
+            text: text.to_owned(),
+            status: PlanStepStatus::Pending,
+            started_at: None,
+            elapsed,
+        };
+        let summary = PlanSummary {
+            explanation: None,
+            steps: vec![
+                step(&"a".repeat(63), None),
+                step("1. 과거 DevezCode와 Devez Vibe의 시머 갱신 방식과 변경 시점 확인", None),
+                step(&"a".repeat(80), Some(Duration::from_secs(94))),
+            ],
+            expanded: true,
+            started_at: Instant::now(),
+            elapsed: None,
+        };
+
+        let lines = fixed_plan_summary_lines(&summary, 70, 0.0, false, None, AgentMode::Standard, usize::MAX);
+
+        assert_eq!(painted_width(&lines[0]), 69);
+        assert!(painted(&lines[2]).ends_with('a'), "a step that fits stays whole");
+        assert!(painted(&lines[3]).ends_with('…'));
+        assert!(painted(&lines[4]).ends_with("… (1m 34s)"));
+        assert_eq!(lines[2..5].iter().map(painted_width).collect::<Vec<_>>(), vec![68; 3]);
     }
 
     #[test]

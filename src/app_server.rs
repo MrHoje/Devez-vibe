@@ -418,6 +418,10 @@ impl AppServer {
         self.prepared.lock().unwrap().take();
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        *self.client.closed.borrow()
+    }
+
     pub async fn initialize(&self) -> Result<Value> {
         let response = self.request("initialize", initialize_params()).await?;
         self.notify("initialized", None)?;

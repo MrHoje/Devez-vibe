@@ -46,6 +46,7 @@ async function connect() {
   send({ method: "notifications/initialized" });
   const tools = await rpc("tools/list", {});
   assert.match(tools.tools.find((tool) => tool.name === "close_page").description, /including the last tab/);
+  assert.deepEqual(Object.keys(tools.tools.find((tool) => tool.name === "new_page").inputSchema.properties).sort(), ["background", "timeout", "url"]);
   const call = async (name, args = {}, expectError = false) => {
     const result = await rpc("tools/call", { name, arguments: args });
     const text = result.content.map((item) => item.text).join("\n");
@@ -73,6 +74,8 @@ try {
   const a = await connect();
   const b = await connect();
   await a.call("new_page", { url: base + "/broken" }, true);
+  // An isolated context would open a second window, so it is refused and leaves no tab.
+  assert.match(await a.call("new_page", { url: base + "/isolated", isolatedContext: "x" }, true), /isolatedContext is not available/);
   assert.doesNotMatch(await a.call("list_pages"), /^\d+:/m);
   const first = selected(await a.call("new_page", { url: base + "/first" }));
   const old = selected(await b.call("new_page", { url: base + "/second" }));
@@ -99,7 +102,7 @@ try {
   await click("Save");
   await a.call("close_page", { pageId: last });
   assert.doesNotMatch(await a.call("list_pages"), /^\d+:/m);
-  console.log("탭 재연결, 접속 실패 정리, 미저장 확인과 마지막 탭 닫기 검증을 통과했습니다.");
+  console.log("탭 재연결, 접속 실패 정리, 별도 창 차단, 미저장 확인과 마지막 탭 닫기 검증을 통과했습니다.");
 } finally {
   server.close();
   await Promise.all([...clients].map(stop => stop()));

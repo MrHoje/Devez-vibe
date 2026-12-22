@@ -12,6 +12,7 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::task::JoinSet;
 
 use crate::{
     app_server::{AppServer, AppServerClient, ServerEvent},
@@ -21,6 +22,7 @@ use crate::{
     },
     language::tr,
     open_code::{OpenCodeServer, is_open_code_model, is_open_code_request_id},
+    state::ModelProvider,
 };
 
 const CLAUDE_PREFERRED_PERMISSION_MODE: &str = "auto";
@@ -142,6 +144,8 @@ pub(crate) struct SessionPage {
 
 pub struct BackendServer {
     codex: Option<AppServer>,
+    picker_codex: JoinSet<Result<AppServer>>,
+    picker_claude: JoinSet<Result<Value>>,
     codex_unavailable_reason: Option<String>,
     open_code: Option<OpenCodeServer>,
     claude: ClaudeServer,
@@ -238,6 +242,8 @@ impl BackendServer {
         let resume_ids = route_resume_ids(&routes);
         Ok(Self {
             codex: None,
+            picker_codex: JoinSet::new(),
+            picker_claude: JoinSet::new(),
             codex_unavailable_reason: None,
             open_code: None,
             claude,
@@ -280,6 +286,44 @@ impl BackendServer {
         self.codex_unavailable_reason.as_deref()
     }
 
+    // 선택하기 전에는 연결 초기화와 모델 조회까지만 허용한다. 준비한 서버의
+    // 이벤트가 현재 대화로 흘러들지 않도록 실제 선택 전까지 별도로 보관한다.
+    pub(crate) fn prepare_picker(&mut self, target: Option<ModelProvider>) {
+        if target == Some(ModelProvider::Codex) && self.codex.is_none() {
+            if self.picker_codex.is_empty() {
+                let path = self.codex_path.clone();
+                self.picker_codex.spawn(async move {
+                    anyhow::ensure!(crate::state::codex_provider_enabled());
+                    launch_codex(&path).await
+                });
+            }
+        } else if !self.picker_codex.is_empty() {
+            let unused = std::mem::take(&mut self.picker_codex);
+            tokio::spawn(discard_picker_codex(unused));
+        }
+        if target == Some(ModelProvider::Claude) {
+            if self.picker_claude.is_empty() {
+                let client = self.claude.client();
+                let cwd = self.cwd.clone();
+                self.picker_claude.spawn(async move {
+                    anyhow::ensure!(crate::state::claude_provider_enabled());
+                    client.request("model/list", json!({ "cwd": cwd })).await
+                });
+            }
+        } else if !self.picker_claude.is_empty() {
+            self.picker_claude = JoinSet::new();
+        }
+    }
+
+    pub async fn activate_claude_catalog(&mut self) -> Value {
+        if let Some(Ok(Ok(catalog))) = self.picker_claude.join_next().await
+            && catalog["data"].as_array().is_some_and(|data| !data.is_empty())
+        {
+            return catalog;
+        }
+        self.claude_model_catalog().await
+    }
+
     pub async fn start_codex(&mut self) -> Result<()> {
         if self.codex.is_some() {
             return Ok(());
@@ -296,19 +340,13 @@ impl BackendServer {
             self.codex_unavailable_reason = Some(reason.clone());
             anyhow::bail!(reason);
         }
-        let devezcode_room = crate::devezcode::room_id();
-        let codex = match AppServer::spawn(&self.codex_path, devezcode_room.as_deref()).await {
-            Ok(codex) => codex,
-            Err(error) => {
+        // 사전 준비에 실패했거나 메뉴가 열린 사이 종료된 서버는 실제 선택 때 새로 시작한다.
+        let codex = match self.picker_codex.join_next().await {
+            Some(Ok(Ok(server))) if !server.is_closed() => server,
+            _ => launch_codex(&self.codex_path).await.inspect_err(|error| {
                 self.codex_unavailable_reason = Some(error.to_string());
-                return Err(error);
-            }
+            })?,
         };
-        if let Err(error) = codex.initialize().await {
-            self.codex_unavailable_reason = Some(error.to_string());
-            codex.shutdown().await;
-            return Err(error);
-        }
         self.codex_unavailable_reason = None;
         self.codex = Some(codex);
         Ok(())
@@ -1489,13 +1527,17 @@ impl BackendServer {
     pub async fn shutdown(self) {
         let Self {
             codex,
+            picker_codex,
+            picker_claude,
             open_code,
             claude,
             writes,
             ..
         } = self;
+        drop(picker_claude);
         tokio::join!(
             writes.flush(),
+            discard_picker_codex(picker_codex),
             async move {
                 if let Some(codex) = codex {
                     codex.shutdown().await;
@@ -3064,6 +3106,23 @@ fn tail_chars(value: &str, limit: usize) -> String {
     value.chars().skip(count - limit).collect()
 }
 
+async fn launch_codex(path: &Path) -> Result<AppServer> {
+    let room = crate::devezcode::room_id();
+    let server = AppServer::spawn(path, room.as_deref()).await?;
+    if let Err(error) = server.initialize().await {
+        server.shutdown().await;
+        return Err(error);
+    }
+    Ok(server)
+}
+
+async fn discard_picker_codex(mut servers: JoinSet<Result<AppServer>>) {
+    servers.abort_all();
+    if let Some(Ok(Ok(server))) = servers.join_next().await {
+        server.shutdown().await;
+    }
+}
+
 fn request_cwd(params: &Value) -> Option<PathBuf> {
     params.get("cwd").and_then(Value::as_str).map(PathBuf::from)
 }
@@ -3458,6 +3517,8 @@ mod tests {
         let cwd = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         BackendServer {
             codex: None,
+            picker_codex: JoinSet::new(),
+            picker_claude: JoinSet::new(),
             codex_unavailable_reason: None,
             open_code: None,
             claude: ClaudeServer::new(Path::new("node"), Path::new("claude"), &cwd).unwrap(),
