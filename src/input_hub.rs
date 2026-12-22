@@ -125,19 +125,23 @@ pub async fn next_event() -> Option<Incoming> {
     }
 }
 
-pub fn deferred_event() -> Option<Incoming> {
+fn deferred() -> std::sync::MutexGuard<'static, VecDeque<Incoming>> {
     hub()
         .deferred
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .pop_front()
+}
+
+pub fn deferred_event() -> Option<Incoming> {
+    deferred().pop_front()
 }
 
 /// Hands an event back for the event loop to process once the wait ends.
 pub fn defer(event: Incoming) {
-    hub()
-        .deferred
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push_back(event);
+    deferred().push_back(event);
+}
+
+/// 설정 적용 중에도 이미 읽은 전송 키가 다음 초안 뒤로 밀리지 않게 한다.
+pub fn defer_front(event: Incoming) {
+    deferred().push_front(event);
 }

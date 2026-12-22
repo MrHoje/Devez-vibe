@@ -61,7 +61,7 @@ use crossterm::event::{
     MouseEventKind,
 };
 use editor::Editor;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt, future::BoxFuture};
 use integrations::{McpServerInfo, PluginCatalog, PluginDetail};
 use language::tr;
 use paste::{BufferedText, BufferedTextTarget, ComposerInput, ComposerPasteBuffer, PasteBurst};
@@ -242,6 +242,11 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
     let startup_config = read_startup_config();
     let requested_model = requested_startup_model(cli.model.as_deref(), &provider_config);
     let requested_codex = requested_model.is_some_and(is_codex_model);
+    let requested_open_code = requested_model.is_some_and(open_code::is_open_code_model);
+    if requested_open_code {
+        // 명시한 모델이 저장된 기본값보다 우선한다. 연결 실패 시에는 아래에서 다시 선택하게 한다.
+        let _ = server.start_open_code().await;
+    }
     // Codex has to be up before the session and model lists are read: both skip their
     // Codex half while the app-server is down, so `dvz -r <gpt thread>` would resolve
     // against a Claude-only world — no GPT models to show, no GPT sessions to pick.
@@ -262,13 +267,15 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
         return Ok(());
     };
     let is_resuming = !resume_id.is_empty();
+    if is_resuming {
+        server.prepare_resume_runtime(&resume_id).await?;
+    }
     // The thread being resumed owns the runtime it was recorded under. Only a launch
     // that starts a new session falls back to the Claude-first default.
     let resumed_codex = is_resuming && server.thread_is_codex(&resume_id) && server.has_codex();
     let default_to_claude = requested_model.is_none() && !resumed_codex;
     let requested_claude = requested_model.is_some_and(claude::is_claude_model)
         || (is_resuming && claude::is_claude_thread(&resume_id));
-    let requested_open_code = requested_model.is_some_and(open_code::is_open_code_model);
     let fallback_to_claude = should_fallback_to_claude(server.has_codex(), requested_model);
     let mut codex_login_needed = false;
     let mut codex_account_error = None;
@@ -305,13 +312,37 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
         }
     };
 
-    let models_response = server
-        .request(
-            "model/list",
-            json!({ "includeHidden": false, "limit": 100 }),
-        )
-        .await?;
-    let models = parse_models(&models_response);
+    // 새 세션에서는 선택한 제공자만 조회한다. 재개할 때는 기록에 여러 제공자가 있을 수 있다.
+    let preview = (!is_resuming && requested_claude && state::claude_provider_enabled())
+        .then(|| parse_models(&claude::model_catalog()))
+        .filter(|models| requested_model.is_some_and(|requested| {
+            models.iter().any(|model| model.model == requested
+                && cli.effort.as_deref().is_none_or(|effort| model.supports_effort(effort)))
+        }));
+    let confirming_claude = preview.is_some();
+    let mut models = if is_resuming || prefer_open_code {
+        parse_models(&server.request("model/list", json!({ "includeHidden": false, "limit": 100 })).await?)
+    } else if requested_codex && server.has_codex() {
+        parse_models(&server.codex_model_catalog().await?)
+    } else if requested_open_code {
+        parse_models(&server.open_code_model_catalog(requested_model).await.unwrap_or_default())
+    } else if let Some(preview) = preview {
+        preview
+    } else {
+        parse_models(&server.claude_model_catalog().await)
+    };
+    // 표시 이름이나 이전 모델의 별칭은 제공자 접두사가 없을 수도 있다.
+    if !is_resuming && requested_codex && server.has_codex()
+        && requested_model.is_some_and(|query| !models.iter().any(|model| model.matches_query(query)))
+    {
+        models.extend(parse_models(&server.claude_model_catalog().await));
+    }
+    let missing_open_code = requested_model.filter(|requested| {
+        requested_open_code && !is_resuming && !models.iter().any(|model| model.matches_query(requested))
+    });
+    if models.is_empty() && missing_open_code.is_some() {
+        models = parse_models(&server.claude_model_catalog().await);
+    }
     if models.is_empty() {
         bail!(tr(
             "app-server가 사용 가능한 모델을 반환하지 않았습니다.",
@@ -338,15 +369,7 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
         cli.effort.as_deref(),
         &startup_config,
     )?;
-    let model_override = if is_resuming {
-        cli.model.clone()
-    } else {
-        Some(startup_model.model.clone())
-    };
-
-    // Everything the first frame shows — plan, cwd, account, model, limits, branch —
-    // is already known here. Only the session id arrives late, so the state is built
-    // now and the screen goes up before the slow `thread/start` round trip.
+    // 사용량과 세션 ID를 기다리지 않고 먼저 입력창을 연다.
     let mut state = AppState::new(
         String::new(),
         cwd.to_string_lossy().into_owned(),
@@ -373,6 +396,9 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
     // No runtime is connected until this machine has picked one, so a fresh
     // install opens the picker on the first frame rather than assuming.
     state.prompt_for_provider_if_unconnected();
+    if let Some(model) = missing_open_code {
+        state.require_provider_choice(model);
+    }
     if codex_login_needed {
         state.prompt_codex_login();
     }
@@ -388,28 +414,33 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
     let terminal = TerminalSession::enter(render_mode)?;
     let mut renderer = Renderer::new(theme::current(), render_mode);
     renderer.clear_screen()?;
-    let ui_result = start_session(
-        server,
-        &mut state,
-        &mut renderer,
-        cli,
-        &cwd,
-        &resume_id,
-        is_resuming,
-        model_override.as_deref(),
-        &startup_model.model,
-        &startup_model.effort,
-    )
-    .await;
+    let ui_result = async {
+        // 저장된 선택으로 입력창부터 연다. 실제 목록으로 모델과 추론 수준을 검증한 뒤에만 전송한다.
+        if confirming_claude {
+            state.set_host_activity(Some("Loading models".to_owned()));
+            let loaded = await_thread(ThreadWait::Catalog(server), &mut state, &mut renderer,
+                async { Ok(server.claude_model_catalog().await) }, None).await?;
+            let Startup::Ready { thread_response, .. } = loaded else { return Ok(()) };
+            let models = parse_models(&thread_response);
+            let actual = resolve_startup_model(&models, cli.model.as_deref(), cli.effort.as_deref(), &startup_config)?;
+            state.replace_models(models);
+            state.select_model_and_effort(&actual.model, Some(&actual.effort));
+            state.set_host_activity(None);
+        }
+        start_session(
+            server, &mut state, &mut renderer, cli, &cwd, &resume_id,
+            &startup_model.model, &startup_model.effort,
+        ).await
+    }.await;
     let _ = renderer.finish();
     drop(terminal);
     ui_result
 }
 
 /// Outcome of the pre-session loop.
-enum Startup {
+enum Startup<T> {
     Ready {
-        thread_response: Value,
+        thread_response: T,
         /// A prompt submitted while the session was still starting.
         queued: Option<String>,
     },
@@ -428,48 +459,20 @@ async fn start_session(
     cli: &Cli,
     cwd: &Path,
     resume_id: &str,
-    is_resuming: bool,
-    model_override: Option<&str>,
     requested_model_name: &str,
     requested_effort: &str,
 ) -> Result<()> {
+    let is_resuming = !resume_id.is_empty();
     state.set_host_loading(is_resuming);
-    if is_resuming {
-        server.prepare_resume_runtime(resume_id).await?;
-    }
     let claude = claude_session_settings(state);
-    let verbosity = state.model_verbosity();
-    // A fresh launch opens no session. The first prompt builds it, so the thread is
-    // named after the runtime the user actually sends on: starting one here named it
-    // after the launch default, and a provider picked before that first prompt had to
-    // borrow the session in under the other name.
     let thread = async {
-        if is_resuming {
-            start_or_resume_thread(
-                server,
-                Some(resume_id),
-                model_override,
-                cli.cwd.as_ref().map(|_| cwd),
-                cwd,
-                verbosity,
-                &claude,
-                cli.effort.as_deref(),
-                requested_effort,
-            )
-            .await
-        } else {
-            Ok(Value::Null)
-        }
+        if !is_resuming { return Ok(None); }
+        let params = launch_resume_params(resume_id, cli.model.as_deref(), cli.cwd.as_ref().map(|_| cwd),
+            &claude, cli.effort.as_deref());
+        request_resume_thread(server, params).await.map(Some)
     };
-    let startup = await_thread(
-        server,
-        state,
-        renderer,
-        thread,
-        read_runtime_account_plan(server, requested_model_name),
-        None,
-        false,
-    )
+    start_plan_read(server, state);
+    let startup = await_thread(ThreadWait::Start(server), state, renderer, thread, None)
     .await?;
     let Startup::Ready {
         thread_response,
@@ -478,17 +481,12 @@ async fn start_session(
     else {
         return Ok(());
     };
-    if thread_response.is_null() {
+    let Some(LoadedSession { response: thread_response, rollout }) = thread_response else {
         state.set_host_loading(false);
         return run_after_startup(server, state, renderer, queued).await;
-    }
-    apply_claude_account_metadata(state, &thread_response);
-
-    let thread = if is_resuming {
-        hydrate_thread_history(server, &thread_response).await?
-    } else {
-        thread_with_initial_turns(&thread_response)?
     };
+    apply_claude_account_metadata(state, &thread_response);
+    let thread = &thread_response["thread"];
     let thread_id = thread
         .get("id")
         .and_then(Value::as_str)
@@ -503,7 +501,7 @@ async fn start_session(
         .get("reasoningEffort")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
-        .or_else(|| is_resuming.then(|| cli.effort.clone()).flatten())
+        .or_else(|| cli.effort.clone())
         .unwrap_or_else(|| requested_effort.to_owned());
     validate_effort(state.models(), &actual_model, Some(&actual_effort))?;
     let actual_cwd = thread_response
@@ -512,35 +510,31 @@ async fn start_session(
         .unwrap_or_else(|| cwd.to_str().unwrap_or("."))
         .to_owned();
 
-    let rollout = is_resuming
-        .then(|| load_resumed_rollout(server, &thread_id))
-        .flatten();
     state.attach_thread(thread_id, actual_cwd, &actual_model, Some(&actual_effort));
     // A thread whose turns already moved to another runtime resumes from that
     // runtime's session, not from the id it is named after. The routing knows; the
     // thread id does not.
     state.note_resume_id(&server.resume_id(&state.thread_id));
     apply_deferred_startup_actions(server, state).await;
-    if is_resuming {
-        state.load_history(&thread, rollout.as_ref());
-        state.begin_cost_restore();
-        apply_resumed_token_usage(state, &thread_response, rollout.as_ref());
-    }
+    state.load_history(thread, rollout.as_ref());
+    state.begin_cost_restore();
+    apply_resumed_token_usage(state, &thread_response, rollout.as_ref());
     state.set_host_loading(false);
     run_after_startup(server, state, renderer, queued).await
 }
 
 /// 재개할 세션의 로컬 Codex rollout. rollout의 계획은 스크립트에 직접 적힌
 /// `tools.update_plan` 호출만 담으므로, 계획이 바뀔 때마다 저장한 기록이 더 늦으면 그것을 쓴다.
-fn load_resumed_rollout(server: &BackendServer, thread_id: &str) -> Option<rollout::Rollout> {
-    let rollout_id = server
-        .active_codex_thread_id(thread_id)
-        .unwrap_or_else(|| thread_id.to_owned());
-    let mut rollout = state::codex_home().and_then(|home| rollout::load(&home, &rollout_id))?;
-    if let Some(record) = server.saved_plan_record(thread_id) {
-        state::prefer_saved_plan(&mut rollout, &record);
-    }
-    Some(rollout)
+async fn load_resumed_rollout(server: &BackendServer, thread_id: &str) -> Option<rollout::Rollout> {
+    let id = server.active_codex_thread_id(thread_id).unwrap_or_else(|| thread_id.to_owned());
+    let visible = thread_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut rollout = rollout::load(&state::codex_home()?, &id)?;
+        if let Some(record) = BackendServer::saved_plan_record(&visible) {
+            state::prefer_saved_plan(&mut rollout, &record);
+        }
+        Some(rollout)
+    }).await.ok().flatten()
 }
 
 /// The screen is live and the session is either bound or still waiting for the first
@@ -695,17 +689,10 @@ async fn await_with_ticks<T>(
     }
 }
 
-/// Builds the session the first thread-bound action needs, on the selected runtime.
-/// Returns false when it could not be created, with the failure already on screen.
-async fn open_pending_thread(
-    server: &BackendServer,
-    state: &mut AppState,
-    renderer: &mut Renderer,
-) -> Result<bool> {
-    let model = state.selected_model_name().to_owned();
-    let params = new_thread_params(
+fn pending_thread_params(state: &AppState) -> Value {
+    new_thread_params(
         &state.cwd,
-        Some(&model),
+        Some(state.selected_model_name()),
         Some(state.service_tier()),
         // Codex accepts only `startup` or `clear` here and rejects the whole
         // request otherwise, so a session opened before the first prompt reports
@@ -714,7 +701,18 @@ async fn open_pending_thread(
         state.model_verbosity(),
         state.claude_permission_mode_setting().wire(),
         state.selected_effort(),
-    );
+    )
+}
+
+/// Builds the session the first thread-bound action needs, on the selected runtime.
+/// Returns false when it could not be created, with the failure already on screen.
+async fn open_pending_thread(
+    server: &BackendServer,
+    state: &mut AppState,
+    renderer: &mut Renderer,
+) -> Result<bool> {
+    let model = state.selected_model_name().to_owned();
+    let params = pending_thread_params(state);
     // Building a session can take seconds — Claude starts its CLI first — so the
     // screen stays live meanwhile.
     let response =
@@ -775,33 +773,38 @@ async fn attach_started_thread(
     true
 }
 
-/// Runs the full UI while `thread/start` is still in flight: the screen is live,
-/// the composer accepts typing, and the account plan drops in as soon as it lands.
-/// Used both at launch and by `/new`, so the wait always looks the same. With
-/// `hold_session_keys`, the keys that act on the session wait for it instead
-/// (see [`waits_for_session`]), so nothing is sent while it is being built.
-async fn await_thread(
-    server: &BackendServer,
+enum ThreadWait<'a> {
+    Start(&'a BackendServer),
+    Send(&'a BackendServer),
+    Catalog(&'a BackendServer),
+    Provider,
+}
+
+async fn await_thread<T>(
+    wait: ThreadWait<'_>,
     state: &mut AppState,
     renderer: &mut Renderer,
-    thread: impl Future<Output = Result<Value>>,
-    plan: impl Future<Output = AccountPlan>,
+    thread: impl Future<Output = Result<T>>,
     mut side_exit_key_guard: Option<Instant>,
-    hold_session_keys: bool,
-) -> Result<Startup> {
+) -> Result<Startup<T>> {
+    let server = match wait {
+        ThreadWait::Start(server) | ThreadWait::Send(server) | ThreadWait::Catalog(server) => Some(server),
+        ThreadWait::Provider => None,
+    };
     let mut composer_paste = ComposerPasteBuffer::new();
     let mut preedit_capture = PreeditCapture::new();
     let mut alt_code = AltCodeKeys::default();
     let mut spinner_tick = tokio::time::interval(Duration::from_millis(120));
     spinner_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut queued = None;
-    let mut held: Option<Vec<input_hub::Incoming>> = hold_session_keys.then(Vec::new);
-    let mut plan_pending = true;
+    let mut held = (!matches!(wait, ThreadWait::Start(_))).then(Vec::new);
     let mut redraw = true;
     tokio::pin!(thread);
-    tokio::pin!(plan);
 
     loop {
+        if let ThreadWait::Catalog(server) = wait {
+            prepare_composer(server, state);
+        }
         if redraw {
             draw(state, renderer)?;
         }
@@ -812,9 +815,8 @@ async fn await_thread(
                 // The buffer ends with this wait, so text still being classified
                 // lands now rather than with it.
                 flush_composer_paste_now(state, &mut composer_paste);
-                // In practice the plan lands first, but never drop it on the floor.
-                if plan_pending {
-                    state.set_account_plan(plan.as_mut().await);
+                if matches!(wait, ThreadWait::Provider) {
+                    state.protect_provider_draft(held.as_ref().is_some_and(|events| !events.is_empty()));
                 }
                 for event in held.take().into_iter().flatten() {
                     input_hub::defer(event);
@@ -824,13 +826,22 @@ async fn await_thread(
                     queued,
                 });
             }
-            account_plan = &mut plan, if plan_pending => {
-                plan_pending = false;
-                state.set_account_plan(account_plan);
+            result = next_read(&mut state.reads.sessions), if server.is_some() =>
+                finish_session_list(server.expect("session list"), state, result),
+            account = next_read(&mut state.reads.account) => {
+                apply_account(state, account);
                 Action::None
             }
             event = input_hub::next_event() => {
                 match event {
+                    // 복원이나 턴 시작을 기다린 뒤 먼저 도착한 휴대폰 설정부터 적용한다.
+                    Some(Ok(Event::Key(key)))
+                        if state.is_host_enter(&key)
+                            && !state.has_pending_interaction() && devezcode::command_pending() =>
+                    {
+                        held.get_or_insert_default().push(Ok(Event::Key(key)));
+                        Action::Tick(false)
+                    }
                     // 아직 turn/start 전이면 보류한 요청만 거둔다. 입력 중인 새 초안이 우선이다.
                     Some(Ok(Event::Key(key)))
                         if held.as_ref().is_some_and(Vec::is_empty)
@@ -886,7 +897,9 @@ async fn await_thread(
                             .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT);
                         if !passes {
                             action
-                        } else if key.code == KeyCode::Tab || sends && !state.enter_steers() {
+                        } else if key.code == KeyCode::Tab || matches!(wait, ThreadWait::Provider)
+                            || sends && !state.enter_steers()
+                        {
                             if let Some(held) = held.as_mut() {
                                 if host_enter {
                                     state.host_enter_pending = true;
@@ -1010,17 +1023,16 @@ async fn await_thread(
             action => action,
         };
         match hold_until_thread(state, action, &mut queued) {
-            // Listing sessions is the one server call the wait makes itself. It goes
-            // straight to the RPC rather than through `execute_action`, which would
-            // make the two mutually recursive — `/resume` waits the same way.
-            Some(Action::OpenResume) => open_resume_picker(server, state).await,
-            Some(Action::ShowStatus) => {
-                refresh_account(server, state).await;
-                state.show_status();
+            Some(Action::OpenResume) => {
+                if let Some(server) = server { open_resume_picker(server, state); }
             }
-            Some(Action::ShowUsage) => {
-                refresh_account(server, state).await;
-                state.show_usage();
+            Some(action @ (Action::ShowStatus | Action::ShowUsage)) => {
+                if let Some(server) = server { refresh_account(server, state).await; }
+                if matches!(action, Action::ShowStatus) {
+                    state.show_status();
+                } else {
+                    state.show_usage();
+                }
             }
             Some(action) => {
                 if execute_local_action(state, renderer, action)? {
@@ -1042,13 +1054,12 @@ async fn await_session_request(
     method: &str,
     params: Value,
 ) -> Result<Option<Result<Value>>> {
-    let plan = std::future::ready(state.account_plan().clone());
     let mut answer = None;
     let request = async {
         answer = Some(server.request(method, params).await);
         Ok(Value::Null)
     };
-    let waited = await_thread(server, state, renderer, request, plan, None, true).await?;
+    let waited = await_thread(ThreadWait::Send(server), state, renderer, request, None).await?;
     Ok(match waited {
         Startup::Ready { queued, .. } => {
             // Sends steer while a session opens (see `defer_steer`); none queue.
@@ -1244,19 +1255,17 @@ fn hold_until_thread(
 
 /// Fills the resume picker from `thread/list`. Shared so the picker looks the same
 /// whether it is opened from a live session or from a session still starting up.
-async fn open_resume_picker(server: &BackendServer, state: &mut AppState) {
-    match list_sessions(
-        server,
-        Some(Path::new(&state.cwd)),
-        None,
-        100,
-        Some(state.selected_model_name()),
-    )
-    .await
-    {
-        Ok(sessions) => state.open_session_picker(sessions),
-        Err(error) => state.push_notice(BlockKind::Error, "Session list failed", error.to_string()),
-    }
+fn open_resume_picker(server: &BackendServer, state: &mut AppState) {
+    let params = session_list_params(Some(Path::new(&state.cwd)), None, 100, Some(state.selected_model_name()));
+    state.begin_session_list();
+    state.reads.sessions = Some(server.fetch_session_list(params).boxed());
+}
+
+fn finish_session_list(server: &BackendServer, state: &mut AppState, result: Result<backend::SessionPage>) -> Action {
+    if !state.session_list_pending() { return Action::Tick(false); }
+    state.finish_session_list(result
+        .map(|page| parse_session_list(server.finish_session_list(page)))
+        .map_err(|error| error.to_string()))
 }
 
 async fn resolve_startup_session(
@@ -1280,7 +1289,7 @@ async fn resolve_startup_session(
     match cli.resume.as_deref() {
         None => Ok(Some(String::new())),
         Some("") => {
-            let sessions = list_sessions(server, Some(cwd), None, 100, provider_model).await?;
+            let sessions = list_sessions(server, Some(cwd), None, 100, provider_model);
             let mode = renderer::load_render_mode(cli.renderer.as_deref())?;
             choose_startup_session(sessions, cwd, mode).await
         }
@@ -1291,14 +1300,16 @@ async fn resolve_startup_session(
 }
 
 async fn choose_startup_session(
-    sessions: Vec<SessionInfo>,
+    sessions: impl Future<Output = Result<Vec<SessionInfo>>>,
     cwd: &Path,
     mode: RenderMode,
 ) -> Result<Option<String>> {
     let terminal = TerminalSession::enter(mode)?;
     let mut renderer = Renderer::new(theme::current(), mode);
     renderer.clear_screen()?;
-    let mut picker = SessionPicker::new(sessions, cwd.to_string_lossy().into_owned(), None);
+    let mut picker = SessionPicker::loading(cwd.to_string_lossy().into_owned(), None);
+    let mut pending = true;
+    tokio::pin!(sessions);
     let editor = Editor::default();
     let mut events = EventStream::new();
     let mut paste_burst = PasteBurst::new();
@@ -1356,7 +1367,20 @@ async fn choose_startup_session(
                 side_panel_integrations: Vec::new(),
             },
         )?;
-        match events.next().await {
+        let event = tokio::select! {
+            result = &mut sessions, if pending => {
+                pending = false;
+                match result {
+                    Err(error) => break Err(error),
+                    Ok(rows) => {
+                        if let Some(id) = picker.fill(rows) { break Ok(Some(id)); }
+                        continue;
+                    }
+                }
+            }
+            event = events.next() => event,
+        };
+        match event {
             Some(Ok(Event::Key(key))) if preedit_capture.claims(&key) => {
                 // The picker has no composer to show a preedit in.
                 preedit_capture.observe(alt_code.normalize(key));
@@ -1714,15 +1738,7 @@ fn draw_conversations(
     let main_committed = main.drain_committed();
     let btw_committed = btw.drain_committed();
     let main_view = main.view();
-    devezcode::publish_chat(
-        &main_committed,
-        &main_discarded,
-        &main_view.live_blocks,
-        main.mobile_question(),
-        main.host_busy(),
-        || main.mobile_settings(),
-        || main.mobile_subagents(),
-    );
+    devezcode::publish_chat(main, &main_committed, &main_discarded, &main_view.live_blocks);
     let result = renderer.render_split(
         &main_committed,
         main_view,
@@ -1898,6 +1914,23 @@ async fn execute_split_conversation_action(
     }
 }
 
+fn prepare_composer(server: &BackendServer, state: &mut AppState) {
+    if let Some((thread, model)) = &state.preparing_model
+        && (thread != &state.thread_id || model != state.selected_model_name() || state.busy)
+    {
+        if !state.busy {
+            server.discard_prepared_thread(model);
+        }
+        state.preparing_model = None;
+    }
+    if state.preparing_model.is_none() && state.can_prepare_thread()
+        && server.needs_thread(&state.thread_id, state.selected_model_name())
+    {
+        server.prepare_thread(&state.thread_id, pending_thread_params(state));
+        state.preparing_model = Some((state.thread_id.clone(), state.selected_model_name().to_owned()));
+    }
+}
+
 async fn event_loop(
     server: &mut BackendServer,
     state: &mut AppState,
@@ -1939,6 +1972,7 @@ async fn event_loop(
     draw(state, renderer)?;
 
     loop {
+        if !state.host_loading() { prepare_composer(server, state); }
         if let Some(thread_id) = state.take_cost_restore() {
             cost_restore_rx = Some(start_cost_restore(thread_id));
         }
@@ -1949,45 +1983,9 @@ async fn event_loop(
         if steered {
             draw_conversations(state, &mut btw_state, split_focus, renderer)?;
         }
-        let subagent_probes = state.take_codex_subagent_probes();
-        if !subagent_probes.is_empty() {
-            let mut changed = false;
-            for (id, running) in codex_subagent_statuses(server, subagent_probes).await {
-                changed |= state.resolve_codex_subagent_probe(&id, running);
-            }
-            if changed {
-                draw_conversations(state, &mut btw_state, split_focus, renderer)?;
-            }
-        }
-        // A quiet turn is asked about rather than assumed dead. Only a runtime that
-        // answers "not running" ends the wait, so a long think is never cut short.
-        if let Some(turn_id) = state.take_stall_probe()
-            && !turn_is_running(server, &state.thread_id, &turn_id).await
-            && state.resolve_stall_probe(&turn_id)
-        {
-            let action = state
-                .take_queued_prompt()
-                .map(|queued| state.start_queued_prompt(queued))
-                .unwrap_or(Action::None);
-            let handoff = matches!(&action, Action::Submit(_))
-                .then(|| provider_handoff_snapshot(state, renderer));
-            if btw_state.is_some() {
-                if execute_split_conversation_action(
-                    server,
-                    state,
-                    renderer,
-                    &management_tx,
-                    action,
-                    handoff,
-                )
-                .await?
-                {
-                    break;
-                }
-            } else if execute_action(server, state, renderer, &management_tx, action).await? {
-                break;
-            }
-            draw_conversations(state, &mut btw_state, split_focus, renderer)?;
+        start_background_reads(server, state, true);
+        if let Some(side) = btw_state.as_mut() {
+            start_background_reads(server, side, false);
         }
         // A session picked while the previous one was still starting is switched to
         // here. The event loop is the only place that can drive it: the wait it was
@@ -2128,7 +2126,15 @@ async fn event_loop(
                             // Rex replaces marked text with backspaces followed by new characters.
                             rex_composer_paint_at.get_or_insert(Instant::now() + Duration::from_millis(55));
                         }
-                        if let Some(action) = handle_host_enter(input_state, renderer, key) {
+                        // 설정과 질문이 별도로 온다. 조합 프레임을 다 읽은 뒤 설정을 먼저
+                        // 적용하고 같은 Enter를 뒤따르는 입력보다 앞에 돌려놓는다.
+                        if (!has_btw || split_focus == SplitFocus::Main)
+                            && input_state.is_host_enter(&key)
+                            && let Some(action) = take_phone_action(input_state, renderer)
+                        {
+                            input_hub::defer_front(Ok(Event::Key(key)));
+                            action
+                        } else if let Some(action) = handle_host_enter(input_state, renderer, key) {
                             action
                         } else if let Some(next_focus) =
                             btw_focus_after_key(has_btw, split_focus, &key)
@@ -2383,9 +2389,7 @@ async fn event_loop(
                             }
                             let interrupt_after_start = method == "turn/started"
                                 && target.take_pending_interrupt().is_some();
-                            if target.take_account_refresh() {
-                                refresh_account(server, target).await;
-                            }
+
                             if interrupt_after_start {
                                 Action::Interrupt
                             } else if method == "turn/completed"
@@ -2470,6 +2474,19 @@ async fn event_loop(
                 state.push_update_available(&latest);
                 Action::None
             }
+            update = state.reads.next() => {
+                action_focus = SplitFocus::Main;
+                apply_background_read(server, state, update)
+            }
+            update = async {
+                match btw_state.as_mut() {
+                    Some(side) => side.reads.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                action_focus = SplitFocus::Btw;
+                apply_background_read(server, btw_state.as_mut().expect("side read"), update)
+            }
             Some(restored) = recv_cost_restore(&mut cost_restore_rx) => {
                 state.apply_restored_cost(&restored.thread_id, restored.ledger);
                 Action::None
@@ -2550,16 +2567,12 @@ async fn event_loop(
                 // Keep the host in step even when only the spinner is painted.
                 // Always publish the main pane, regardless of BTW focus.
                 sync_host_state(state, renderer);
-                // 휴대폰 설정 시트의 명령은 컴포저를 거치지 않고 메인 대화에 바로 적용한다.
-                // 질문이나 선택 창이 열려 있으면 명령이 버려지므로 닫힐 때까지 꺼내지 않는다.
-                if !state.has_pending_interaction()
-                    && let Some(command) = devezcode::take_command()
+                if !state.host_enter_pending && !preedit_capture.in_frame()
+                    && !composer_paste.is_buffering()
+                    && let Some(action) = take_phone_action(state, renderer)
                 {
                     action_focus = SplitFocus::Main;
-                    match scroll_row_command(renderer, &command) {
-                        Some(redraw) => Action::Tick(redraw),
-                        None => state.run_phone_command(&command),
-                    }
+                    action
                 } else {
                     let main_tick = state.render_tick();
                     let btw_tick = btw_state.as_mut().map(AppState::render_tick);
@@ -2601,7 +2614,7 @@ async fn event_loop(
         let split_handoff = (btw_state.is_some()
             && action_focus == SplitFocus::Main
             && matches!(&action, Action::Submit(_)))
-        .then(|| provider_handoff_snapshot(state, renderer));
+        .then(|| turn_handoff(server, state, renderer));
         let mut select_all_pending = false;
         // The setting is saved once for both split panes, so both follow it.
         if let Action::PersistPromptSuggestions(enabled) = &action {
@@ -2657,18 +2670,10 @@ async fn event_loop(
             }
             action => execute_action(server, state, renderer, &management_tx, action).await?,
         };
-        sync_subagent_watch(server, state).await;
         state.settle_background_tasks();
         if let Some(btw) = btw_state.as_mut() {
             btw.settle_background_tasks();
         }
-        // 새 출력은 조용한 회차에 와도 다시 그리고, 부분 갱신으로 넘기지 않는다.
-        let mut output_arrived = sync_task_output(server, state).await;
-        if let Some(btw) = btw_state.as_mut() {
-            output_arrived |= sync_task_output(server, btw).await;
-        }
-        animation_tick &= !output_arrived;
-        let redraw = redraw || output_arrived;
         if returning_from_side {
             side_exit_key_guard = Some(Instant::now() + SIDE_EXIT_KEY_SETTLE);
         }
@@ -2738,6 +2743,18 @@ async fn event_loop(
         }
     }
     Ok(())
+}
+
+fn take_phone_action(state: &mut AppState, renderer: &mut Renderer) -> Option<Action> {
+    // 선택지나 승인 창이 열려 있으면 명령이 버려지므로 닫힐 때까지 꺼내지 않는다.
+    if state.has_pending_interaction() {
+        return None;
+    }
+    let command = devezcode::take_command()?;
+    Some(match scroll_row_command(renderer, &command) {
+        Some(redraw) => Action::Tick(redraw),
+        None => state.run_phone_command(&command),
+    })
 }
 
 /// DevezCode's scroll overlay hands the view back with `/scroll-row N` (row N on
@@ -3429,7 +3446,7 @@ async fn run_action(
         }
         Action::Submit(text) => {
             renderer.scroll_to_bottom();
-            let handoff = provider_handoff_snapshot(state, renderer);
+            let handoff = turn_handoff(server, state, renderer);
             // The prompt and its waiting state reach the screen before the request
             // is awaited. A turn that has to build a runtime session first — the
             // first prompt after a provider switch — would otherwise hold the frame
@@ -3507,9 +3524,8 @@ async fn run_action(
                     );
                     draw(state, renderer)?;
                     let destination = path.clone();
-                    let account_plan = state.account_plan().clone();
                     let result = await_thread(
-                        server,
+                        ThreadWait::Start(server),
                         state,
                         renderer,
                         async {
@@ -3530,9 +3546,7 @@ async fn run_action(
                                 None => Ok(Value::Null),
                             }
                         },
-                        std::future::ready(account_plan),
                         None,
-                        false,
                     )
                     .await;
                     state.set_host_loading(false);
@@ -3574,15 +3588,22 @@ async fn run_action(
                 }
             }
         }
-        Action::OpenResume => open_resume_picker(server, state).await,
+        Action::OpenResume => open_resume_picker(server, state),
         Action::ResumeThread(target) => {
             return resume_thread(server, state, renderer, &target).await;
+        }
+        Action::ActivateClaude(query) => {
+            begin_provider_change(state, renderer, "Claude")?;
+            let catalog = await_provider(state, renderer, server.claude_model_catalog()).await?;
+            state.set_provider_changing(None);
+            let next = state.activate_claude_models(parse_models(&catalog), query.as_deref());
+            return Box::pin(run_action(server, state, renderer, management_tx, next)).await;
         }
         Action::ActivateCodex => activate_codex(server, state, renderer).await?,
         Action::ActivateOpenCode => {
             // 2.x keeps credentials out of `auth.json`, so a miss there asks OpenCode.
             if open_code::has_connected_provider()
-                || await_with_activity(state, renderer, server.open_code_connected()).await?
+                || await_provider(state, renderer, server.open_code_connected()).await?
             {
                 activate_open_code(server, state, renderer).await?;
             } else {
@@ -5015,7 +5036,19 @@ async fn run_action(
     Ok(false)
 }
 
-/// `/new`, wiped first and loaded after: the transcript clears and the fresh
+// 전환 중 들어온 키를 한꺼번에 재생하면 Enter까지 붙여넣기의 줄바꿈으로 묶인다.
+// 입력 시점에 글자와 붙여넣기를 구분하고 전송 키만 새 제공자가 정해진 뒤 처리한다.
+async fn await_provider<T>(
+    state: &mut AppState,
+    renderer: &mut Renderer,
+    request: impl Future<Output = T>,
+) -> Result<T> {
+    match await_thread(ThreadWait::Provider, state, renderer, async { Ok(request.await) }, None).await? {
+        Startup::Ready { thread_response, .. } => Ok(thread_response),
+        Startup::Quit => bail!(tr("터미널 입력이 닫혔습니다.", "Terminal input closed.")),
+    }
+}
+
 /// Brings the Codex app-server up and moves the session onto it. Reached from
 /// `/provider`, both when Codex is already connected and right after the pick
 /// that connected it.
@@ -5025,19 +5058,10 @@ async fn activate_codex(
     renderer: &mut Renderer,
 ) -> Result<()> {
     begin_provider_change(state, renderer, "Codex")?;
-    match await_with_activity(state, renderer, server.start_codex()).await? {
-        Ok(()) => match await_with_activity(
-            state,
-            renderer,
-            server.request(
-                "model/list",
-                json!({ "includeHidden": false, "limit": 100 }),
-            ),
-        )
-        .await?
-        {
+    match await_provider(state, renderer, server.start_codex()).await? {
+        Ok(()) => match await_provider(state, renderer, server.codex_model_catalog()).await? {
             Ok(response) => {
-                state.replace_models(parse_models(&response));
+                state.replace_codex_models(parse_models(&response));
                 state.switch_to_codex();
             }
             Err(error) => {
@@ -5072,19 +5096,10 @@ async fn activate_open_code(
     renderer: &mut Renderer,
 ) -> Result<()> {
     begin_provider_change(state, renderer, "OpenCode")?;
-    match await_with_activity(state, renderer, server.start_open_code()).await? {
-        Ok(()) => match await_with_activity(
-            state,
-            renderer,
-            server.request(
-                "model/list",
-                json!({ "includeHidden": false, "limit": 100 }),
-            ),
-        )
-        .await?
-        {
+    match await_provider(state, renderer, server.start_open_code()).await? {
+        Ok(()) => match await_provider(state, renderer, server.open_code_model_catalog(None)).await? {
             Ok(response) => {
-                state.replace_models(parse_models(&response));
+                state.replace_open_code_models(parse_models(&response));
                 state.switch_to_open_code();
                 // 전환 직후 헤더가 이전 런타임의 계정·플랜을 들고 있지 않게 한다.
                 refresh_account(server, state).await;
@@ -5374,7 +5389,7 @@ async fn resume_into_state(
     state.begin_thread_switch();
     state.set_host_loading(true);
 
-    let (response, queued) = match await_switch(
+    let (LoadedSession { response, rollout }, queued) = match await_switch(
         server,
         state,
         renderer,
@@ -5397,7 +5412,6 @@ async fn resume_into_state(
             return Ok(Switched::Failed);
         }
     };
-    let rollout = load_resumed_rollout(server, &resumed.id);
     state.attach_thread(
         resumed.id,
         resumed.cwd,
@@ -5405,14 +5419,7 @@ async fn resume_into_state(
         resumed.effort.as_deref(),
     );
     state.note_resume_id(&server.resume_id(&state.thread_id));
-    let history = match hydrate_thread_history(server, &response).await {
-        Ok(history) => history,
-        Err(error) => {
-            abandon_thread_switch(state, previous_thread, error.to_string());
-            return Ok(Switched::Failed);
-        }
-    };
-    state.load_history(&history, rollout.as_ref());
+    state.load_history(&response["thread"], rollout.as_ref());
     state.begin_cost_restore();
     apply_resumed_token_usage(state, &response, rollout.as_ref());
     // A Claude session the bridge kept alive may still be mid-turn.
@@ -5433,10 +5440,14 @@ async fn resume_into_state(
     Ok(Switched::Done(queued))
 }
 
-/// How a `/new` or `/resume` wait ended.
+struct LoadedSession {
+    response: Value,
+    rollout: Option<rollout::Rollout>,
+}
+
 enum Switch {
     Ready {
-        response: Value,
+        response: LoadedSession,
         /// A prompt submitted while the switch was in flight.
         queued: Option<String>,
     },
@@ -5446,27 +5457,17 @@ enum Switch {
     Failed,
 }
 
-/// Shared wait for `/new` and `/resume`. Refreshes the account plan alongside the
-/// switch — it is far quicker, so the credits land on the new screen long before
-/// the session does.
+/// 세션이나 사용량 조회 중 입력한 질문은 준비된 대화에서 한 번만 처리한다.
 async fn await_switch(
     server: &BackendServer,
     state: &mut AppState,
     renderer: &mut Renderer,
     previous_thread: String,
-    request: impl Future<Output = Result<Value>>,
+    request: impl Future<Output = Result<LoadedSession>>,
     side_exit_key_guard: Option<Instant>,
 ) -> Result<Switch> {
-    let model = state.selected_model_name().to_owned();
-    match await_thread(
-        server,
-        state,
-        renderer,
-        request,
-        read_runtime_account_plan(server, &model),
-        side_exit_key_guard,
-        false,
-    )
+    start_plan_read(server, state);
+    match await_thread(ThreadWait::Start(server), state, renderer, request, side_exit_key_guard)
     .await
     {
         Ok(Startup::Ready {
@@ -5601,9 +5602,8 @@ struct ResumedThread {
 }
 
 fn parse_resumed_thread(response: &Value) -> Result<ResumedThread> {
-    let thread = thread_with_initial_turns(response)?;
-    let id = thread
-        .get("id")
+    let id = response
+        .pointer("/thread/id")
         .and_then(Value::as_str)
         .context(tr("재개한 thread에 id가 없습니다.", "The resumed thread has no id."))?
         .to_owned();
@@ -5631,12 +5631,12 @@ fn parse_resumed_thread(response: &Value) -> Result<ResumedThread> {
 
 /// `thread/resume` returns requested turns in a top-level page. Normalize that
 /// page back into the `thread.turns` shape consumed by `AppState::load_history`.
-fn thread_with_initial_turns(response: &Value) -> Result<Value> {
+fn thread_with_initial_turns(response: &mut Value) -> Result<Value> {
     let mut thread = response
-        .get("thread")
+        .get_mut("thread")
         .context(tr("thread/resume 응답에 thread가 없습니다.", "The thread/resume response has no thread."))?
-        .clone();
-    if let Some(turns) = response.pointer("/initialTurnsPage/data").cloned() {
+        .take();
+    if let Some(turns) = response.pointer_mut("/initialTurnsPage/data").map(Value::take) {
         thread
             .as_object_mut()
             .context(tr(
@@ -5658,8 +5658,7 @@ fn thread_with_initial_turns(response: &Value) -> Result<Value> {
 
 /// Hydrates every turn page before rendering. The resume response is only a
 /// bootstrap: list from the first page again because it may omit `nextCursor`.
-async fn hydrate_thread_history(server: &BackendServer, response: &Value) -> Result<Value> {
-    let mut thread = thread_with_initial_turns(response)?;
+async fn hydrate_thread_history(server: &BackendServer, mut thread: Value) -> Result<Value> {
     let thread_id = thread
         .get("id")
         .and_then(Value::as_str)
@@ -5670,17 +5669,17 @@ async fn hydrate_thread_history(server: &BackendServer, response: &Value) -> Res
     let mut turns = Vec::new();
 
     loop {
-        let page = server
+        let mut page = server
             .request(
                 "thread/turns/list",
                 turns_list_params(&thread_id, cursor.as_deref()),
             )
             .await?;
         let data = page
-            .get("data")
-            .and_then(Value::as_array)
+            .get_mut("data")
+            .and_then(Value::as_array_mut)
             .context(tr("thread/turns/list 응답에 data가 없습니다.", "The thread/turns/list response has no data."))?;
-        turns.extend(data.iter().cloned());
+        turns.append(data);
         let Some(next) = page
             .get("nextCursor")
             .and_then(Value::as_str)
@@ -7075,7 +7074,18 @@ fn open_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn provider_handoff_snapshot(state: &AppState, renderer: &Renderer) -> Value {
+fn last_handoff_block(state: &AppState, renderer: &Renderer) -> u64 {
+    renderer.last_history_block_id().max(state.last_pending_handoff_block_id())
+}
+
+fn turn_handoff(server: &BackendServer, state: &AppState, renderer: &Renderer) -> Value {
+    if state.thread_pending() || !server.needs_handoff(&state.thread_id, state.selected_model_name()) {
+        return json!({"lastBlockId": last_handoff_block(state, renderer)});
+    }
+    json!(provider_handoff_snapshot(state, renderer))
+}
+
+fn provider_handoff_snapshot(state: &AppState, renderer: &Renderer) -> backend::ProviderHandoff {
     let mut blocks = renderer.provider_handoff_blocks();
     for pending in state.pending_provider_handoff_blocks() {
         if let Some(existing) = blocks.iter_mut().find(|block| block.id == pending.id) {
@@ -7084,26 +7094,9 @@ fn provider_handoff_snapshot(state: &AppState, renderer: &Renderer) -> Value {
             blocks.push(pending);
         }
     }
-    let entries = blocks
-        .into_iter()
-        .map(|block| {
-            json!({
-                "id": block.id,
-                "kind": block.kind,
-                "title": block.title,
-                "body": block.body,
-                "responseDurationMs": block.response_duration_ms
-            })
-        })
-        .collect::<Vec<_>>();
-    json!({
-        "lastBlockId": renderer
-            .last_history_block_id()
-            .max(state.last_pending_handoff_block_id()),
-        "cwd": state.cwd,
-        "plan": state.provider_handoff_plan(),
-        "entries": entries
-    })
+    backend::ProviderHandoff::from_blocks(
+        last_handoff_block(state, renderer), &state.cwd, state.provider_handoff_plan(), blocks,
+    )
 }
 
 async fn start_turn(
@@ -7873,15 +7866,7 @@ fn draw(state: &mut AppState, renderer: &mut Renderer) -> Result<()> {
     renderer.remove_history_blocks(&discarded_prompt_ids)?;
     let committed = state.drain_committed();
     let view = state.view();
-    devezcode::publish_chat(
-        &committed,
-        &discarded_prompt_ids,
-        &view.live_blocks,
-        state.mobile_question(),
-        state.host_busy(),
-        || state.mobile_settings(),
-        || state.mobile_subagents(),
-    );
+    devezcode::publish_chat(state, &committed, &discarded_prompt_ids, &view.live_blocks);
     let view_elapsed = draw_started.elapsed();
     let live_blocks = view.live_blocks.len();
     let live_bytes = view
@@ -7963,75 +7948,137 @@ fn start_login_flow(state: &mut AppState, method: LoginMethod, response: &Value)
     }
 }
 
-/// Re-reads the identity and entitlements after a login or an `account/updated`
-/// notification. Best-effort: a failure leaves the previous values in place.
-/// Asks the runtime whether the turn the activity row is waiting on is still
-/// running. Every uncertain answer — an unsupported runtime, an error, a reply
-/// that never comes — reads as "running", so the wait is only ever ended by the
-/// runtime saying so outright.
-async fn turn_is_running(server: &BackendServer, thread_id: &str, turn_id: &str) -> bool {
-    const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+type AccountRead = (Option<String>, Option<AccountPlan>);
+type ReadSlot<T> = Option<BoxFuture<'static, T>>;
 
-    let params = json!({ "threadId": thread_id, "turnId": turn_id });
-    let Ok(Ok(status)) = timeout(PROBE_TIMEOUT, server.request("turn/status", params)).await else {
-        return true;
-    };
-    // The bridge restarted and has no such session: nothing is running.
-    if status.get("sessionMissing").and_then(Value::as_bool) == Some(true) {
-        return false;
-    }
-    if status.get("known").and_then(Value::as_bool) != Some(true) {
-        return true;
-    }
-    status
-        .get("running")
-        .and_then(Value::as_bool)
-        .unwrap_or(true)
+#[derive(Default)]
+pub(crate) struct BackgroundReads {
+    account: ReadSlot<AccountRead>,
+    sessions: ReadSlot<Result<backend::SessionPage>>,
+    stall: ReadSlot<(String, Instant, bool)>,
+    children: ReadSlot<(Instant, Vec<(String, Option<bool>)>)>,
+    output: ReadSlot<(String, Instant, Option<Value>)>,
+    watch: ReadSlot<Result<Value>>,
 }
 
-/// Codex does not emit a periodic child heartbeat. Re-read every quiet child in
-/// parallel so a long command remains visible while a missed terminal event is
-/// still bounded. Unknown/error replies are deliberately left to the state's
-/// retry counter rather than guessed terminal here.
-/// 본문에 띄운 하위 에이전트가 바뀌면 브리지가 지켜볼 기록도 바꾼다.
-async fn sync_subagent_watch(server: &BackendServer, state: &mut AppState) {
-    if let Some(id) = state.take_subagent_watch_change()
-        && let Err(error) = server
-            .request("subagent/watch", json!({ "threadId": state.thread_id, "id": id }))
-            .await
-    {
-        state.push_notice(BlockKind::Error, "Subagent view failed", error.to_string());
+enum BackgroundRead {
+    Account(AccountRead),
+    Sessions(Result<backend::SessionPage>),
+    Stall(String, Instant, bool),
+    Children(Instant, Vec<(String, Option<bool>)>),
+    Output(String, Instant, Option<Value>),
+    Watch(Result<Value>),
+}
+
+// 완료될 때만 슬롯을 비운다. 키나 스트림이 먼저 도착하면 다음 회차에 같은 조회를 이어 간다.
+async fn next_read<T>(slot: &mut ReadSlot<T>) -> T {
+    let Some(future) = slot.as_mut() else { return std::future::pending().await };
+    let result = future.await;
+    *slot = None;
+    result
+}
+
+impl BackgroundReads {
+    async fn next(&mut self) -> BackgroundRead {
+        tokio::select! {
+            account = next_read(&mut self.account) => BackgroundRead::Account(account),
+            result = next_read(&mut self.sessions) => BackgroundRead::Sessions(result),
+            (id, at, running) = next_read(&mut self.stall) => BackgroundRead::Stall(id, at, running),
+            (at, statuses) = next_read(&mut self.children) => BackgroundRead::Children(at, statuses),
+            (id, at, output) = next_read(&mut self.output) => BackgroundRead::Output(id, at, output),
+            result = next_read(&mut self.watch) => BackgroundRead::Watch(result),
+        }
     }
 }
 
-/// 작업 창이 명령 출력을 보이는 동안 그 출력 끝부분을 다시 읽어 온다. 읽지 못한
-/// 회차는 넘기고 다음 회차에 다시 묻는다. 출력을 받았으면 true다.
-async fn sync_task_output(server: &BackendServer, state: &mut AppState) -> bool {
-    let Some(id) = state.take_task_output_request() else {
-        return false;
-    };
-    const TASK_OUTPUT_TIMEOUT: Duration = Duration::from_secs(2);
-    let request = server.request("task/output", json!({ "threadId": state.thread_id, "id": id }));
-    match timeout(TASK_OUTPUT_TIMEOUT, request).await {
-        Ok(Ok(response)) => match response.get("output").and_then(Value::as_str) {
-            Some(output) => {
-                state.set_task_output(&id, output.to_owned());
-                true
+fn start_plan_read(server: &BackendServer, state: &mut AppState) {
+    if is_codex_model(state.selected_model_name()) && let Some(client) = server.client() {
+        state.reads.account = Some(async move {
+            (None, client.request("account/rateLimits/read", json!({})).await.ok()
+                .map(|response| AccountPlan::from_rate_limits(&response)))
+        }.boxed());
+    }
+}
+
+fn start_background_reads(server: &BackendServer, state: &mut AppState, main: bool) {
+    if !state.session_list_pending() { state.reads.sessions = None; }
+    if state.take_account_refresh() {
+        state.reads.account = Some(read_account(server, state).boxed());
+    }
+    if main && state.reads.children.is_none() {
+        let ids = state.take_codex_subagent_probes();
+        if !ids.is_empty() {
+            let client = server.client();
+            let at = Instant::now();
+            state.reads.children = Some(async move { (at, codex_subagent_statuses(client, ids).await) }.boxed());
+        }
+    }
+    if main && state.reads.stall.is_none() && let Some(id) = state.take_stall_probe() {
+        let request = server.turn_status(&state.thread_id, id.clone());
+        let at = Instant::now();
+        state.reads.stall = Some(async move {
+            let running = match timeout(Duration::from_secs(5), request).await {
+                Ok(Ok(status)) => status["sessionMissing"] != true
+                    && (status["known"] != true || status["running"] != false),
+                _ => true,
+            };
+            (id, at, running)
+        }.boxed());
+    }
+    if main && state.reads.watch.is_none() && let Some(id) = state.take_subagent_watch_change() {
+        state.reads.watch = Some(server.task_request(&state.thread_id, "subagent/watch", id).boxed());
+    }
+    if state.reads.output.is_none() && let Some(id) = state.take_task_output_request() {
+        let request = server.task_request(&state.thread_id, "task/output", Some(id.clone()));
+        let at = Instant::now();
+        state.reads.output = Some(async move {
+            (id, at, timeout(Duration::from_secs(2), request).await.ok().and_then(Result::ok))
+        }.boxed());
+    }
+}
+
+fn apply_background_read(server: &BackendServer, state: &mut AppState, update: BackgroundRead) -> Action {
+    match update {
+        BackgroundRead::Account(account) => apply_account(state, account),
+        BackgroundRead::Sessions(result) => return finish_session_list(server, state, result),
+        BackgroundRead::Stall(id, at, running) => {
+            if running || !state.stall_probe_current(at) || !state.resolve_stall_probe(&id) {
+                return Action::Tick(false);
             }
-            None => state.task_output_missing(&id),
-        },
-        // 응답이 늦거나 거부되면 화면을 멈추지 않고 읽지 못했다고만 보인다.
-        _ => state.task_output_failed(&id),
+            return state.take_queued_prompt().map(|queued| state.start_queued_prompt(queued))
+                .unwrap_or(Action::None);
+        }
+        BackgroundRead::Children(at, statuses) => {
+            if !state.subagent_probe_current(at) { return Action::Tick(false); }
+            let mut changed = false;
+            for (id, running) in statuses {
+                changed |= state.resolve_codex_subagent_probe(&id, running);
+            }
+            return Action::Tick(changed);
+        }
+        BackgroundRead::Output(id, at, output) => {
+            if !state.task_output_current(&id, at) { return Action::Tick(false); }
+            match output {
+                Some(response) => match response.get("output").and_then(Value::as_str) {
+                    Some(output) => state.set_task_output(&id, output.to_owned()),
+                    None => return Action::Tick(state.task_output_missing(&id)),
+                },
+                None => return Action::Tick(state.task_output_failed(&id)),
+            }
+        }
+        BackgroundRead::Watch(Err(error)) => state.push_notice(BlockKind::Error, "Subagent view failed", error.to_string()),
+        BackgroundRead::Watch(Ok(_)) => return Action::Tick(false),
     }
+    Action::None
 }
 
 async fn codex_subagent_statuses(
-    server: &BackendServer,
+    client: Option<app_server::AppServerClient>,
     ids: Vec<String>,
 ) -> Vec<(String, Option<bool>)> {
     const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-    let Some(client) = server.client() else {
+    let Some(client) = client else {
         return ids.into_iter().map(|id| (id, None)).collect();
     };
     futures_util::future::join_all(ids.into_iter().map(|id| {
@@ -8067,22 +8114,27 @@ async fn refresh_account(server: &BackendServer, state: &mut AppState) {
 
 /// The account label and plan, read from a shared borrow so `/status` can keep
 /// painting while the runtime answers. `None` leaves the current value.
-async fn read_account(server: &BackendServer, state: &AppState) -> (Option<String>, Option<AccountPlan>) {
-    let model = state.selected_model_name();
-    // OpenCode 계정은 opencode CLI가 관리한다. Codex의 account/read를 빌려
-    // ChatGPT 이메일을 보여 주지 않는다.
-    if open_code::is_open_code_model(model) {
-        return (Some("OpenCode CLI".to_owned()), Some(AccountPlan::default()));
+fn read_account(server: &BackendServer, state: &AppState) -> impl Future<Output = AccountRead> + Send + use<> {
+    let client = server.integration_client(state.selected_model_name());
+    let cwd = state.cwd.clone();
+    let open_code = open_code::is_open_code_model(state.selected_model_name());
+    async move {
+        match client {
+            Some(IntegrationClient::Claude(client)) => {
+                let account = client.request("account/read", json!({"cwd": cwd})).await;
+                (account.ok().as_ref().and_then(claude_account_label), None)
+            }
+            Some(IntegrationClient::Codex(client)) => {
+                let (account, plan) = tokio::join!(
+                    client.request("account/read", json!({"refreshToken": false})),
+                    client.request("account/rateLimits/read", json!({})),
+                );
+                (account.ok().as_ref().map(codex_account_label), plan.ok().as_ref().map(AccountPlan::from_rate_limits))
+            }
+            None if open_code => (Some("OpenCode CLI".to_owned()), Some(AccountPlan::default())),
+            None => (None, None),
+        }
     }
-    if claude::is_claude_model(model) {
-        let account = server
-            .request("claude/account/read", json!({ "cwd": state.cwd }))
-            .await;
-        return (account.ok().as_ref().and_then(claude_account_label), None);
-    }
-    let label = server.request("account/read", json!({ "refreshToken": false }))
-        .await.ok().as_ref().map(codex_account_label);
-    (label, Some(read_runtime_account_plan(server, model).await))
 }
 
 fn apply_account(state: &mut AppState, (label, plan): (Option<String>, Option<AccountPlan>)) {
@@ -8110,24 +8162,6 @@ fn claude_account_label(account: &Value) -> Option<String> {
                 .filter(|value| !value.is_empty())
                 .map(|value| format!("Claude {value}"))
         })
-}
-
-/// Plan and reset-credit entitlements for the welcome card. Fails soft: the panel
-/// just shows placeholders when the server has nothing to report.
-async fn read_account_plan(server: &BackendServer) -> AccountPlan {
-    server
-        .request("account/rateLimits/read", json!({}))
-        .await
-        .map(|response| AccountPlan::from_rate_limits(&response))
-        .unwrap_or_default()
-}
-
-async fn read_runtime_account_plan(server: &BackendServer, model: &str) -> AccountPlan {
-    if claude::is_claude_model(model) || open_code::is_open_code_model(model) {
-        AccountPlan::default()
-    } else {
-        read_account_plan(server).await
-    }
 }
 
 /// Claude only reports usage when a turn ends, so a resumed session would show an
@@ -8231,62 +8265,44 @@ fn codex_account_label(response: &Value) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn start_or_resume_thread(
-    server: &BackendServer,
-    resume: Option<&str>,
+fn launch_resume_params(
+    thread_id: &str,
     model: Option<&str>,
     resume_cwd: Option<&Path>,
-    new_cwd: &Path,
-    model_verbosity: &str,
     claude: &ClaudeSessionSettings,
     effort: Option<&str>,
-    start_effort: &str,
-) -> Result<Value> {
-    if let Some(thread_id) = resume {
-        let mut params = resume_thread_params(thread_id, claude);
-        if let Some(model) = model {
-            params["model"] = json!(model);
-        }
-        // `--effort` is the one effort that outranks the thread's own record.
-        if let Some(effort) = effort.filter(|effort| !effort.is_empty()) {
-            params["effort"] = json!(effort);
-            // Codex reads a resume's effort only from `config`, and any override
-            // reopens the thread on config.toml for the rest: `--model` alone
-            // drops the recorded effort, `config` alone the recorded model.
-            if model.is_some() {
-                params["config"] = json!({ "model_reasoning_effort": effort });
-            }
-        }
-        if let Some(cwd) = resume_cwd {
-            params["cwd"] = json!(cwd.to_string_lossy());
-        }
-        request_resume_thread(server, params).await
-    } else {
-        server
-            .request(
-                "thread/start",
-                new_thread_params(
-                    new_cwd.to_string_lossy().as_ref(),
-                    model,
-                    None,
-                    "startup",
-                    model_verbosity,
-                    &claude.permission_mode,
-                    effort.unwrap_or(start_effort),
-                ),
-            )
-            .await
+) -> Value {
+    let mut params = resume_thread_params(thread_id, claude);
+    if let Some(model) = model {
+        params["model"] = json!(model);
     }
+    // Codex는 config만 보내면 기록한 모델을 잃는다. 둘 다 지정한 경우에만 같이 보낸다.
+    if let Some(effort) = effort.filter(|effort| !effort.is_empty()) {
+        params["effort"] = json!(effort);
+        if model.is_some() {
+            params["config"] = json!({ "model_reasoning_effort": effort });
+        }
+    }
+    if let Some(cwd) = resume_cwd {
+        params["cwd"] = json!(cwd.to_string_lossy());
+    }
+    params
 }
 
 const ACTIVE_WRITER_RESUME_ERROR: &str = "already has an active writer";
 
-async fn request_resume_thread(server: &BackendServer, params: Value) -> Result<Value> {
-    server
-        .request("thread/resume", params)
-        .await
-        .map_err(|error| anyhow::anyhow!(resume_error_message(&error.to_string())))
+async fn request_resume_thread(server: &BackendServer, params: Value) -> Result<LoadedSession> {
+    let mut response = server.request("thread/resume", params).await
+        .map_err(|error| anyhow::anyhow!(resume_error_message(&error.to_string())))?;
+    let thread = thread_with_initial_turns(&mut response)?;
+    let id = thread["id"].as_str().context(tr("재개한 thread에 id가 없습니다.", "The resumed thread has no id."))?.to_owned();
+    // 기록 전체를 기다리는 동안에도 재개 화면의 입력과 취소가 계속 동작해야 한다.
+    let (history, rollout) = tokio::join!(
+        hydrate_thread_history(server, thread),
+        load_resumed_rollout(server, &id),
+    );
+    response["thread"] = history?;
+    Ok(LoadedSession { response, rollout })
 }
 
 fn resume_error_message(error: &str) -> String {
@@ -8301,13 +8317,12 @@ fn resume_error_message(error: &str) -> String {
     }
 }
 
-async fn list_sessions(
-    server: &BackendServer,
+fn session_list_params(
     cwd: Option<&Path>,
     search: Option<&str>,
     limit: u64,
     provider_model: Option<&str>,
-) -> Result<Vec<SessionInfo>> {
+) -> Value {
     let mut params = json!({
         "limit": limit,
         "sortKey": "updated_at",
@@ -8322,14 +8337,28 @@ async fn list_sessions(
     if let Some(model) = provider_model {
         params["provider"] = json!(session_provider(model));
     }
-    let response = server.request("thread/list", params).await?;
-    Ok(response
+    params
+}
+
+async fn list_sessions(
+    server: &BackendServer,
+    cwd: Option<&Path>,
+    search: Option<&str>,
+    limit: u64,
+    provider_model: Option<&str>,
+) -> Result<Vec<SessionInfo>> {
+    let params = session_list_params(cwd, search, limit, provider_model);
+    Ok(parse_session_list(server.request("thread/list", params).await?))
+}
+
+fn parse_session_list(response: Value) -> Vec<SessionInfo> {
+    response
         .get("data")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(SessionInfo::from_value)
-        .collect())
+        .collect()
 }
 
 async fn resolve_session_target(
@@ -10251,6 +10280,22 @@ b");
     }
 
     #[tokio::test]
+    async fn a_slow_plan_survives_other_events_and_newer_plans_cancel_it() {
+        let mut state = starting_state();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        state.reads.account = Some(async move { receiver.await.unwrap() }.boxed());
+        state.reads.watch = Some(std::future::ready(Ok(json!({}))).boxed());
+        assert!(matches!(state.reads.next().await, BackgroundRead::Watch(_)));
+        assert!(state.reads.account.is_some());
+        sender.send((None, None)).ok().unwrap();
+        assert!(matches!(state.reads.next().await, BackgroundRead::Account(_)));
+        assert!(state.reads.account.is_none());
+        state.reads.account = Some(std::future::pending().boxed());
+        state.set_account_plan(AccountPlan::default());
+        assert!(state.reads.account.is_none());
+    }
+
+    #[tokio::test]
     async fn cost_restore_does_not_block_event_loop() {
         let mut receiver = Some(start_background_cost_restore("thread".to_owned(), || {
             std::thread::sleep(Duration::from_millis(50));
@@ -11157,9 +11202,14 @@ b");
         .await
         .expect("the Esc behind another key reached the wait");
         assert!(result.is_ok());
+        input_hub::defer_front(key(KeyCode::Enter, KeyEventKind::Press));
         assert!(matches!(
             input_hub::deferred_event(),
-            Some(Ok(Event::Key(KeyEvent { code: KeyCode::Enter, .. })))
+            Some(Ok(Event::Key(KeyEvent { code: KeyCode::Enter, kind: KeyEventKind::Press, .. })))
+        ));
+        assert!(matches!(
+            input_hub::deferred_event(),
+            Some(Ok(Event::Key(KeyEvent { code: KeyCode::Enter, kind: KeyEventKind::Release, .. })))
         ));
         assert!(input_hub::deferred_event().is_none());
     }
@@ -11632,7 +11682,7 @@ b");
 
     #[test]
     fn resume_initial_turns_page_is_loaded_as_thread_history() {
-        let thread = thread_with_initial_turns(&json!({
+        let thread = thread_with_initial_turns(&mut json!({
             "thread": { "id": "thread-9" },
             "initialTurnsPage": { "data": [{ "id": "turn-1", "items": [] }] }
         }))

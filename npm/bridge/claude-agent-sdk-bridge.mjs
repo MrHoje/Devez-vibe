@@ -2,13 +2,14 @@
 
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
-import { createReadStream, existsSync, readFileSync, readdirSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve as resolvePath, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import {
   createSdkMcpServer,
   deleteSession,
@@ -206,7 +207,11 @@ function installedCliVersion(executable) {
 /** Decide once per executable, before the first session or catalog query. */
 async function ensureClaudeExecutableChoice(params) {
   const executable = String(params?.claudePath || "").trim();
-  if (process.platform !== "win32" || !executable || externalCliChoices.has(executable)) return;
+  if (process.platform !== "win32" || !executable) return;
+  if (externalCliChoices.has(executable)) {
+    await externalCliChoices.get(executable);
+    return;
+  }
   const pending = (async () => {
     if (!existsSync(executable)) return false;
     const installed = await installedCliVersion(executable);
@@ -1128,8 +1133,15 @@ async function toolPolicyHook(sessionId, input) {
   };
 }
 
+function startQueryProcess(options) {
+  return startup({ options });
+}
+
 async function startAgentQuery(prompt, options) {
-  const warm = await startup({ options });
+  return useStartedQuery(await startQueryProcess(options), prompt);
+}
+
+function useStartedQuery(warm, prompt) {
   try {
     return warm.query(prompt);
   } catch (error) {
@@ -2618,6 +2630,8 @@ async function supportedClaudeSkills(params) {
       settingSources: ["user", "project", "local"],
       skills: "all",
       tools: [],
+      // 목록 전용 CLI가 실제 대화의 MCP와 같은 서버를 또 시작하지 않게 한다.
+      strictMcpConfig: true,
       env: sanitizedEnvironment(),
       stderr: (data) => process.stderr.write(data),
     };
@@ -2817,7 +2831,65 @@ function probeCli(session) {
   return session.cliProbe;
 }
 
-async function createSession(params, resumeId) {
+let preparedSession;
+
+// 앱 안에서 바꾼 설정 외에도 입력 중에 저장한 프로젝트 설정과 로그인 변경을 확인한다.
+function sessionPreparationKey(params) {
+  const cwd = params.cwd || process.cwd();
+  const config = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+  const files = [join(config, "settings.json"), join(config, "settings.local.json"), join(config, ".credentials.json"),
+    join(config, "CLAUDE.md"), join(config, "plugins", "installed_plugins.json")];
+  for (let dir = resolvePath(cwd); ; dir = dirname(dir)) {
+    for (const name of [".mcp.json", "CLAUDE.md", "CLAUDE.local.md", ".claude/settings.json",
+      ".claude/settings.local.json", ".claude/CLAUDE.md"]) files.push(join(dir, name));
+    if (dirname(dir) === dir) break;
+  }
+  const stamps = [];
+  for (const file of files) {
+    const info = statSync(file, { throwIfNoEntry: false });
+    if (info && /[/\\]settings(?:\.local)?\.json$/i.test(file)) {
+      // SDK 준비만 해도 세션 훅이 실행된다. 보내지 않은 초안에 사용자 명령을 실행하지 않는다.
+      const hooks = JSON.parse(readFileSync(file, "utf8"))?.hooks;
+      if (hooks?.SessionStart?.length || hooks?.SessionEnd?.length || hooks?.InstructionsLoaded?.length) return null;
+    }
+    stamps.push(info && [info.mtimeMs, info.ctimeMs, info.size, info.ino]);
+  }
+  const configFile = join(process.env.CLAUDE_CONFIG_DIR || homedir(), ".claude.json");
+  let global = {};
+  if (existsSync(configFile)) global = JSON.parse(readFileSync(configFile, "utf8"));
+  const projectKey = claudeProjectKey(cwd);
+  const project = Object.entries(global.projects || {}).find(([dir]) => sameCwd(dir, projectKey))?.[1];
+  const servers = (settings) => [settings?.mcpServers, settings?.disabledMcpServers,
+    settings?.enabledMcpjsonServers, settings?.disabledMcpjsonServers, settings?.hasTrustDialogAccepted];
+  return JSON.stringify([params, stamps, servers(global), servers(project), global.oauthAccount?.accountUuid]);
+}
+
+function takePreparation() {
+  const entry = preparedSession;
+  preparedSession = undefined;
+  if (entry) clearTimeout(entry.timer);
+  return entry;
+}
+
+function discardPreparation(entry = takePreparation()) {
+  if (!entry) return;
+  entry.ready.then((prepared) => prepared?.warm.close()).catch(() => {});
+}
+
+function prepareSession(params) {
+  discardPreparation();
+  const key = sessionPreparationKey(params);
+  if (key == null) return;
+  const entry = {
+    key,
+    ready: startSessionProcess(params).catch(() => null),
+    timer: setTimeout(() => discardPreparation(), 60_000),
+  };
+  entry.timer.unref();
+  preparedSession = entry;
+}
+
+async function startSessionProcess(params, resumeId) {
   const id = resumeId || randomUUID();
   const queue = new AsyncQueue();
   const session = {
@@ -2873,7 +2945,26 @@ async function createSession(params, resumeId) {
     });
     return child;
   };
-  const agentQuery = await startAgentQuery(queue, options);
+  const warm = await startQueryProcess(options);
+  return { session, warm };
+}
+
+async function createSession(params, resumeId) {
+  const entry = takePreparation();
+  let prepared;
+  if (entry) {
+    try {
+      if (!resumeId && entry.key === sessionPreparationKey(params)) prepared = await entry.ready;
+    } catch { /* 설정 확인에 실패하면 일반 연결에서 원래 오류를 처리한다. */ }
+    if (!prepared) discardPreparation(entry);
+  }
+  if (prepared?.session.cliChild?.exitCode != null || prepared?.session.cliChild?.signalCode) {
+    discardPreparation(entry);
+    prepared = null;
+  }
+  const { session, warm } = prepared || await startSessionProcess(params, resumeId);
+  const id = session.id;
+  const agentQuery = useStartedQuery(warm, session.queue);
   session.query = agentQuery;
   session.apiKey = servedApiKey;
   sessions.set(id, session);
@@ -4968,20 +5059,23 @@ async function inputContent(input, handoffContext) {
   const content = [];
   const explicitSkills = [];
   let userCommand;
-  for (const item of Array.isArray(input) ? input : []) {
+  const items = Array.isArray(input) ? input : [];
+  const imagePaths = items.filter((item) => item.type === "localImage" && item.path).map((item) => item.path);
+  const images = await mapLimited(imagePaths, 3, async (path) => (await readFile(path)).toString("base64"));
+  let image = 0;
+  for (const item of items) {
     if (item.type === "text") content.push({ type: "text", text: item.text || "" });
     else if (item.type === "skill" && item.name && CLAUDE_USER_ONLY_COMMANDS.has(String(item.name))) {
       userCommand ??= String(item.name);
     }
     else if (item.type === "skill" && item.name) explicitSkills.push(String(item.name));
     else if (item.type === "localImage" && item.path) {
-      const bytes = await readFile(item.path);
       const extension = item.path.split(".").pop()?.toLowerCase();
       const mediaType = extension === "png" ? "image/png"
         : extension === "gif" ? "image/gif"
         : extension === "webp" ? "image/webp"
         : "image/jpeg";
-      content.push({ type: "image", source: { type: "base64", media_type: mediaType, data: bytes.toString("base64") } });
+      content.push({ type: "image", source: { type: "base64", media_type: mediaType, data: images[image++] } });
     }
   }
   if (explicitSkills.length) {
@@ -5330,11 +5424,14 @@ function isPeerSessionOrigin(origin) {
   return origin?.kind === "peer" && !origin.senderTaskId;
 }
 
-function historyState(messages) {
-  const turns = [];
-  let turn = null;
-  const tools = new Map();
-  const tasks = new Map();
+function subagentHistory() {
+  return { turns: [], tools: new Map(), tasks: new Map(), snapshots: new WeakMap() };
+}
+
+function historyState(messages, { turns = [], tools = new Map(), tasks = new Map(), snapshots } = {}) {
+  let turn = turns.at(-1);
+  // 새 메시지는 마지막 턴과 늦게 끝난 도구의 원래 턴을 바꿀 수 있다.
+  if (turn) snapshots?.delete(turn);
   for (const message of messages) {
     const humanSteer = turn?.peerResponse && message.type === "attachment"
       && message.attachment?.type === "queued_command" && message.attachment.origin?.kind === "human";
@@ -5408,7 +5505,7 @@ function historyState(messages) {
         else if (block.type === "tool_use") {
           const last = turn.items.at(-1);
           if (last?.type === "agentMessage" && !normalizeProgressText(historyTurn, last.text, true).trim()) turn.items.pop();
-          const pending = { name: block.name, input: block.input || {}, item: toolItem({}, block.id, block.name, block.input || {}) };
+          const pending = { turn, name: block.name, input: block.input || {}, item: toolItem({}, block.id, block.name, block.input || {}) };
           tools.set(block.id, pending);
           if (block.name === "TaskCreate") {
             prepareTaskPlanForCreate(tasks, block.input?.subject);
@@ -5457,6 +5554,7 @@ function historyState(messages) {
           const pairs = questionAnswerPairs(pending.input, message.tool_use_result);
           if (pairs.length) turn.items.push({ id: block.tool_use_id, type: "questionAnswers", pairs });
         } else if (pending.item) {
+          snapshots?.delete(pending.turn);
           const structured = withoutImageData(message.tool_use_result);
           const output = toolOutput(withoutImageData(block.content), structured);
           Object.assign(pending.item, pending.item.type === "commandExecution"
@@ -5468,6 +5566,7 @@ function historyState(messages) {
       }
     }
   }
+  let plan;
   if (turn && tasks.size) {
     const text = [...tasks.values()].map((task, index) => `${task.status === "completed" ? "✓" : task.status === "in_progress" ? "▸" : "□"} ${numberedTaskSubject(task.subject, index)}`).join("\n");
     // The text alone cannot say how long a step took, so the measured times ride
@@ -5478,13 +5577,19 @@ function historyState(messages) {
       status: task.status || "pending",
       elapsedMs: task.elapsedMs ?? null,
     }));
-    turn.items.push({ id: "claude-plan-latest", type: "plan", text, steps });
+    plan = { id: "claude-plan-latest", type: "plan", text, steps };
   }
   return {
     tasks,
     turns: turns
     .filter((candidate) => !candidate.synthetic)
-    .map(({ synthetic: _, ...candidate }) => {
+    .map((source) => {
+      const saved = snapshots?.get(source);
+      if (saved) return saved;
+      const { synthetic: _, ...candidate } = source;
+      // 모델이나 도구 결과가 나중에 채워져도 직전에 보낸 항목은 비교용으로 보존한다.
+      if (snapshots) candidate.items = source.items.map((item) => ({ ...item }));
+      if (source === turn && plan) candidate.items.push(plan);
       const answered = candidate.items.some((item) =>
         item.type === "agentMessage" && String(item.text || "").trim());
       // Claude persists the user record before an immediate interrupt. Native
@@ -5492,6 +5597,7 @@ function historyState(messages) {
       // common host history filter instead of calling every transcript turn
       // completed.
       if (!answered) candidate.status = "interrupted";
+      snapshots?.set(source, candidate);
       return candidate;
     }),
   };
@@ -5514,7 +5620,7 @@ function claudeProjectsDir() {
 /** Read the cwd a transcript records. Only the head is scanned: the opening
  * records carry no cwd, but a real turn shows up long before the limit. */
 async function readTranscriptCwd(path, limit = 200) {
-  const stream = createReadStream(path, { encoding: "utf8" });
+  const stream = createReadStream(path, { encoding: "utf8", highWaterMark: 8192 });
   try {
     const reader = createInterface({ input: stream, crlfDelay: Infinity });
     try {
@@ -5602,8 +5708,11 @@ async function transcriptPath(id) {
  * uuids, so each uuid's first appearance wins.
  */
 function transcriptEntries(raw, sidechain = false) {
+  return parseTranscriptLines(raw, sidechain, new Set());
+}
+
+function parseTranscriptLines(raw, sidechain, seen) {
   const messages = [];
-  const seen = new Set();
   for (const line of raw.split("\n")) {
     let entry;
     try {
@@ -5693,25 +5802,136 @@ async function subagentTranscriptPath(session, id) {
 }
 
 // 화면이 띄운 하위 에이전트 하나만 지켜본다. 기록 파일이 커질 때만 다시 읽어 turns를 보낸다.
-function watchSubagent(session, id) {
+function watchSubagent(session, id, incremental = false) {
   clearInterval(session.subagentWatch?.timer);
   session.subagentWatch = null;
   if (!id) return;
-  const watch = { id, size: -1 };
+  const watch = { id, incremental };
   session.subagentWatch = watch;
   watch.timer = setInterval(() => sendSubagentHistory(session, watch).catch(() => {}), 1000);
   watch.timer.unref?.();
   setImmediate(() => sendSubagentHistory(session, watch).catch(() => {}));
 }
 
+function sameTranscript(a, b) {
+  return a && b && a.ino === b.ino && a.dev === b.dev && a.birthtimeMs === b.birthtimeMs;
+}
+
+function unchangedTranscript(a, b) {
+  return sameTranscript(a, b) && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+}
+
+async function appendedTranscript(previous, path, info) {
+  if (!previous?.tail || previous.path !== path || !sameTranscript(info, previous.info)
+    || info.size <= previous.info.size) return null;
+  const start = previous.info.size - previous.tail.length;
+  const chunks = [];
+  for await (const chunk of createReadStream(path, { start, end: info.size - 1 })) chunks.push(chunk);
+  const bytes = Buffer.concat(chunks);
+  if (bytes.length !== info.size - start || !bytes.subarray(0, previous.tail.length).equals(previous.tail)) return null;
+  return bytes.subarray(previous.tail.length);
+}
+
+function commonPrefix(previous, next) {
+  let prefix = 0;
+  while (prefix < previous.length && prefix < next.length && isDeepStrictEqual(previous[prefix], next[prefix])) prefix++;
+  return prefix;
+}
+
+async function updateSubagentTranscript(watch, path, info) {
+  const previous = watch.info;
+  if (path === watch.path && unchangedTranscript(info, previous)) return null;
+  if (!info) {
+    if (!previous && watch.turns) return null;
+    Object.assign(watch, { path, info, history: null, turns: [], seen: new Set(), tail: null });
+    return { turns: [] };
+  }
+  // 뒤에 추가되는 JSONL만 증분 처리한다. 교체, 축소, 줄 중간의 기록에는 전체를 다시 읽는다.
+  const append = await appendedTranscript(watch, path, info);
+  const raw = append || await readFile(path);
+  const seen = append ? watch.seen : new Set();
+  const added = parseTranscriptLines(raw.toString("utf8"), true, seen);
+  const suffix = append && raw.length < 256 ? Buffer.concat([watch.tail, raw]) : raw;
+  // subarray만 보관하면 큰 파일 전체의 버퍼가 해제되지 않는다.
+  const tail = raw.at(-1) === 10 ? Buffer.from(suffix.subarray(-256)) : null;
+  const history = append ? watch.history : subagentHistory();
+  Object.assign(watch, { path, info, seen, tail, history });
+  if (append && !added.length) return null;
+  const { turns } = historyState(added, history);
+  const old = watch.turns;
+  const prefix = append ? commonPrefix(old, turns) : 0;
+  watch.turns = turns;
+  if (append && prefix === turns.length && prefix === old.length) return null;
+  if (!watch.incremental) return { turns };
+  const changed = turns.slice(prefix);
+  // 하위 작업은 한 턴 안에 큰 도구 결과를 여러 개 남긴다. 그 턴의 앞부분도 재사용한다.
+  let keepItems = 0;
+  if (append && prefix === old.length - 1 && changed.length && old[prefix].id === changed[0].id) {
+    keepItems = commonPrefix(old[prefix].items, changed[0].items);
+    if (keepItems) changed[0] = { ...changed[0], items: changed[0].items.slice(keepItems) };
+  }
+  return { replaceFrom: prefix, keepItems, turns: changed };
+}
+
 async function sendSubagentHistory(session, watch) {
   if (lookupSession(session.id) !== session) return watchSubagent(session, null);
-  const path = await subagentTranscriptPath(session, watch.id);
-  const size = (path && (await stat(path).catch(() => null))?.size) ?? -1;
-  if (session.subagentWatch !== watch || size === watch.size) return;
-  watch.size = size;
-  const turns = path ? historyTurns(await transcriptMessagesAt(path, true)) : [];
-  notify("turn/subagent/history", { threadId: session.id, id: watch.id, turns });
+  if (watch.reading || session.subagentWatch !== watch) return;
+  watch.reading = true;
+  try {
+    const path = await subagentTranscriptPath(session, watch.id);
+    const info = path ? await stat(path).catch(() => null) : null;
+    const update = await updateSubagentTranscript(watch, path, info);
+    if (update && session.subagentWatch === watch) {
+      notify("turn/subagent/history", { threadId: session.id, id: watch.id, ...update });
+    }
+  } finally {
+    watch.reading = false;
+  }
+}
+
+// 재개가 만든 결과를 바로 뒤따르는 이력 요청 한 번에만 넘긴다.
+let resumedHistory;
+async function transcriptVersion(id, withTail = false) {
+  const path = await transcriptPath(id);
+  if (!path) return null;
+  const info = await stat(path).catch(() => null);
+  if (!info) return null;
+  let tail;
+  if (withTail && info.size) {
+    const chunks = [];
+    try {
+      for await (const chunk of createReadStream(path, { start: Math.max(0, info.size - 256), end: info.size - 1 })) {
+        chunks.push(chunk);
+      }
+      const bytes = Buffer.concat(chunks);
+      if (bytes.at(-1) === 10) tail = bytes;
+    } catch { return null; }
+  }
+  return { path, info, tail };
+}
+
+function recordResumeHistory(id, messages, version) {
+  const { tasks, turns } = historyState(messages);
+  clearTimeout(resumedHistory?.timer);
+  resumedHistory = version && {
+    id, ...version, turns,
+    timer: setTimeout(() => { resumedHistory = null; }, 15_000).unref(),
+  };
+  return tasks;
+}
+
+async function takeResumeHistory(id) {
+  if (resumedHistory?.id !== id) return null;
+  const saved = resumedHistory;
+  resumedHistory = null;
+  clearTimeout(saved.timer);
+  const version = await transcriptVersion(id);
+  if (!version || saved.path !== version.path) return null;
+  if (unchangedTranscript(saved.info, version.info)) return saved.turns;
+  // CLI가 재개하면서 추가하는 실행 모드나 사용량 행은 대화 내용을 바꾸지 않는다.
+  const extra = await appendedTranscript(saved, version.path, version.info).catch(() => null);
+  if (extra?.at(-1) === 10 && !transcriptEntries(extra.toString("utf8")).length) return saved.turns;
+  return null;
 }
 
 /** Every message of `id`'s conversation: the transcript file when it exists,
@@ -5751,55 +5971,65 @@ function transcriptPreview(messages) {
     .find(Boolean) || "Untitled Claude session";
 }
 
-async function transcriptSessions(cwd, known = new Set()) {
-  if (!cwd) return [];
-  let projects;
-  try {
-    projects = await readdir(claudeProjectsDir(), { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const rows = new Map();
-  for (const project of projects) {
-    if (!project.isDirectory()) continue;
-    const dir = join(claudeProjectsDir(), project.name);
-    let files;
-    try {
-      files = await readdir(dir, { withFileTypes: true });
-    } catch {
-      continue;
+// 파일 수만큼 동시에 열면 핸들과 메모리가 고갈될 수 있다. 결과는 원래 순서를 지킨다.
+async function mapLimited(items, limit, action) {
+  const result = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      result[index] = await action(items[index]);
     }
-    for (const file of files) {
-      if (!file.isFile() || !/^[0-9a-f-]{36}\.jsonl$/i.test(file.name)) continue;
-      // A session the CLI index already listed keeps the index's row, so its
-      // transcript — often megabytes — is not read and parsed only to be dropped.
-      if (known.has(visibleSession(file.name.slice(0, -".jsonl".length)))) continue;
-      const path = join(dir, file.name);
-      let recordedCwd;
-      try {
-        recordedCwd = await readTranscriptCwd(path);
-      } catch {
-        continue;
-      }
-      if (!recordedCwd || (cwd && !sameCwd(recordedCwd, cwd))) continue;
-      const id = file.name.slice(0, -".jsonl".length);
-      try {
-        const [messages, metadata] = await Promise.all([
-          transcriptMessagesAt(path),
-          stat(path),
-        ]);
-        if (!messages.length) continue;
-        const row = {
-          id: visibleSession(id),
-          preview: transcriptPreview(messages),
-          cwd: recordedCwd,
-          updatedAt: Math.floor(metadata.mtimeMs / 1000),
-        };
-        const previous = rows.get(row.id);
-        if (!previous || row.updatedAt >= previous.updatedAt) rows.set(row.id, row);
-      } catch {
-        continue;
-      }
+  }));
+  return result;
+}
+
+let previousTranscriptFolders = new Map();
+
+async function transcriptSessions(cwd, known, limit) {
+  if (!cwd) return [];
+  const root = claudeProjectsDir();
+  const projects = await readdir(root, { withFileTypes: true }).catch(() => []);
+  const cutoff = known.size >= limit ? Math.min(...[...known.values()].map((row) => row.updatedAt)) : -1;
+  const paths = await mapLimited(projects.filter((project) => project.isDirectory()), 8, async (project) => {
+    const dir = join(root, project.name);
+    const files = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    return files.flatMap((file) => {
+      if (!file.isFile() || !/^[0-9a-f-]{36}\.jsonl$/i.test(file.name)) return [];
+      const id = visibleSession(file.name.slice(0, -".jsonl".length));
+      return known.has(id) ? [] : [{ id, path: join(dir, file.name) }];
+    });
+  });
+  const candidates = await mapLimited(paths.flat(), 12, async (file) => {
+    const metadata = await stat(file.path).catch(() => null);
+    const updatedAt = Math.floor((metadata?.mtimeMs || 0) / 1000);
+    // 같은 초에는 색인의 행이 먼저다. 목록에 들 수 없는 전사는 열지 않는다.
+    return metadata && updatedAt > cutoff ? { ...file, updatedAt, metadata } : null;
+  });
+  const sorted = candidates.filter(Boolean).sort((a, b) => b.updatedAt - a.updatedAt);
+  const rows = new Map();
+  const previous = previousTranscriptFolders;
+  const current = new Map();
+  previousTranscriptFolders = current;
+  for (let start = 0; start < sorted.length; start += 12) {
+    const batch = sorted.slice(start, start + 12);
+    const folders = await Promise.all(batch.map(async ({ path, metadata }) => {
+      const saved = previous.get(path);
+      const folder = unchangedTranscript(metadata, saved?.metadata) ? saved.folder
+        : await readTranscriptCwd(path).catch(() => null);
+      if (folder) current.set(path, { metadata, folder });
+      return folder;
+    }));
+    for (const [index, file] of batch.entries()) {
+      if (!sameCwd(folders[index], cwd)) continue;
+      const existing = rows.get(file.id);
+      if (existing && existing.updatedAt > file.updatedAt) continue;
+      const messages = await transcriptMessagesAt(file.path);
+      if (!messages.length) continue;
+      rows.set(file.id, {
+        id: file.id, updatedAt: file.updatedAt, cwd: folders[index], preview: transcriptPreview(messages),
+      });
+      if (rows.size >= limit) return [...rows.values()];
     }
   }
   return [...rows.values()];
@@ -5821,7 +6051,7 @@ async function claudeSessionList(params) {
     cwd: session.cwd || params.cwd || "",
     updatedAt: Math.floor((session.lastModified || 0) / 1000),
   }]));
-  for (const row of await transcriptSessions(params.cwd, new Set(rows.keys()))) {
+  for (const row of await transcriptSessions(params.cwd, rows, offset + limit)) {
     if (!rows.has(row.id)) rows.set(row.id, row);
   }
   return [...rows.values()]
@@ -5831,6 +6061,7 @@ async function claudeSessionList(params) {
 
 async function dispatch(method, params = {}) {
   if (params && "anthropicApiKey" in params) {
+    if (servedApiKey !== String(params.anthropicApiKey || "")) discardPreparation();
     servedApiKey = String(params.anthropicApiKey || "");
     // A running CLI keeps the key it started with. Closing an idle one on another
     // key makes the next prompt miss it, and the host resumes it with this key.
@@ -5840,6 +6071,17 @@ async function dispatch(method, params = {}) {
       }
     }
   }
+  if (method === "session/prepare") {
+    prepareSession(params);
+    return {};
+  }
+  if (method === "session/discardPreparation") {
+    discardPreparation();
+    return {};
+  }
+  if (method === "shutdown" || method === "session/resume" || method === "session/clear"
+    || method === "account/login/start" || method === "account/logout" || method.startsWith("plugin/")
+    || method.startsWith("mcp/")) discardPreparation();
   if (method === "model/list") return loadModelCatalog(params);
   if (method === "mcpServerStatus/list") return claudeMcpStatus(params);
   if (method === "mcp/reconnect" || method === "mcp/login") {
@@ -5986,8 +6228,10 @@ async function dispatch(method, params = {}) {
     const existing = sessions.get(id);
     if (existing) {
       return withSessionQuery(existing, async (query) => {
+        const version = await transcriptVersion(id, true);
         const messages = await sessionMessages(id, existing.cwd);
-        if (!existing.tasks.size) existing.tasks = historyState(messages).tasks;
+        const tasks = recordResumeHistory(id, messages, version);
+        if (!existing.tasks.size) existing.tasks = tasks;
         restoreArtifacts(id, messages);
         return {
           id,
@@ -6009,6 +6253,7 @@ async function dispatch(method, params = {}) {
     // The transcript itself decides whether there is anything to resume:
     // getSessionInfo only sees sessions the CLI indexed, and a bridge-run session
     // whose transcript is intact can be missing from that index.
+    const version = await transcriptVersion(id, true);
     const messages = await sessionMessages(id, params.cwd);
     if (!messages.length) throw new Error(`Claude 세션을 찾을 수 없습니다: ${id}`);
     const info = await getSessionInfo(id, { dir });
@@ -6029,7 +6274,7 @@ async function dispatch(method, params = {}) {
     // Seed the live session so the next turn keeps reporting a full context.
     session.lastContextUsage = tokenUsage?.last || null;
     session.lastContextWindow = tokenUsage?.modelContextWindow || 0;
-    session.tasks = historyState(messages).tasks;
+    session.tasks = recordResumeHistory(id, messages, version);
     restoreArtifacts(id, messages);
     return {
       id,
@@ -6077,13 +6322,14 @@ async function dispatch(method, params = {}) {
   }
   if (method === "session/watchSubagent") {
     const session = lookupSession(params.sessionId);
-    if (session) watchSubagent(session, params.id ? String(params.id) : null);
+    if (session) watchSubagent(session, params.id ? String(params.id) : null, params.incremental === true);
     return {};
   }
   if (method === "session/history") {
     const id = liveSessionId(params.sessionId);
-    const messages = await sessionMessages(id, params.cwd);
-    return { data: historyTurns(messages), nextCursor: null };
+    const saved = await takeResumeHistory(id);
+    const data = saved ?? historyTurns(await sessionMessages(id, params.cwd));
+    return { data, nextCursor: null };
   }
   if (method === "session/prompt") return startPrompt(params);
   if (method === "session/steer") return steerPrompt(params);
@@ -6193,6 +6439,7 @@ async function dispatch(method, params = {}) {
   }
   if (method === "session/release") {
     const session = lookupSession(params.sessionId);
+    if (session) watchSubagent(session, null);
     if (session && sessionHasLiveWork(session)) return { released: false, busy: true };
     if (session) closeLiveSession(session);
     return { released: true, busy: false };
@@ -7037,6 +7284,68 @@ async function runSelfTest() {
     if (!childTurns.some((turn) => turn.items.some((item) => item.content?.[0]?.text === "child prompt"))) {
       throw new Error(`Claude subagent transcript lookup self-test failed: ${childPath}`);
     }
+    const first = JSON.stringify({ type: "user", uuid: "a", message: { role: "user", content: "first" } }) + "\n";
+    const next = JSON.stringify({ type: "user", uuid: "b", message: { role: "user", content: "second" } }) + "\n";
+    const watch = { incremental: true };
+    const updateChild = async () => updateSubagentTranscript(watch, childPath, await stat(childPath));
+    await writeFile(childPath, first);
+    if ((await updateChild()).turns.length !== 1 || await updateChild()) throw new Error("Repeated subagent snapshot");
+    await writeFile(childPath, "\n" + first, { flag: "a" });
+    if (await updateChild()) throw new Error("Duplicate subagent history");
+    await writeFile(childPath, next, { flag: "a" });
+    const delta = await updateChild();
+    if (delta.replaceFrom !== 1 || delta.turns.length !== 1
+      || delta.turns[0].items[0].content[0].text !== "second") throw new Error("Subagent append lost its offset");
+    const answerLine = (id) => JSON.stringify({
+      type: "assistant", uuid: id, message: { role: "assistant", content: [{ type: "text", text: id }] },
+    }) + "\n";
+    await writeFile(childPath, answerLine("one"), { flag: "a" });
+    await updateChild();
+    await writeFile(childPath, answerLine("two"), { flag: "a" });
+    const suffix = await updateChild();
+    if (suffix.replaceFrom !== 1 || suffix.keepItems !== 2 || suffix.turns[0].items[0].text !== "two") {
+      throw new Error("Subagent item suffix failed");
+    }
+    await writeFile(childPath, next);
+    const reset = await updateChild();
+    if (reset.replaceFrom || reset.turns.length !== 1) throw new Error("Subagent truncation did not reset");
+    await writeFile(childPath, first.slice(0, -4), { flag: "a" });
+    await updateChild();
+    await writeFile(childPath, first.slice(-4), { flag: "a" });
+    if ((await updateChild()).turns.length !== 2) throw new Error("A split transcript record was lost");
+    const image1 = join(agentDir, "1.png");
+    const image2 = join(agentDir, "2.gif");
+    await Promise.all([writeFile(image1, "a"), writeFile(image2, "b")]);
+    const content = await inputContent([
+      { type: "localImage", path: image1 }, { type: "text", text: "middle" }, { type: "localImage", path: image2 },
+    ]);
+    if (content[0].source.data !== "YQ==" || content[1].text !== "middle" || content[2].source.data !== "Yg==") {
+      throw new Error("Image order changed");
+    }
+    const resumedId = randomUUID();
+    const resumedPath = join(configDir, "projects", "D--work", resumedId + ".jsonl");
+    const saved = first.replace('"uuid":"a"', '"uuid":"a","cwd":"folder"');
+    await writeFile(resumedPath, saved);
+    const version = await transcriptVersion(resumedId, true);
+    const entries = transcriptEntries(saved);
+    recordResumeHistory(resumedId, entries, version);
+    if ((await takeResumeHistory(resumedId))?.length !== 1 || await takeResumeHistory(resumedId)) {
+      throw new Error("Expected one history reuse");
+    }
+    recordResumeHistory(resumedId, entries, version);
+    await writeFile(resumedPath, '{"type":"mode"}\n', { flag: "a" });
+    if ((await takeResumeHistory(resumedId))?.length !== 1) throw new Error("Metadata invalidated restored dialogue");
+    recordResumeHistory(resumedId, entries, version);
+    await writeFile(resumedPath, next, { flag: "a" });
+    if (await takeResumeHistory(resumedId)) throw new Error("Changed history was reused");
+    const recovered = await transcriptSessions("folder", new Map(), 1);
+    if (recovered[0]?.preview !== "first") throw new Error("Unindexed session was missed");
+    await writeFile(resumedPath, saved.replace("folder", "moved-folder"));
+    if ((await transcriptSessions("folder", new Map(), 1)).length
+      || (await transcriptSessions("moved-folder", new Map(), 1)).length !== 1) throw new Error("Stale transcript folder");
+    const recent = new Map([["other", { updatedAt: recovered[0].updatedAt }]]);
+    recent.get("other").updatedAt = Math.floor((await stat(resumedPath)).mtimeMs / 1000);
+    if ((await transcriptSessions("moved-folder", recent, 1)).length) throw new Error("Older transcript displaced index entry");
   } finally {
     if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
@@ -7053,7 +7362,7 @@ async function runSelfTest() {
   })}\n`;
   await mkdir(releaseProjectDir, { recursive: true });
   await writeFile(releaseTranscriptPath, releaseTranscript);
-  const originalStartAgentQuery = startAgentQuery;
+  const originalStartQueryProcess = startQueryProcess;
   const originalEnsureExecutable = ensureClaudeExecutableChoice;
   const releaseQueries = [];
   const releaseNotices = [];
@@ -7063,7 +7372,7 @@ async function runSelfTest() {
   process.stdout.write = (chunk) => { releaseNotices.push(JSON.parse(String(chunk))); return true; };
   process.env.CLAUDE_CONFIG_DIR = releaseConfigDir;
   ensureClaudeExecutableChoice = async () => {};
-  startAgentQuery = async (_queue, options) => {
+  startQueryProcess = async (options) => {
     const events = new AsyncQueue();
     const initialization = nextReleaseInitialization;
     nextReleaseInitialization = null;
@@ -7098,7 +7407,7 @@ async function runSelfTest() {
       },
     };
     releaseQueries.push(query);
-    return query;
+    return { query: () => query, close: () => query.close() };
   };
   try {
     const { session } = await createSession({ cwd: process.cwd() }, releaseId);
@@ -7437,11 +7746,38 @@ async function runSelfTest() {
     if (releaseNotices.filter((notice) => notice.method === "error").length !== 1) {
       throw new Error("Claude SDK request pruning emitted a false close error");
     }
+    const draft = { cwd: releaseConfigDir, model: "claude:opus", effort: "high" };
+    for (const edit of ["same", "model", "settings", "discard"]) {
+      await dispatch("session/prepare", draft);
+      const prepared = await preparedSession.ready;
+      if (!prepared || lookupSession(prepared.session.id)) throw new Error("Draft became visible before send");
+      const query = releaseQueries.at(-1);
+      if (edit === "settings") await writeFile(join(releaseConfigDir, "settings.json"), "{}");
+      if (edit === "discard") await dispatch("session/discardPreparation");
+      const { session } = await createSession(edit === "model" ? { ...draft, model: "claude:sonnet" } : draft);
+      if (preparedSession || (session.query === query) !== (edit === "same")
+        || query.closeCalls !== Number(edit !== "same")) throw new Error("Claude draft lifecycle " + edit);
+      closeLiveSession(session);
+    }
+    const local = join(releaseConfigDir, ".claude");
+    await mkdir(local, { recursive: true });
+    for (const [dir, name, event] of [
+      [releaseConfigDir, "settings.json", "SessionStart"],
+      [local, "settings.json", "SessionEnd"],
+      [local, "settings.local.json", "InstructionsLoaded"],
+    ]) {
+      const file = join(dir, name);
+      await writeFile(file, JSON.stringify({ hooks: { [event]: [{ hooks: [] }] } }));
+      const count = releaseQueries.length;
+      await dispatch("session/prepare", draft);
+      if (preparedSession || releaseQueries.length !== count) throw new Error("전송 전에 세션 훅이 시작됐습니다.");
+      await rm(file);
+    }
   } finally {
     const live = lookupSession(releaseId);
     if (live) closeLiveSession(live);
     for (const query of releaseQueries) query.events.close();
-    startAgentQuery = originalStartAgentQuery;
+    startQueryProcess = originalStartQueryProcess;
     ensureClaudeExecutableChoice = originalEnsureExecutable;
     if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
@@ -7797,6 +8133,26 @@ async function runSelfTest() {
     taskUse("update-26-start", "update-26-start", "TaskUpdate", { taskId: "26", status: "in_progress" }),
   );
   const restoredTasks = historyState(taskMessages).tasks;
+  const updates = [
+    ...taskMessages,
+    taskUse("run", "slow", "Bash", { command: "echo test" }),
+    user("next-prompt", "새 질문"),
+    assistant("next-reply", "claude-opus-5", "답변"),
+    taskResult("late", "slow", { stdout: "test" }, "test"),
+    user("cancelled-prompt", "취소"),
+    assistant("cancelled", "<synthetic>", "취소됨"),
+    user("another-prompt", "다음 질문"),
+  ];
+  const growing = subagentHistory();
+  let sentTurns = [];
+  for (const [index, message] of updates.entries()) {
+    const before = JSON.stringify(sentTurns);
+    const current = historyState([message], growing).turns;
+    if (JSON.stringify(sentTurns) !== before || !isDeepStrictEqual(current, historyTurns(updates.slice(0, index + 1)))) {
+      throw new Error("하위 작업 부분 갱신이 전체 기록과 다릅니다. " + message.uuid);
+    }
+    sentTurns = current;
+  }
   if ([...restoredTasks.keys()].join(",") !== "25,26,27,28,29,30"
     || restoredTasks.get("25")?.status !== "completed"
     || restoredTasks.get("26")?.status !== "in_progress"
@@ -10086,6 +10442,7 @@ lines.on("line", async (line) => {
 });
 
 lines.on("close", () => {
+  discardPreparation();
   for (const session of sessions.values()) {
     closeLiveSession(session);
   }

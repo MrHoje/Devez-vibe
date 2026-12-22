@@ -578,7 +578,9 @@ fn start_server(profile: &Path) -> std::io::Result<Child> {
     // npm installs npx.cmd; Volta and Scoop install an npx.exe shim instead.
     for npx in if cfg!(windows) { &["npx.cmd", "npx"][..] } else { &["npx"][..] } {
         match std::process::Command::new(npx)
-            .args(["--yes", "--package", MCP_PACKAGE, "--", "node"])
+            // 고정 버전은 캐시부터 찾고, 캐시가 비어도 긴 npm 재시도 간격이 첫 질문을 막지 않게 한다.
+            .args(["--yes", "--prefer-offline", "--fetch-retry-mintimeout=500",
+                "--fetch-retry-maxtimeout=1500", "--package", MCP_PACKAGE, "--", "node"])
             .arg(&adapter)
             .args(["--autoConnect", "--pageIdRouting"])
             .arg(format!("--userDataDir={}", profile.display()))

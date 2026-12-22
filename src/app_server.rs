@@ -24,11 +24,19 @@ use tokio::{
 use crate::language::tr;
 
 type PendingResponse = oneshot::Sender<Result<Value, String>>;
-type PendingMap = Arc<StdMutex<HashMap<u64, PendingResponse>>>;
+pub(crate) type PendingMap = Arc<StdMutex<HashMap<u64, PendingResponse>>>;
 
-struct PendingRequest<'a> {
+pub(crate) struct PendingRequest<'a> {
     pending: &'a PendingMap,
     id: u64,
+}
+
+impl<'a> PendingRequest<'a> {
+    // 외부 제한 시간이나 화면 전환으로 조회가 취소돼도 대기 항목을 회수한다.
+    pub(crate) fn register(pending: &'a PendingMap, id: u64, sender: PendingResponse) -> Self {
+        pending.lock().expect("pending mutex").insert(id, sender);
+        Self { pending, id }
+    }
 }
 
 impl Drop for PendingRequest<'_> {
@@ -67,9 +75,7 @@ impl AppServerClient {
         if *closed.borrow() { bail!("The app-server connection has already closed."); }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (response_tx, response_rx) = oneshot::channel();
-        self.pending.lock().expect("pending mutex").insert(id, response_tx);
-        // A caller's timeout or task cancellation also drops the response slot.
-        let _pending_request = PendingRequest { pending: &self.pending, id };
+        let _pending_request = PendingRequest::register(&self.pending, id, response_tx);
 
         let message = json!({
             "id": id,
@@ -203,6 +209,44 @@ pub struct AppServer {
     stderr_task: JoinHandle<()>,
     config_path: Option<PathBuf>,
     computer_use_pipe: Mutex<Option<String>>,
+    prepared: StdMutex<Option<oneshot::Sender<ThreadClaim>>>,
+}
+
+type ThreadReply = (Value, String, bool);
+
+struct ThreadClaim {
+    params: Value,
+    config: Value,
+    reply: oneshot::Sender<ThreadReply>,
+}
+
+// 입력 중에만 한 번 준비한다. 전송 전에는 라우터에 등록하지 않고 입력도 보내지 않는다.
+fn prepare_thread(client: AppServerClient, mut params: Value) -> oneshot::Sender<ThreadClaim> {
+    let (send, mut receive) = oneshot::channel::<ThreadClaim>();
+    tokio::spawn(async move {
+        let Ok(config) = add_chrome_to_thread(&client, &mut params).await else { return };
+        let early = match receive.try_recv() {
+            Ok(claim) if claim.params == params && claim.config == config => Some(claim),
+            Ok(_) | Err(oneshot::error::TryRecvError::Closed) => return,
+            Err(oneshot::error::TryRecvError::Empty) => None,
+        };
+        let Ok(reply) = request_with_permissions(&client, "thread/start", params.clone()).await else {
+            return;
+        };
+        let Some(id) = reply.0.pointer("/thread/id").cloned() else { return };
+        let claim = match early {
+            Some(claim) => Some(claim),
+            None => timeout(Duration::from_secs(60), receive).await.ok().and_then(Result::ok),
+        };
+        if let Some(claim) = claim
+            && claim.params == params && claim.config == config
+            && claim.reply.send(reply).is_ok()
+        {
+            return;
+        }
+        let _ = client.request("thread/unsubscribe", json!({"threadId": id})).await;
+    });
+    send
 }
 
 impl AppServer {
@@ -362,7 +406,16 @@ impl AppServer {
             stderr_task,
             config_path,
             computer_use_pipe: Mutex::new(computer_use_pipe),
+            prepared: StdMutex::new(None),
         })
+    }
+
+    pub fn prepare_thread(&self, params: Value) {
+        *self.prepared.lock().unwrap() = Some(prepare_thread(self.client(), params));
+    }
+
+    pub fn discard_prepared(&self) {
+        self.prepared.lock().unwrap().take();
     }
 
     pub async fn initialize(&self) -> Result<Value> {
@@ -372,6 +425,10 @@ impl AppServer {
     }
 
     pub async fn request(&self, method: &str, mut params: Value) -> Result<Value> {
+        if matches!(method, "thread/resume" | "thread/fork" | "config/mcpServer/reload"
+            | "account/login/start" | "account/logout" | "config/value/write" | "config/batchWrite") {
+            self.discard_prepared();
+        }
         if matches!(method, "thread/start" | "thread/resume" | "thread/fork" | "turn/start") {
             if let Some(path) = &self.config_path {
                 refresh_computer_use(&self.client, path, &self.computer_use_pipe).await?;
@@ -384,10 +441,21 @@ impl AppServer {
             if method == "turn/start" {
                 self.computer_use.observer().begin_turn_request(thread.as_ref().and_then(Value::as_str), cwd.as_deref());
             }
+            let mut ready = None;
             if matches!(method, "thread/start" | "thread/resume" | "thread/fork") {
-                add_chrome_to_thread(&self.client, &mut params).await?;
+                let prepared = self.prepared.lock().unwrap().take();
+                let config = add_chrome_to_thread(&self.client, &mut params).await?;
+                if method == "thread/start" && let Some(claim) = prepared {
+                    let (reply, received) = oneshot::channel();
+                    if claim.send(ThreadClaim { params: params.clone(), config, reply }).is_ok() {
+                        ready = received.await.ok();
+                    }
+                }
             }
-            let response = request_with_permissions(&self.client, method, params).await;
+            let response = match ready {
+                Some(response) => Ok(response),
+                None => request_with_permissions(&self.client, method, params).await,
+            };
             if method == "turn/start" {
                 self.computer_use.observer().end_turn_request(thread.as_ref().and_then(Value::as_str), cwd.as_deref());
             }
@@ -1335,8 +1403,8 @@ pub(crate) fn resolve_command(command: &Path) -> PathBuf {
 /// Codex takes the Chrome MCP server (add_chrome_mcp) only from a thread request,
 /// so every Windows thread/start, resume and fork carries it, the router's own
 /// resume after an app-server restart included.
-async fn add_chrome_to_thread(client: &AppServerClient, params: &mut Value) -> Result<()> {
-    if !cfg!(windows) { return Ok(()); }
+async fn add_chrome_to_thread(client: &AppServerClient, params: &mut Value) -> Result<Value> {
+    if !cfg!(windows) { return Ok(Value::Null); }
     let saved = if let Some(thread) = params.get("threadId") {
         Some(client.request("thread/read", json!({"threadId": thread, "includeTurns": false})).await?["thread"].clone())
     } else { None };
@@ -1359,7 +1427,7 @@ async fn add_chrome_to_thread(client: &AppServerClient, params: &mut Value) -> R
             params["config"].as_object_mut().unwrap().entry("model_reasoning_effort").or_insert(effort);
         }
     }
-    Ok(())
+    Ok(configured)
 }
 
 async fn request_with_permissions(
@@ -1430,7 +1498,7 @@ fn permission_configuration_rejected(error: &str) -> bool {
 }
 
 async fn route_message(
-    message: Value,
+    mut message: Value,
     pending: &PendingMap,
     events: &mpsc::UnboundedSender<ServerEvent>,
 ) {
@@ -1441,13 +1509,14 @@ async fn route_message(
             let response = if let Some(error) = message.get("error") {
                 Err(format_rpc_error(error))
             } else {
-                Ok(message.get("result").cloned().unwrap_or(Value::Null))
+                Ok(message["result"].take())
             };
             let _ = sender.send(response);
         }
         return;
     }
 
+    let params = message.get_mut("params").map(Value::take).unwrap_or_default();
     let Some(method) = message.get("method").and_then(Value::as_str) else {
         let _ = events.send(ServerEvent::ProtocolWarning(
             tr("method 없는 app-server 메시지를 무시했습니다.", "Ignored an app-server message without a method.")
@@ -1455,8 +1524,6 @@ async fn route_message(
         ));
         return;
     };
-    let params = message.get("params").cloned().unwrap_or(Value::Null);
-
     if let Some(id) = message.get("id") {
         let _ = events.send(ServerEvent::Request {
             id: id.clone(),
@@ -2198,6 +2265,42 @@ mod tests {
         route_message(json!({"id":retry["id"],"result":{"turn":{"id":"next"}}}), &client.pending, &events).await;
         assert!(task.await.unwrap().is_ok());
         assert!(messages.try_recv().is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn prepared_codex_thread_requires_matching_options_and_effective_config() {
+        for change in ["", "model", "config", "discard"] {
+            let (client, mut messages) = computer_test_client();
+            let (events, _) = mpsc::unbounded_channel();
+            let mut params = json!({"model":"gpt-6-luna","cwd":"C:\\work"});
+            let config = json!({"config":{"mcp_servers":{"devez-chrome":{"command":"node"}}}});
+            let pending = prepare_thread(client.clone(), params.clone());
+            let read = messages.recv().await.unwrap();
+            assert_eq!(read["method"], "config/read");
+            route_message(json!({"id":read["id"],"result":config}), &client.pending, &events).await;
+            let start = messages.recv().await.unwrap();
+            assert_eq!(start["method"], "thread/start");
+            assert!(start["params"].get("input").is_none());
+            route_message(json!({"id":start["id"],"result":{"thread":{"id":"draft"}}}), &client.pending, &events).await;
+            if change == "discard" {
+                drop(pending);
+            } else {
+                if change == "model" { params["model"] = json!("different"); }
+                let config = if change == "config" { json!({}) } else { config };
+                let (reply, received) = oneshot::channel();
+                assert!(pending.send(ThreadClaim { params, config, reply }).is_ok());
+                if change.is_empty() {
+                    assert_eq!(received.await.unwrap().0["thread"]["id"], "draft");
+                    continue;
+                }
+                assert!(received.await.is_err());
+            }
+            let release = messages.recv().await.unwrap();
+            assert_eq!(release["method"], "thread/unsubscribe");
+            assert_eq!(release["params"]["threadId"], "draft");
+            route_message(json!({"id":release["id"],"result":{}}), &client.pending, &events).await;
+        }
     }
 
     #[cfg(windows)]

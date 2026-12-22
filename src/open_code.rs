@@ -22,7 +22,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::{app_server::ServerEvent, language::tr};
+use crate::{app_server::{PendingMap, PendingRequest, ServerEvent}, language::tr};
 
 /// OpenCode provider 연동. /provider opencode와 /connect가 이 스위치를 따른다.
 pub const PROVIDER_ENABLED: bool = true;
@@ -42,10 +42,8 @@ fn explicit_skill_instruction(input: &[Value]) -> Option<String> {
     })
 }
 
-type PendingResponse = oneshot::Sender<Result<Value, String>>;
 type Outbound = Arc<StdMutex<Option<mpsc::UnboundedSender<Value>>>>;
 type InboundMap = Arc<StdMutex<HashMap<String, InboundRequest>>>;
-type PendingMap = Arc<Mutex<HashMap<u64, PendingResponse>>>;
 type DetachedMap = Arc<Mutex<HashMap<u64, DetachedTurn>>>;
 type ToolMap = Arc<Mutex<HashMap<String, Value>>>;
 type StreamMap = Arc<Mutex<HashMap<String, SessionStreams>>>;
@@ -508,7 +506,7 @@ pub struct OpenCodeClient {
 }
 
 impl OpenCodeClient {
-    async fn turn_status(&self, session_id: &str, expected_turn: Option<&str>) -> Value {
+    pub async fn turn_status(&self, session_id: &str, expected_turn: Option<&str>) -> Value {
         let turns = self.active_turns.lock().await;
         match turns.active.get(session_id) {
             Some(turn) if turn.outstanding > 0 => {
@@ -529,16 +527,13 @@ impl OpenCodeClient {
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (response_tx, response_rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, response_tx);
-        if let Err(error) = self.send(json!({
+        let _request = PendingRequest::register(&self.pending, id, response_tx);
+        self.send(json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params
-        })) {
-            self.pending.lock().await.remove(&id);
-            return Err(error);
-        }
+        }))?;
         match timeout(REQUEST_TIMEOUT, response_rx).await {
             Ok(Ok(Ok(result))) => Ok(result),
             Ok(Ok(Err(error))) => bail!("{method}: {error}"),
@@ -547,7 +542,6 @@ impl OpenCodeClient {
                 format!("{method}: the OpenCode ACP response channel closed."),
             )),
             Err(_) => {
-                self.pending.lock().await.remove(&id);
                 let minutes = REQUEST_TIMEOUT.as_secs() / 60;
                 bail!(tr(
                     format!("{method}: OpenCode가 {minutes}분 동안 응답하지 않아 요청을 중단했습니다."),
@@ -699,11 +693,35 @@ pub struct OpenCodeServer {
     loading: LoadingMap,
     /// 마지막 session/load가 재생해 준 과거 대화 페이지.
     history: HistoryMap,
+    last_selection: Arc<StdMutex<Option<Selection>>>,
     events: mpsc::UnboundedReceiver<ServerEvent>,
     writer_task: JoinHandle<()>,
     reader_task: JoinHandle<()>,
     stderr_task: JoinHandle<()>,
     subagent_task: JoinHandle<()>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Selection {
+    session: String,
+    model: String,
+    effort: Option<String>,
+}
+
+impl Selection {
+    fn new(session: &str, model: &str, effort: Option<&str>) -> Self {
+        Self {
+            session: session.to_owned(),
+            model: strip_model_prefix(model).to_owned(),
+            effort: effort.filter(|value| *value != "default").map(str::to_owned),
+        }
+    }
+}
+
+fn catalog_ready(catalog: &Value, requested: Option<&str>) -> bool {
+    catalog["data"].as_array().is_some_and(|items| items.iter().any(|item| {
+        item["model"].as_str().is_some_and(|id| requested.is_none_or(|name| id.eq_ignore_ascii_case(name)))
+    }))
 }
 
 #[derive(Clone)]
@@ -1416,7 +1434,7 @@ impl OpenCodeServer {
         let outbound = Arc::new(StdMutex::new(Some(outbound_tx)));
         let (event_tx, events) = mpsc::unbounded_channel::<ServerEvent>();
         let inbound: InboundMap = Arc::default();
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingMap = Arc::default();
         let detached: DetachedMap = Arc::new(Mutex::new(HashMap::new()));
         let active_turns: ActiveMap = Arc::default();
         let loading: LoadingMap = Arc::new(Mutex::new(HashMap::new()));
@@ -1454,6 +1472,8 @@ impl OpenCodeServer {
         let reader_tools = Arc::clone(&tools);
         let reader_streams = Arc::clone(&streams);
         let reader_events = event_tx.clone();
+        let last_selection = Arc::new(StdMutex::new(None));
+        let reader_selection = Arc::clone(&last_selection);
         let reader_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             loop {
@@ -1461,6 +1481,11 @@ impl OpenCodeServer {
                     Ok(Some(line)) if !line.trim().is_empty() => {
                         match serde_json::from_str::<Value>(&line) {
                             Ok(message) => {
+                                if message.pointer("/params/update/sessionUpdate").and_then(Value::as_str)
+                                    == Some("config_option_update")
+                                {
+                                    reader_selection.lock().unwrap().take();
+                                }
                                 route_message(
                                     message,
                                     &reader_pending,
@@ -1494,11 +1519,9 @@ impl OpenCodeServer {
                     }
                 }
             }
-            let mut pending = reader_pending.lock().await;
-            for (_, sender) in pending.drain() {
+            for (_, sender) in reader_pending.lock().expect("pending mutex").drain() {
                 let _ = sender.send(Err(tr("OpenCode ACP 연결이 종료되었습니다.", "The OpenCode ACP connection closed.").to_owned()));
             }
-            drop(pending);
             cancel_inbound_requests(&reader_inbound, &reader_outbound, &reader_events, None);
             // 연결이 죽으면 응답을 기다리던 턴을 닫아 스피너가 영원히 남지
             // 않게 한다.
@@ -1601,6 +1624,7 @@ impl OpenCodeServer {
             _helper_job: helper_job,
             loading,
             history: Arc::new(Mutex::new(HashMap::new())),
+            last_selection,
             events,
             writer_task,
             reader_task,
@@ -1641,8 +1665,24 @@ impl OpenCodeServer {
     }
 
     pub async fn model_catalog(&self, cwd: &Path) -> Result<Value> {
+        self.model_catalog_for(cwd, None).await
+    }
+
+    pub async fn model_catalog_for(&self, cwd: &Path, requested: Option<&str>) -> Result<Value> {
         if self.provider_auth.is_v2() {
-            return self.provider_auth.v2_models().await;
+            // /api/info는 제공자별 모델 목록이 완성되기 전에 응답할 수 있다.
+            let mut catalog = self.provider_auth.v2_models().await?;
+            for ms in [100, 200, 400, 800, 1000] {
+                if catalog_ready(&catalog, requested) {
+                    break;
+                }
+                sleep(Duration::from_millis(ms)).await;
+                match timeout(Duration::from_secs(1), self.provider_auth.v2_models()).await {
+                    Ok(Ok(updated)) => catalog = updated,
+                    _ => break,
+                }
+            }
+            return Ok(catalog);
         }
         let response = self
             .client
@@ -1755,6 +1795,7 @@ impl OpenCodeServer {
     }
 
     pub async fn resume_session(&self, cwd: &Path, session_id: &str) -> Result<Value> {
+        self.last_selection.lock().unwrap().take();
         // session/load는 응답 전에 과거 대화를 session/update로 재생한다.
         // 그 조각을 화면에 흘리는 대신 모아서 재개 화면을 채운다.
         self.loading
@@ -1802,17 +1843,23 @@ impl OpenCodeServer {
         self.history.lock().await.get(session_id).cloned()
     }
 
-    pub async fn list_sessions(&self, cwd: Option<&Path>) -> Result<Value> {
-        let mut params = json!({});
-        if let Some(cwd) = cwd {
-            params["cwd"] = json!(cwd);
+    pub fn list_sessions(&self, cwd: Option<&Path>) -> impl Future<Output = Result<Value>> + Send + use<> {
+        let cwd = cwd.map(Path::to_owned);
+        let client = self.client();
+        let auth = self.provider_api();
+        async move {
+            let mut params = json!({});
+            if let Some(cwd) = &cwd {
+                params["cwd"] = json!(cwd);
+            }
+            let (response, roots) = tokio::join!(client.request("session/list", params), async {
+                if auth.is_v2() { auth.v2_root_sessions(cwd.as_deref()).await.ok() } else { None }
+            });
+            Self::session_list_page(response?, roots)
         }
-        let response = self.client.request("session/list", params).await?;
-        let roots = if self.provider_auth.is_v2() {
-            self.provider_auth.v2_root_sessions(cwd).await.ok()
-        } else {
-            None
-        };
+    }
+
+    fn session_list_page(response: Value, roots: Option<Vec<String>>) -> Result<Value> {
         let data = response
             .get("sessions")
             .and_then(Value::as_array)
@@ -1888,8 +1935,8 @@ impl OpenCodeServer {
             .await
     }
 
-    pub async fn turn_status(&self, session_id: &str, expected_turn: Option<&str>) -> Value {
-        self.client.turn_status(session_id, expected_turn).await
+    pub fn client(&self) -> OpenCodeClient {
+        self.client.clone()
     }
 
     pub async fn start_prompt_content(
@@ -1923,12 +1970,14 @@ impl OpenCodeServer {
                         .get("path")
                         .and_then(Value::as_str)
                         .context(tr("이미지 입력에 경로가 없습니다.", "The image input has no path."))?;
-                    let data = fs::read(path).with_context(|| {
+                    let source = path.to_owned();
+                    let data = tokio::task::spawn_blocking(move || fs::read(source).map(|bytes| BASE64.encode(bytes)))
+                        .await?.with_context(|| {
                         tr(format!("이미지를 읽지 못했습니다: {path}"), format!("Couldn't read the image: {path}"))
                     })?;
                     prompt.push(json!({
                         "type": "image",
-                        "data": BASE64.encode(data),
+                        "data": data,
                         "mimeType": image_mime(Path::new(path))
                     }));
                 }
@@ -1947,17 +1996,26 @@ impl OpenCodeServer {
         model: &str,
         effort: Option<&str>,
     ) -> Result<()> {
+        let selection = Selection::new(session_id, model, effort);
+        {
+            let mut last = self.last_selection.lock().unwrap();
+            if last.as_ref() == Some(&selection) {
+                return Ok(());
+            }
+            // 한쪽만 반영된 실패는 다음 요청에서 둘 다 다시 설정한다.
+            last.take();
+        }
         self.client
             .request(
                 "session/set_config_option",
                 json!({
                     "sessionId": session_id,
                     "configId": "model",
-                    "value": strip_model_prefix(model)
+                    "value": selection.model
                 }),
             )
             .await?;
-        if let Some(effort) = effort.filter(|effort| *effort != "default") {
+        if let Some(effort) = &selection.effort {
             self.client
                 .request(
                     "session/set_config_option",
@@ -1969,6 +2027,7 @@ impl OpenCodeServer {
                 )
                 .await?;
         }
+        *self.last_selection.lock().unwrap() = Some(selection);
         Ok(())
     }
 
@@ -2011,7 +2070,7 @@ impl OpenCodeServer {
 }
 
 async fn route_message(
-    message: Value,
+    mut message: Value,
     pending: &PendingMap,
     detached: &DetachedMap,
     active: &ActiveMap,
@@ -2031,11 +2090,11 @@ async fn route_message(
     if let Some(id) = message.get("id").and_then(Value::as_u64)
         && (message.get("result").is_some() || message.get("error").is_some())
     {
-        if let Some(sender) = pending.lock().await.remove(&id) {
+        if let Some(sender) = pending.lock().expect("pending mutex").remove(&id) {
             let response = if let Some(error) = message.get("error") {
                 Err(format_rpc_error(error))
             } else {
-                Ok(message.get("result").cloned().unwrap_or(Value::Null))
+                Ok(message["result"].take())
             };
             let _ = sender.send(response);
             return;
@@ -3940,7 +3999,7 @@ mod tests {
         let client = OpenCodeClient {
             outbound: Arc::new(StdMutex::new(Some(outbound))),
             inbound: Arc::default(),
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            pending: Arc::default(),
             detached: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::default(),
             next_id: Arc::new(AtomicU64::new(1)),
@@ -3956,7 +4015,7 @@ mod tests {
 
         assert!(error.contains("응답하지 않아"), "{error}");
         assert!(
-            client.pending.lock().await.is_empty(),
+            client.pending.lock().expect("pending mutex").is_empty(),
             "끊은 요청은 대기 목록에 남기지 않는다"
         );
     }
@@ -4017,6 +4076,25 @@ mod tests {
             .join("SKILL.md");
 
         assert_eq!(open_code_skill_scope(skill.to_str()), "user");
+    }
+
+    #[test]
+    fn an_empty_or_partial_catalog_does_not_resolve_a_saved_model() {
+        let saved = Some("opencode:local/probe");
+        assert!(!catalog_ready(&json!({"data":[]}), saved));
+        let partial = json!({"data":[{"model":"opencode:other/probe"}]});
+        assert!(catalog_ready(&partial, None));
+        assert!(!catalog_ready(&partial, saved));
+        assert!(catalog_ready(&json!({"data":[{"model":"opencode:local/probe"}]}), saved));
+    }
+
+    #[test]
+    fn a_selection_matches_only_the_same_session_model_and_effort() {
+        let current = Selection::new("a", "opencode:local/probe", Some("default"));
+        assert!(current == Selection::new("a", "local/probe", None));
+        assert!(current != Selection::new("b", "local/probe", None));
+        assert!(current != Selection::new("a", "local/other", None));
+        assert!(current != Selection::new("a", "local/probe", Some("high")));
     }
 
     #[test]
@@ -4525,7 +4603,7 @@ mod tests {
         let client = OpenCodeClient {
             outbound: Arc::new(StdMutex::new(Some(outbound_tx))),
             inbound: Arc::default(),
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            pending: Arc::default(),
             detached: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::default(),
             next_id: Arc::new(AtomicU64::new(1)),
@@ -4661,7 +4739,7 @@ mod tests {
         let client = OpenCodeClient {
             outbound: Arc::new(StdMutex::new(Some(outbound_tx))),
             inbound: Arc::default(),
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            pending: Arc::default(),
             detached: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::default(),
             next_id: Arc::new(AtomicU64::new(1)),
@@ -4920,7 +4998,7 @@ mod tests {
     async fn open_code_2_subagent_rows_follow_child_session_updates() {
         let route_inbound: InboundMap = Arc::default();
         let route_outbound: Outbound = Arc::default();
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingMap = Arc::default();
         let detached: DetachedMap = Arc::new(Mutex::new(HashMap::new()));
         let active: ActiveMap = Arc::default();
         let loading: LoadingMap = Arc::new(Mutex::new(HashMap::new()));
@@ -5318,7 +5396,7 @@ mod tests {
         let tools: ToolMap = Arc::new(Mutex::new(HashMap::new()));
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let loading: LoadingMap = Arc::new(Mutex::new(HashMap::new()));
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingMap = Arc::default();
         let detached: DetachedMap = Arc::new(Mutex::new(HashMap::new()));
         let active: ActiveMap = Arc::default();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<ServerEvent>();
@@ -5366,7 +5444,7 @@ mod tests {
         let tools: ToolMap = Arc::new(Mutex::new(HashMap::new()));
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let loading: LoadingMap = Arc::new(Mutex::new(HashMap::new()));
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingMap = Arc::default();
         let detached: DetachedMap = Arc::new(Mutex::new(HashMap::new()));
         let active: ActiveMap = Arc::default();
         let (event_tx, _event_rx) = mpsc::unbounded_channel::<ServerEvent>();

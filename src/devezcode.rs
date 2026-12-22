@@ -11,6 +11,7 @@
 //! a plain `dvz` in a plain terminal writes nothing.
 
 use crate::renderer::{AssistantPhase, Block, BlockKind, LiveBlockView};
+use crate::state::AppState;
 use serde_json::{Value, json};
 use std::{
     collections::{HashSet, VecDeque},
@@ -206,18 +207,12 @@ pub fn sync(thread_id: &str, busy: bool, compacting: bool, loading: bool, waitin
 /// 휴대폰 대화 보기가 읽는 최근 대화와 지금의 질문을 `chat/<room>.txt`에 JSON으로 쓴다.
 /// 화면을 그리기 전에 불러, DevezCode가 화면 변화를 보고 읽을 때 이미 새 내용이 있게 한다.
 pub fn publish_chat(
+    state: &AppState,
     committed: &[Block],
     discarded: &[u64],
     live: &[LiveBlockView],
-    question: Option<Value>,
-    busy: bool,
-    // DevezCode 밖에서는 모델 목록과 하위 에이전트 목록을 매 프레임 만들지 않도록 필요할 때만 부른다.
-    settings: impl FnOnce() -> Value,
-    subagents: impl FnOnce() -> Value,
 ) {
-    with(|reporter| {
-        reporter.publish_chat(committed, discarded, live, question, busy, settings(), subagents())
-    });
+    with(|reporter| reporter.publish_chat(state, committed, discarded, live));
 }
 
 /// 휴대폰 설정 시트가 DevezCode를 거쳐 `command/<room>.txt`에 남긴 명령을 하나씩 꺼낸다.
@@ -225,6 +220,11 @@ pub fn publish_chat(
 pub fn take_command() -> Option<String> {
     let mut slot = REPORTER.lock().unwrap_or_else(PoisonError::into_inner);
     slot.as_mut()?.take_command()
+}
+
+pub fn command_pending() -> bool {
+    let slot = REPORTER.lock().unwrap_or_else(PoisonError::into_inner);
+    slot.as_ref().is_some_and(Reporter::command_pending)
 }
 
 /// Records the prompt that was just sent, which DevezCode shows in the session
@@ -399,23 +399,28 @@ impl Reporter {
 
     fn publish_chat(
         &mut self,
+        state: &AppState,
         committed: &[Block],
         discarded: &[u64],
         live: &[LiveBlockView],
-        question: Option<Value>,
-        busy: bool,
-        settings: Value,
-        subagents: Value,
     ) {
+        let question = state.mobile_question();
+        let busy = state.host_busy();
+        let settings = state.mobile_settings();
+        let subagents = state.mobile_subagents();
         self.chat.items.retain(|(id, _)| !discarded.contains(id));
         for block in committed {
             merge_chat(&mut self.chat.items, block);
         }
         let overflow = self.chat.items.len().saturating_sub(CHAT_ITEMS);
         self.chat.items.drain(..overflow);
-        let live: Vec<Value> = live.iter().filter_map(|live| chat_item(live.block)).collect();
+        let live: Vec<Value> = live.iter().map(|view| view.block)
+            .chain(state.preview_prompts()).filter_map(chat_item).collect();
+        let prompt_id = |items: &[Value]| items.last().filter(|item| item["kind"] == "user")
+            .and_then(|item| item["id"].as_u64());
         let settled = !committed.is_empty()
             || !discarded.is_empty()
+            || prompt_id(&live) != prompt_id(&self.chat.live)
             || question != self.chat.question
             || busy != self.chat.busy
             || settings != self.chat.settings;
@@ -426,6 +431,10 @@ impl Reporter {
         self.chat.busy = busy;
         self.chat.settings = settings;
         self.flush_chat(settled);
+    }
+
+    fn command_pending(&self) -> bool {
+        !self.chat.commands.is_empty() || command_path(&self.base, &self.room).exists()
     }
 
     fn take_command(&mut self) -> Option<String> {
@@ -710,6 +719,46 @@ mod tests {
     }
 
     #[test]
+    fn mobile_chat_moves_the_sent_prompt_from_live_to_history_once() {
+        use crate::state::Action;
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let room = "mobile-prompt";
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base = env::temp_dir().join(format!("devezvibe-mobile-{}-{nonce}", process::id()));
+        assert!(try_claim_owner(&base, room, "root"));
+        let mut reporter = Reporter {
+            base: base.clone(),
+            room: room.into(),
+            owner_token: "root".into(),
+            session: String::new(),
+            activity: Activity::Idle,
+            waiting: false,
+            chat: Chat::default(),
+        };
+        let mut state = AppState::new(String::new(), "cwd".into(), "account".into(),
+            Vec::new(), "gpt-6-astra", None);
+        let mut frame = |state: &mut AppState| {
+            let committed = state.drain_committed();
+            reporter.publish_chat(state, &committed, &[], &state.view().live_blocks);
+            let data = fs::read(base.join("chat/mobile-prompt.txt")).unwrap();
+            serde_json::from_slice::<Value>(&data).unwrap()
+        };
+        state.set_host_loading(true);
+        state.editor.set_text("다음 질문");
+        assert_eq!(frame(&mut state)["live"], json!([]));
+        assert!(matches!(state.handle_key(KeyEvent::from(KeyCode::Enter)), Action::Submit(_)));
+        let sent = frame(&mut state);
+        assert_eq!(sent["live"][0]["body"], "다음 질문");
+        assert_eq!(sent["items"], json!([]));
+        state.set_host_loading(false);
+        let settled = frame(&mut state);
+        assert_eq!(settled["live"], json!([]));
+        assert_eq!(settled["items"], sent["live"]);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn host_question_lifecycle_keeps_unanswered_turns_active() {
         use crate::state::{Action, AppState};
         use crossterm::event::{KeyCode, KeyEvent};
@@ -880,18 +929,22 @@ mod tests {
             chat: Chat::default(),
         };
         assert_eq!(reporter.take_command(), None);
+        assert!(!reporter.command_pending());
         fs::create_dir_all(base.join("command")).unwrap();
         fs::write(
             command_path(&base, room),
             "/model claude:claude-opus-5-5 xhigh\n/quit\n/agent\u{1b}]0;x\n/vibemode super\n",
         )
         .unwrap();
+        assert!(reporter.command_pending());
         assert_eq!(
             reporter.take_command().as_deref(),
             Some("/model claude:claude-opus-5-5 xhigh")
         );
         assert!(!command_path(&base, room).exists());
+        assert!(reporter.command_pending());
         assert_eq!(reporter.take_command().as_deref(), Some("/vibemode super"));
+        assert!(!reporter.command_pending());
         assert_eq!(reporter.take_command(), None);
         fs::remove_dir_all(base).unwrap();
     }

@@ -23,12 +23,14 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Claude Code 2.1.354를 적용해 Claude Opus 5.6과 Sonnet 5.6을 1M 컨텍스트로 쓸 수 있고, 두 모델이 도구 사이에 남기는 진행 설명도 답변으로 표시됩니다.",
+    "첫 질문을 쓰는 동안 연결을 준비하고, 사용량 확인과 대화 저장 중에도 입력이 밀리지 않도록 개선했습니다.",
+    "이전 대화 검색과 재개, 하위 작업 기록 갱신을 빠르게 하고, 긴 답변이 화면에 표시되는 동안에도 다음 질문을 전송할 수 있게 했습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Applied Claude Code 2.1.354: Claude Opus 5.6 and Sonnet 5.6 are available with a 1M context, and the progress notes they write between tool calls now show as replies.",
+    "Connections are prepared while you type your first question, and typing stays responsive while usage is checked and conversations are saved.",
+    "Searching and resuming conversations and refreshing subagent history are faster. You can also send the next question while a long answer is still appearing on screen.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

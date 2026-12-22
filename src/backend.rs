@@ -133,6 +133,13 @@ impl Route {
     }
 }
 
+pub(crate) struct SessionPage {
+    primary: Value,
+    open_code: Option<Value>,
+    claude: Option<Value>,
+    limit: usize,
+}
+
 pub struct BackendServer {
     codex: Option<AppServer>,
     codex_unavailable_reason: Option<String>,
@@ -150,7 +157,67 @@ pub struct BackendServer {
     /// Rebind notices raised while answering a request, drained by `next_event`.
     pending_events: Arc<StdMutex<VecDeque<ServerEvent>>>,
     route_store_path: Option<PathBuf>,
+    writes: Arc<SessionWrites>,
     cwd: PathBuf,
+}
+
+enum SessionWrite {
+    Routes(Arc<StdMutex<HashMap<String, Route>>>),
+    History(ProviderHandoff),
+}
+
+impl SessionWrite {
+    fn save(&self, path: &Path) -> Result<()> {
+        match self {
+            Self::Routes(routes) => {
+                let snapshot = routes.lock().expect("routes mutex").clone();
+                save_routes(path, &snapshot)
+            }
+            Self::History(history) => save_provider_handoff(path, history),
+        }
+    }
+}
+
+// 같은 파일에는 한 번에 한 작업만 쓴다. 잠금을 기다리는 동안 쌓인 중간 사본은
+// 건너뛰되 아직 기록하지 않은 최신 대화도 즉시 재개할 수 있어야 한다.
+#[derive(Default)]
+struct SessionWrites {
+    pending: StdMutex<HashMap<PathBuf, Arc<SessionWrite>>>,
+    drained: tokio::sync::Notify,
+}
+
+impl SessionWrites {
+    fn enqueue(self: &Arc<Self>, path: PathBuf, write: SessionWrite, events: Arc<StdMutex<VecDeque<ServerEvent>>>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            let _ = write.save(&path);
+            return;
+        };
+        if self.pending.lock().unwrap().insert(path.clone(), Arc::new(write)).is_some() {
+            return;
+        }
+        let queue = self.clone();
+        runtime.spawn_blocking(move || loop {
+            let current = queue.pending.lock().unwrap()[&path].clone();
+            let result = current.save(&path);
+            let mut pending = queue.pending.lock().unwrap();
+            if Arc::ptr_eq(&pending[&path], &current) {
+                pending.remove(&path);
+                if let Err(error) = result {
+                    events.lock().unwrap().push_back(ServerEvent::ProtocolWarning(tr(
+                        format!("세션 기록 저장 실패: {error}"), format!("Failed to save session history: {error}"),
+                    )));
+                }
+                if pending.is_empty() { queue.drained.notify_one(); }
+                break;
+            }
+        });
+    }
+
+    async fn flush(&self) {
+        while !self.pending.lock().unwrap().is_empty() {
+            self.drained.notified().await;
+        }
+    }
 }
 
 impl BackendServer {
@@ -161,11 +228,6 @@ impl BackendServer {
         claude_path: &Path,
         cwd: &Path,
     ) -> Result<Self> {
-        let open_code = if crate::open_code::PROVIDER_ENABLED && open_code_is_startup_default() {
-            OpenCodeServer::spawn(open_code_path, cwd).await.ok()
-        } else {
-            None
-        };
         let claude = ClaudeServer::new(node_path, claude_path, cwd)?;
         let route_store_path = route_store_path();
         let routes = route_store_path
@@ -177,7 +239,7 @@ impl BackendServer {
         Ok(Self {
             codex: None,
             codex_unavailable_reason: None,
-            open_code,
+            open_code: None,
             claude,
             codex_path: codex_path.to_path_buf(),
             open_code_path: open_code_path.to_path_buf(),
@@ -186,6 +248,7 @@ impl BackendServer {
             resume_ids: Arc::new(StdMutex::new(resume_ids)),
             pending_events: Arc::new(StdMutex::new(VecDeque::new())),
             route_store_path,
+            writes: Arc::default(),
             cwd: cwd.to_path_buf(),
         })
     }
@@ -268,11 +331,7 @@ impl BackendServer {
                 {
                     target.extend(extra.iter().cloned());
                 }
-                let claude_catalog = self
-                    .claude
-                    .request("model/list", json!({ "cwd": self.cwd.to_string_lossy() }))
-                    .await
-                    .unwrap_or_else(|_| crate::claude::model_catalog());
+                let claude_catalog = self.claude_model_catalog().await;
                 if let (Some(target), Some(extra)) = (
                     response.get_mut("data").and_then(Value::as_array_mut),
                     claude_catalog.get("data").and_then(Value::as_array),
@@ -281,119 +340,7 @@ impl BackendServer {
                 }
                 Ok(response)
             }
-            "thread/list" => {
-                let provider = params
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                if let Some(object) = params.as_object_mut() {
-                    object.remove("provider");
-                }
-                let include =
-                    |candidate: &str| provider.as_deref().is_none_or(|value| value == candidate);
-                let mut discovered = false;
-                let mut response = if include("codex")
-                    && let Some(codex) = self.codex.as_ref()
-                {
-                    codex.request(method, params.clone()).await?
-                } else {
-                    empty_list_response()
-                };
-                if let Some(sessions) = response.get_mut("data").and_then(Value::as_array_mut) {
-                    let source = std::mem::take(sessions);
-                    for mut session in source {
-                        if let Some(backing) = session
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned)
-                        {
-                            let visible = self.visible_id(&backing, &backing);
-                            session["id"] = json!(visible);
-                            discovered = true;
-                            self.register_discovered_route(
-                                &visible,
-                                RuntimeKind::Codex,
-                                &backing,
-                                session_cwd(&session, &self.cwd),
-                            );
-                        }
-                        merge_session(sessions, session);
-                    }
-                }
-                if include("opencode")
-                    && let Some(open_code) = &self.open_code
-                {
-                    let cwd = params.get("cwd").and_then(Value::as_str).map(Path::new);
-                    if let Ok(extra) = open_code.list_sessions(cwd).await
-                        && let (Some(target), Some(sessions)) = (
-                            response.get_mut("data").and_then(Value::as_array_mut),
-                            extra.get("data").and_then(Value::as_array),
-                        )
-                    {
-                        for session in sessions {
-                            if let Some(id) = session.get("id").and_then(Value::as_str) {
-                                let visible = self.visible_id(id, id);
-                                let mut session = session.clone();
-                                session["id"] = json!(visible);
-                                discovered = true;
-                                self.register_discovered_route(
-                                    &visible,
-                                    RuntimeKind::OpenCode,
-                                    id,
-                                    session_cwd(&session, &self.cwd),
-                                );
-                                merge_session(target, session);
-                            } else {
-                                merge_session(target, session.clone());
-                            }
-                        }
-                    }
-                }
-                let cwd = params.get("cwd").and_then(Value::as_str).map(Path::new);
-                if include("claude")
-                    && let Ok(extra) = self
-                        .claude
-                        .request(
-                            "session/list",
-                            json!({
-                                "cwd": cwd,
-                                "limit": params.get("limit").and_then(Value::as_u64).unwrap_or(100)
-                            }),
-                        )
-                        .await
-                    && let (Some(target), Some(sessions)) = (
-                        response.get_mut("data").and_then(Value::as_array_mut),
-                        extra.get("data").and_then(Value::as_array),
-                    )
-                {
-                    for source in sessions {
-                        let mut session = source.clone();
-                        if let Some(namespaced) = source.get("id").and_then(Value::as_str) {
-                            let backing = raw_thread_id(namespaced).to_owned();
-                            let visible = self.visible_id(&backing, namespaced);
-                            session["id"] = json!(visible);
-                            discovered = true;
-                            self.register_discovered_route(
-                                &visible,
-                                RuntimeKind::Claude,
-                                &backing,
-                                session_cwd(source, &self.cwd),
-                            );
-                        }
-                        merge_session(target, session);
-                    }
-                }
-                if discovered {
-                    self.persist_routes();
-                }
-                if let Some(target) = response.get_mut("data").and_then(Value::as_array_mut) {
-                    target.sort_by_key(|session| std::cmp::Reverse(session_updated_at(session)));
-                    target.truncate(
-                        params.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize
-                    );
-                }
-                Ok(response)
-            }
+            "thread/list" => Ok(self.finish_session_list(self.fetch_session_list(params).await?)),
             "thread/start" => {
                 let model = params.get("model").and_then(Value::as_str);
                 if model.is_some_and(is_claude_model) {
@@ -429,11 +376,7 @@ impl BackendServer {
                         None,
                         cwd,
                     );
-                    self.note_open_code_selection(
-                        id,
-                        model,
-                        params.get("effort").and_then(Value::as_str),
-                    );
+                    self.note_selection(id, model, params.get("effort").and_then(Value::as_str), None);
                     Ok(response)
                 } else {
                     let response = self.codex()?.request(method, params).await?;
@@ -510,8 +453,8 @@ impl BackendServer {
                 if self.is_mixed_provider_route(&self.canonical_visible(thread_id(&params)?)) =>
             {
                 let visible = self.canonical_visible(thread_id(&params)?);
-                if let Some(history) = load_provider_handoff(&visible) {
-                    return Ok(provider_handoff_history_page(&history));
+                if let Some(page) = self.saved_history(&visible) {
+                    return Ok(page);
                 }
                 self.mixed_provider_history(&visible, &params).await
             }
@@ -519,10 +462,7 @@ impl BackendServer {
                 if self.route_kind(thread_id(&params)?) == RuntimeKind::OpenCode =>
             {
                 let visible = self.canonical_visible(thread_id(&params)?);
-                if let Some(page) = load_provider_handoff(&visible)
-                    .as_ref()
-                    .map(provider_handoff_history_page)
-                {
+                if let Some(page) = self.saved_history(&visible) {
                     return Ok(page);
                 }
                 // 사이드카가 없으면 session/load가 재생해 준 내역으로 채운다.
@@ -677,73 +617,12 @@ impl BackendServer {
                 .await;
 
                 if response.is_ok() {
-                    if selected == RuntimeKind::Claude {
-                        self.note_claude_selection(
-                            &visible,
-                            turn_model.as_deref(),
-                            turn_effort.as_deref(),
-                        );
-                    } else if selected == RuntimeKind::OpenCode {
-                        self.note_open_code_selection(
-                            &visible,
-                            turn_model.as_deref(),
-                            turn_effort.as_deref(),
-                        );
-                    }
-                    if let Some(snapshot) = snapshot {
-                        if switching {
-                            self.note_seen_through(&visible, previous, snapshot.last_block_id);
-                        }
-                        self.note_seen_through(&visible, selected, snapshot.last_block_id);
-                    }
+                    self.note_selection(&visible, turn_model.as_deref(), turn_effort.as_deref(),
+                        snapshot.as_ref().map(|view| (previous, view.last_block_id)));
                 } else if switching {
                     self.restore_active_route(&visible, previous);
                 }
                 response
-            }
-            "turn/status" => {
-                let visible = thread_id(&params)?;
-                match self.route_kind(visible) {
-                    RuntimeKind::Claude => {
-                        let backing = self.backing_id(visible, RuntimeKind::Claude)?;
-                        self.claude
-                            .request("session/turnStatus", json!({ "sessionId": backing }))
-                            .await
-                    }
-                    RuntimeKind::Codex => {
-                        let backing = self.backing_id(visible, RuntimeKind::Codex)?;
-                        let codex = self.codex()?;
-                        // includeTurns는 전체 기록 읽기라 Codex가 폐지 예정 알림을 보낸다.
-                        // 상태만 읽고, 멈춤 판정에 필요한 최근 턴은 페이지로 받는다.
-                        let mut response = codex
-                            .request("thread/read", json!({ "threadId": backing }))
-                            .await?;
-                        if response
-                            .pointer("/thread/status/type")
-                            .and_then(Value::as_str)
-                            == Some("idle")
-                        {
-                            let page = codex
-                                .request(
-                                    "thread/turns/list",
-                                    json!({ "threadId": backing, "limit": 5 }),
-                                )
-                                .await?;
-                            response["thread"]["turns"] = page["data"].clone();
-                        }
-                        Ok(codex_turn_status(
-                            &response,
-                            params.get("turnId").and_then(Value::as_str),
-                        ))
-                    }
-                    RuntimeKind::OpenCode => {
-                        let backing = self.backing_id(visible, RuntimeKind::OpenCode)?;
-                        Ok(self
-                            .open_code()?
-                            .turn_status(&backing, params.get("turnId").and_then(Value::as_str))
-                            .await)
-                    }
-                }
             }
             "turn/interrupt" => {
                 let visible = thread_id(&params)?;
@@ -761,41 +640,10 @@ impl BackendServer {
                     self.codex()?.request(method, params).await
                 }
             }
-            // 화면이 고른 하위 에이전트 기록. Claude만 브리지가 기록 파일을 지켜보고,
-            // Codex 자식 항목은 화면이 알림에서 직접 모은다.
-            "subagent/watch" => {
-                let visible = thread_id(&params)?;
-                if self.route_kind(visible) != RuntimeKind::Claude {
-                    return Ok(json!({}));
-                }
-                let backing = self.backing_id(visible, RuntimeKind::Claude)?;
-                self.claude
-                    .request(
-                        "session/watchSubagent",
-                        json!({ "sessionId": backing, "id": params.get("id") }),
-                    )
-                    .await
-            }
             // 작업 창이 보는 백그라운드 명령의 출력 끝부분과 x 중지. Claude만 SDK가 해 준다.
             "task/output" | "task/stop" => {
-                let visible = thread_id(&params)?;
-                if self.route_kind(visible) != RuntimeKind::Claude {
-                    // 다른 제공자에는 멈출 수단이 없으니 멈춘 것처럼 답하지 않는다.
-                    if method == "task/stop" {
-                        anyhow::bail!(tr(
-                            "Claude 세션에서만 백그라운드 명령을 멈출 수 있습니다.",
-                            "Background commands can be stopped only in a Claude session.",
-                        ));
-                    }
-                    return Ok(json!({}));
-                }
-                let backing = self.backing_id(visible, RuntimeKind::Claude)?;
-                self.claude
-                    .request(
-                        if method == "task/stop" { "session/stopTask" } else { "session/taskOutput" },
-                        json!({ "sessionId": backing, "id": params.get("id") }),
-                    )
-                    .await
+                let id = params.get("id").and_then(Value::as_str).map(str::to_owned);
+                self.task_request(thread_id(&params)?, method, id).await
             }
             "thread/fork" => {
                 let visible = thread_id(&params)?;
@@ -832,7 +680,7 @@ impl BackendServer {
                             .filter(|effort| !effort.is_empty())
                             .or_else(|| params.get("effort").and_then(Value::as_str))
                             .map(ToOwned::to_owned);
-                        self.note_claude_selection(&forked, model.as_deref(), effort.as_deref());
+                        self.note_selection(&forked, model.as_deref(), effort.as_deref(), None);
                     }
                     Ok(response)
                 } else if self.route_kind(visible) == RuntimeKind::OpenCode {
@@ -865,10 +713,11 @@ impl BackendServer {
                         None,
                         cwd,
                     );
-                    self.note_open_code_selection(
+                    self.note_selection(
                         id,
                         response.get("model").and_then(Value::as_str),
                         response.get("reasoningEffort").and_then(Value::as_str),
+                        None,
                     );
                     Ok(response)
                 } else {
@@ -1021,6 +870,91 @@ impl BackendServer {
         }
     }
 
+    pub fn fetch_session_list(&self, mut params: Value) -> impl Future<Output = Result<SessionPage>> + Send + use<> {
+        let provider = params.as_object_mut().and_then(|object| object.remove("provider"));
+        let include = |name: &str| provider.as_ref().and_then(Value::as_str).is_none_or(|id| id == name);
+        let codex = self.client().filter(|_| include("codex"));
+        let claude = include("claude").then(|| self.claude.client());
+        let cwd = request_cwd(&params);
+        let open_code = self.open_code.as_ref().filter(|_| include("opencode"))
+            .map(|server| server.list_sessions(cwd.as_deref()));
+        let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+        async move {
+            let (primary, open_code, claude) = tokio::join!(
+                async {
+                    match codex {
+                        Some(client) => client.request("thread/list", params).await,
+                        None => Ok(empty_list_response()),
+                    }
+                },
+                async {
+                    match open_code {
+                        Some(request) => Some(request.await),
+                        None => None,
+                    }
+                },
+                async {
+                    match claude {
+                        Some(client) => Some(client.request("session/list", json!({"cwd": cwd, "limit": limit})).await),
+                        None => None,
+                    }
+                }
+            );
+            // 전체 목록에서는 한 제공자의 실패가 다른 쪽 목록까지 가리지 않게 한다.
+            let optional = |result: Option<Result<Value>>| match result {
+                Some(Err(error)) if provider.is_some() => Err(error),
+                Some(Ok(value)) => Ok(Some(value)),
+                _ => Ok(None),
+            };
+            Ok(SessionPage { primary: primary?, open_code: optional(open_code)?, claude: optional(claude)?, limit })
+        }
+    }
+
+    pub fn finish_session_list(&self, page: SessionPage) -> Value {
+        let SessionPage { mut primary, open_code, claude, limit } = page;
+        if !primary.is_object() { primary = empty_list_response(); }
+        let take_rows = |value: &mut Value| value.get_mut("data").map(Value::take).unwrap_or_default();
+        let mut sessions = Vec::new();
+        let mut discovered = false;
+        for (kind, mut data) in [
+            (RuntimeKind::Codex, take_rows(&mut primary)),
+            (RuntimeKind::OpenCode, open_code.map(|mut value| take_rows(&mut value)).unwrap_or_default()),
+            (RuntimeKind::Claude, claude.map(|mut value| take_rows(&mut value)).unwrap_or_default()),
+        ] {
+            let Some(items) = data.as_array_mut() else { continue };
+            for mut session in items.drain(..) {
+                if let Some(id) = session["id"].as_str() {
+                    let backing = if kind == RuntimeKind::Claude { raw_thread_id(id) } else { id };
+                    let visible = self.visible_id(backing, id);
+                    discovered |= self.register_discovered_route(
+                        &visible, kind, backing, session_cwd(&session, &self.cwd),
+                    );
+                    session["id"] = json!(visible);
+                }
+                merge_session(&mut sessions, session);
+            }
+        }
+        if discovered {
+            self.refresh_aliases();
+            self.persist_routes();
+        }
+        sessions.sort_by_key(|session| std::cmp::Reverse(session_updated_at(session)));
+        sessions.truncate(limit);
+        primary["data"] = Value::Array(sessions);
+        primary
+    }
+
+    pub async fn claude_model_catalog(&self) -> Value {
+        match self.claude.request("model/list", json!({ "cwd": self.cwd })).await {
+            Ok(catalog) if catalog["data"].as_array().is_some_and(|data| !data.is_empty()) => catalog,
+            _ => crate::claude::model_catalog(),
+        }
+    }
+
+    pub async fn open_code_model_catalog(&self, requested: Option<&str>) -> Result<Value> {
+        self.open_code()?.model_catalog_for(&self.cwd, requested).await
+    }
+
     /// Reads only Codex's model catalogue. The ordinary `model/list` route also
     /// merges Claude and OpenCode entries, which is useful at startup but would
     /// needlessly refresh other providers when `/new` only needs Codex changes.
@@ -1035,6 +969,95 @@ impl BackendServer {
 
     pub fn client(&self) -> Option<AppServerClient> {
         self.codex.as_ref().map(AppServer::client)
+    }
+
+    // 조회를 시작할 때의 실제 연결을 잡아 둔다. 기다리는 동안 입력이나 다른 세션이 진행될 수 있다.
+    pub fn turn_status(&self, visible: &str, turn: String) -> impl Future<Output = Result<Value>> + Send + use<> {
+        let kind = self.route_kind(visible);
+        let backing = self.backing_id(visible, kind);
+        let claude = self.claude.client();
+        let codex = self.client();
+        let open = self.open_code.as_ref().map(OpenCodeServer::client);
+        async move {
+            let id = backing?;
+            match kind {
+                RuntimeKind::Claude => claude.request("session/turnStatus", json!({"sessionId":id})).await,
+                RuntimeKind::OpenCode => Ok(open.context("OpenCode unavailable")?.turn_status(&id, Some(&turn)).await),
+                RuntimeKind::Codex => {
+                    let client = codex.context("Codex unavailable")?;
+                    let mut response = client.request("thread/read", json!({"threadId": id})).await?;
+                    // idle만으로는 직전 턴과 이번 턴을 구별하지 못한다.
+                    if response.pointer("/thread/status/type").and_then(Value::as_str) == Some("idle") {
+                        let page = client.request("thread/turns/list", json!({"threadId": id, "limit": 5})).await?;
+                        response["thread"]["turns"] = page["data"].clone();
+                    }
+                    Ok(codex_turn_status(&response, Some(&turn)))
+                }
+            }
+        }
+    }
+
+    pub fn task_request(&self, visible: &str, method: &str, id: Option<String>)
+        -> impl Future<Output = Result<Value>> + Send + use<>
+    {
+        let claude = self.claude.client();
+        let backing = (self.route_kind(visible) == RuntimeKind::Claude)
+            .then(|| self.backing_id(visible, RuntimeKind::Claude));
+        let rpc = match method {
+            "task/stop" => "session/stopTask",
+            "subagent/watch" => "session/watchSubagent",
+            _ => "session/taskOutput",
+        };
+        async move {
+            let Some(backing) = backing else {
+                if rpc == "session/stopTask" {
+                    anyhow::bail!(tr(
+                        "Claude 세션에서만 백그라운드 명령을 멈출 수 있습니다.",
+                        "Background commands can be stopped only in a Claude session.",
+                    ));
+                }
+                return Ok(json!({}));
+            };
+            let mut params = json!({"sessionId":backing?, "id":id});
+            if rpc == "session/watchSubagent" {
+                params["incremental"] = json!(true);
+            }
+            claude.request(rpc, params).await
+        }
+    }
+
+    pub fn needs_thread(&self, visible: &str, model: &str) -> bool {
+        visible.is_empty() || self.backing_id(visible, selected_runtime(Some(model), self.route_kind(visible))).is_err()
+    }
+
+    pub fn prepare_thread(&self, visible: &str, params: Value) {
+        let Some(model) = params["model"].as_str() else { return };
+        let cwd = self.route(visible).map(|route| route.cwd)
+            .or_else(|| request_cwd(&params)).unwrap_or_else(|| self.cwd.clone());
+        if is_claude_model(model) {
+            let client = self.claude.client();
+            let request = claude_session_params(&params, &cwd, None);
+            tokio::spawn(async move {
+                let _ = client.request("session/prepare", request).await;
+            });
+        } else if !is_open_code_model(model) && let Some(codex) = &self.codex {
+            codex.prepare_thread(if visible.is_empty() {
+                params
+            } else {
+                switched_codex_params(&cwd, Some(model))
+            });
+        }
+    }
+
+    pub fn discard_prepared_thread(&self, model: &str) {
+        if is_claude_model(model) {
+            let client = self.claude.client();
+            tokio::spawn(async move {
+                let _ = client.request("session/discardPreparation", json!({})).await;
+            });
+        } else if let Some(codex) = &self.codex {
+            codex.discard_prepared();
+        }
     }
 
     /// Names a new thread from its first prompt: Codex with `codex_model`, Claude
@@ -1482,9 +1505,11 @@ impl BackendServer {
             codex,
             open_code,
             claude,
+            writes,
             ..
         } = self;
         tokio::join!(
+            writes.flush(),
             async move {
                 if let Some(codex) = codex {
                     codex.shutdown().await;
@@ -1629,7 +1654,10 @@ impl BackendServer {
         cwd: PathBuf,
     ) {
         self.update_route(visible, active, codex_id, open_code_id, claude_id, cwd);
-        self.persist_routes();
+        self.refresh_aliases();
+        if self.route(visible).is_some_and(|route| route.is_worth_storing()) {
+            self.persist_routes();
+        }
     }
 
     /// `register_route` without the save, for callers that record many routes in
@@ -1672,10 +1700,13 @@ impl BackendServer {
                 route.claude_id = Some(id);
             }
             route.touch();
-            let aliases = route_aliases(&routes);
-            *self.aliases.lock().expect("aliases mutex") = aliases;
         }
         self.note_resume_id(visible);
+    }
+
+    fn refresh_aliases(&self) {
+        let aliases = route_aliases(&self.routes.lock().expect("routes mutex"));
+        *self.aliases.lock().expect("aliases mutex") = aliases;
     }
 
     /// Raises a rebind notice when the id that resumes this thread stops being the
@@ -1718,14 +1749,20 @@ impl BackendServer {
     /// Persists the portable transcript after a completed turn. Native Claude and
     /// Codex sessions remain the preferred history sources, while OpenCode and
     /// mixed sessions use this sidecar to restore their visible transcript.
-    pub fn persist_provider_handoff(&self, visible: &str, snapshot: Value) {
-        let Some(snapshot) = ProviderHandoff::from_value(snapshot) else {
-            return;
-        };
+    pub fn persist_provider_handoff(&self, visible: &str, snapshot: ProviderHandoff) {
         let Some(path) = provider_history_path(visible) else {
             return;
         };
-        let _ = save_provider_handoff(&path, &snapshot);
+        self.writes.enqueue(path, SessionWrite::History(snapshot), self.pending_events.clone());
+    }
+
+    fn saved_history(&self, visible: &str) -> Option<Value> {
+        let path = provider_history_path(visible)?;
+        let pending = self.writes.pending.lock().unwrap().get(&path).cloned();
+        if let Some(SessionWrite::History(snapshot)) = pending.as_deref() {
+            return Some(provider_handoff_history_page(snapshot));
+        }
+        load_provider_handoff(visible).as_ref().map(provider_handoff_history_page)
     }
 
     /// 계획이 바뀔 때마다 남긴다. Codex rollout에는 보조 함수로 낸 계획 갱신이 없어,
@@ -1736,7 +1773,7 @@ impl BackendServer {
         }
     }
 
-    pub fn saved_plan_record(&self, visible: &str) -> Option<Value> {
+    pub fn saved_plan_record(visible: &str) -> Option<Value> {
         load_plan_record(&plan_record_path(visible)?)
     }
 
@@ -1750,8 +1787,18 @@ impl BackendServer {
         kind: RuntimeKind,
         backing: &str,
         cwd: PathBuf,
-    ) {
+    ) -> bool {
         let existing = self.route(visible);
+        if existing.as_ref().is_some_and(|route| {
+            let known = match kind {
+                RuntimeKind::Codex => route.codex_id.as_deref(),
+                RuntimeKind::Claude => route.claude_id.as_deref(),
+                RuntimeKind::OpenCode => route.open_code_id.as_deref(),
+            };
+            known == Some(backing) && route.cwd == cwd
+        }) {
+            return false;
+        }
         let active = existing.as_ref().map(|route| route.active).unwrap_or(kind);
         let mut codex_id = existing.as_ref().and_then(|route| route.codex_id.clone());
         let mut open_code_id = existing
@@ -1764,6 +1811,7 @@ impl BackendServer {
             RuntimeKind::Claude => claude_id = Some(backing.to_owned()),
         }
         self.update_route(visible, active, codex_id, open_code_id, claude_id, cwd);
+        true
     }
 
     fn visible_id(&self, backing: &str, fallback: &str) -> String {
@@ -1779,8 +1827,12 @@ impl BackendServer {
         let Some(path) = self.route_store_path.as_deref() else {
             return;
         };
-        let routes = self.routes.lock().expect("routes mutex");
-        let _ = save_routes(path, &routes);
+        self.writes.enqueue(path.to_owned(), SessionWrite::Routes(self.routes.clone()), self.pending_events.clone());
+    }
+
+    pub fn needs_handoff(&self, visible: &str, model: &str) -> bool {
+        let previous = self.route_kind(visible);
+        selected_runtime(Some(model), previous) != previous
     }
 
     fn route(&self, visible: &str) -> Option<Route> {
@@ -1825,10 +1877,10 @@ impl BackendServer {
             )
             .await
         {
-            Ok(response) => response
-                .get("data")
-                .and_then(Value::as_array)
-                .cloned()
+            Ok(mut response) => response
+                .get_mut("data")
+                .and_then(Value::as_array_mut)
+                .map(std::mem::take)
                 .unwrap_or_default(),
             Err(error) if active == RuntimeKind::Claude => return Err(error),
             Err(_) => Vec::new(),
@@ -1865,7 +1917,7 @@ impl BackendServer {
     async fn codex_history(&self, params: &Value, backing: &str) -> Result<Vec<Value>> {
         let mut turns = Vec::new();
         let mut cursor = None;
-        let mut previous_cursor = None;
+        let mut seen = HashSet::new();
 
         loop {
             let mut request = params.clone();
@@ -1875,18 +1927,17 @@ impl BackendServer {
             } else if let Some(object) = request.as_object_mut() {
                 object.remove("cursor");
             }
-            let page = self.codex()?.request("thread/turns/list", request).await?;
-            if let Some(data) = page.get("data").and_then(Value::as_array) {
-                turns.extend(data.iter().cloned());
+            let mut page = self.codex()?.request("thread/turns/list", request).await?;
+            if let Some(data) = page.get_mut("data").and_then(Value::as_array_mut) {
+                turns.append(data);
             }
             let next = page
                 .get("nextCursor")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
-            if next.is_none() || next == previous_cursor {
+            if next.as_ref().is_none_or(|value| !seen.insert(value.clone())) {
                 break;
             }
-            previous_cursor = cursor;
             cursor = next;
         }
         Ok(turns)
@@ -1915,63 +1966,37 @@ impl BackendServer {
             .unwrap_or_else(|| id_runtime(&visible))
     }
 
-    /// Remembers what a Claude turn ran on. Written on every turn and persisted
-    /// with the route, so the next resume — this session or a later launch —
-    /// reopens the thread on the model and effort it was actually using.
-    fn note_claude_selection(&self, visible: &str, model: Option<&str>, effort: Option<&str>) {
-        let model = model.filter(|model| is_claude_model(model));
-        let effort = effort.filter(|effort| !effort.is_empty());
-        if model.is_none() && effort.is_none() {
-            return;
+    // 같은 턴의 모델, 추론 수준, 인계 지점을 하나의 라우트 갱신으로 남긴다.
+    fn note_selection(&self, visible: &str, model: Option<&str>, effort: Option<&str>, seen: Option<(RuntimeKind, u64)>) {
+        let mut routes = self.routes.lock().expect("routes mutex");
+        let Some(route) = routes.get_mut(visible) else { return };
+        let mut changed = false;
+        if let Some((previous, block)) = seen {
+            for kind in [previous, route.active] {
+                if block > route.seen_through(kind) {
+                    route.note_seen_through(kind, block);
+                    changed = true;
+                }
+            }
         }
-        {
-            let mut routes = self.routes.lock().expect("routes mutex");
-            let Some(route) = routes.get_mut(visible) else {
-                return;
-            };
-            if let Some(model) = model {
-                route.claude_model = Some(model.to_owned());
+        let selection = match route.active {
+            RuntimeKind::Claude => Some((&mut route.claude_model, &mut route.claude_effort, model.filter(|m| is_claude_model(m)))),
+            RuntimeKind::OpenCode => Some((&mut route.open_code_model, &mut route.open_code_effort, model.filter(|m| is_open_code_model(m)))),
+            RuntimeKind::Codex => None,
+        };
+        if let Some((saved_model, saved_effort, requested)) = selection {
+            for (saved, new) in [(saved_model, requested), (saved_effort, effort)] {
+                if let Some(value) = new.filter(|v| !v.is_empty()) && saved.as_deref() != Some(value) {
+                    *saved = Some(value.to_owned());
+                    changed = true;
+                }
             }
-            if let Some(effort) = effort {
-                route.claude_effort = Some(effort.to_owned());
-            }
+        }
+        if changed && route.is_worth_storing() {
             route.touch();
+            drop(routes);
+            self.persist_routes();
         }
-        self.persist_routes();
-    }
-
-    /// Remembers what an OpenCode turn ran on because ACP reloads the session on
-    /// workspace defaults instead of reporting the session's previous selection.
-    fn note_open_code_selection(&self, visible: &str, model: Option<&str>, effort: Option<&str>) {
-        let model = model.filter(|model| is_open_code_model(model));
-        let effort = effort.filter(|effort| !effort.is_empty());
-        if model.is_none() && effort.is_none() {
-            return;
-        }
-        {
-            let mut routes = self.routes.lock().expect("routes mutex");
-            let Some(route) = routes.get_mut(visible) else {
-                return;
-            };
-            if let Some(model) = model {
-                route.open_code_model = Some(model.to_owned());
-            }
-            if let Some(effort) = effort {
-                route.open_code_effort = Some(effort.to_owned());
-            }
-            route.touch();
-        }
-        self.persist_routes();
-    }
-
-    fn note_seen_through(&self, visible: &str, kind: RuntimeKind, block_id: u64) {
-        {
-            if let Some(route) = self.routes.lock().expect("routes mutex").get_mut(visible) {
-                route.note_seen_through(kind, block_id);
-                route.touch();
-            }
-        }
-        self.persist_routes();
     }
 
     fn restore_active_route(&self, visible: &str, active: RuntimeKind) {
@@ -2020,6 +2045,9 @@ impl BackendServer {
         if let Some(route) = self.route(visible)
             && let Some(backing) = route.open_code_id
         {
+            if route.active == RuntimeKind::OpenCode {
+                return Ok((backing, model));
+            }
             self.register_route(
                 visible,
                 RuntimeKind::OpenCode,
@@ -2064,6 +2092,9 @@ impl BackendServer {
         if let Some(route) = self.route(visible)
             && let Some(backing) = route.codex_id
         {
+            if route.active == RuntimeKind::Codex {
+                return Ok(backing);
+            }
             self.register_route(
                 visible,
                 RuntimeKind::Codex,
@@ -2081,16 +2112,7 @@ impl BackendServer {
         let model = params.get("model").and_then(Value::as_str);
         let response = self
             .codex()?
-            .request(
-                "thread/start",
-                json!({
-                    "cwd": cwd,
-                    "model": model,
-                    "developerInstructions": crate::DEVEZ_INSTRUCTIONS,
-                    "experimentalRawEvents": false,
-                    "persistExtendedHistory": true
-                }),
-            )
+            .request("thread/start", switched_codex_params(&cwd, model))
             .await?;
         let backing = response
             .get("id")
@@ -2152,6 +2174,9 @@ impl BackendServer {
         if let Some(route) = self.route(visible)
             && let Some(backing) = route.claude_id
         {
+            if route.active == RuntimeKind::Claude {
+                return Ok(backing);
+            }
             self.register_route(
                 visible,
                 RuntimeKind::Claude,
@@ -2305,7 +2330,11 @@ fn save_routes(path: &Path, routes: &HashMap<String, Route>) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let _lock = acquire_store_lock(path)?;
-    let mut stored = load_routes(path);
+    let mut stored: HashMap<String, Route> = match fs::read(path) {
+        Ok(data) => serde_json::from_slice(&data)?,
+        Err(error) if error.kind() == ErrorKind::NotFound => HashMap::new(),
+        Err(error) => return Err(error.into()),
+    };
     for (visible, route) in routes.iter().filter(|(_, route)| route.is_worth_storing()) {
         let replace = stored.get(visible).is_none_or(|existing| {
             existing.updated_at == 0 || route.updated_at >= existing.updated_at
@@ -2618,10 +2647,6 @@ pub fn read_provider_config() -> String {
         .unwrap_or_default()
 }
 
-fn open_code_is_startup_default() -> bool {
-    root_config_value(&read_provider_config(), "model").is_some_and(is_open_code_model)
-}
-
 fn provider_default_write(params: &Value) -> Result<bool> {
     let Some(key) = params.get("keyPath").and_then(Value::as_str) else {
         return Ok(false);
@@ -2751,7 +2776,7 @@ struct ProviderHandoffEntry {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ProviderHandoff {
+pub(crate) struct ProviderHandoff {
     last_block_id: u64,
     cwd: String,
     plan: Option<String>,
@@ -2759,6 +2784,21 @@ struct ProviderHandoff {
 }
 
 impl ProviderHandoff {
+    pub fn from_blocks(last_block_id: u64, cwd: &str, plan: Option<String>, blocks: Vec<crate::renderer::ProviderHandoffBlock>) -> Self {
+        Self {
+            last_block_id,
+            cwd: cwd.to_owned(),
+            plan,
+            entries: blocks.into_iter().map(|block| ProviderHandoffEntry {
+                id: block.id,
+                kind: block.kind.to_owned(),
+                title: block.title,
+                body: block.body,
+                response_duration_ms: block.response_duration_ms,
+            }).collect(),
+        }
+    }
+
     fn from_value(value: Value) -> Option<Self> {
         let last_block_id = value.get("lastBlockId")?.as_u64()?;
         let entries = value
@@ -3087,6 +3127,13 @@ fn is_missing_claude_session(error: &anyhow::Error) -> bool {
     error.to_string().contains("Claude 세션을 찾을 수 없습니다")
 }
 
+fn switched_codex_params(cwd: &Path, model: Option<&str>) -> Value {
+    json!({
+        "cwd": cwd, "model": model, "developerInstructions": crate::DEVEZ_INSTRUCTIONS,
+        "experimentalRawEvents": false, "persistExtendedHistory": true
+    })
+}
+
 fn claude_session_params(params: &Value, cwd: &Path, session_id: Option<&str>) -> Value {
     let rules = params
         .get("claudeDeveloperInstructions")
@@ -3359,6 +3406,7 @@ mod tests {
                         PathBuf::from("C:/repo"),
                     );
                 }
+                server.refresh_aliases();
                 server.persist_routes();
                 started.elapsed()
             })
@@ -3382,8 +3430,51 @@ mod tests {
             routes: Arc::new(StdMutex::new(routes)),
             pending_events: Arc::new(StdMutex::new(VecDeque::new())),
             route_store_path: None,
+            writes: Arc::default(),
             cwd,
         }
+    }
+
+    #[test]
+    fn same_provider_needs_only_a_position_but_switching_keeps_the_context() {
+        let server = backend_with_routes(HashMap::from([(
+            "visible".to_owned(), route(RuntimeKind::Claude, Some("cx"), Some("cc")),
+        )]));
+        assert!(!server.needs_handoff("visible", "claude:opus"));
+        assert!(server.needs_handoff("visible", "gpt-6-luna"));
+        assert!(!server.needs_thread("visible", "gpt-6-luna"));
+        assert!(server.needs_thread("", "gpt-6-luna"));
+        assert!(server.needs_thread("claude:other", "gpt-6-luna"));
+        server.note_selection("visible", Some("claude:opus"), Some("high"), Some((RuntimeKind::Codex, 51)));
+        let first = server.route("visible").unwrap();
+        assert_eq!(first.claude_model.as_deref(), Some("claude:opus"));
+        assert_eq!((first.claude_seen_through, first.codex_seen_through), (51, 51));
+        server.note_selection("visible", Some("claude:opus"), Some("high"), Some((RuntimeKind::Claude, 7)));
+        assert_eq!(server.route("visible").unwrap().updated_at, first.updated_at);
+    }
+
+    #[tokio::test]
+    async fn a_locked_route_store_keeps_the_latest_update_without_blocking_input() {
+        let dir = env::temp_dir().join(format!("dvz-write-{}-{}", process::id(), store_timestamp()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("routes.json");
+        let lock = acquire_store_lock(&path).unwrap();
+        let mut server = backend_with_routes(HashMap::from([(
+            "room".to_owned(), route(RuntimeKind::Claude, None, Some("cc")),
+        )]));
+        server.route_store_path = Some(path.clone());
+        server.note_selection("room", Some("claude:sonnet"), None, None);
+        server.note_selection("room", Some("claude:opus"), Some("high"), None);
+        assert!(server.writes.pending.lock().unwrap().contains_key(&path));
+        assert!(!path.exists());
+        drop(lock);
+        server.shutdown().await;
+        let routes = load_routes(&path);
+        assert_eq!(routes["room"].claude_model.as_deref(), Some("claude:opus"));
+        fs::write(&path, "{").unwrap();
+        assert!(save_routes(&path, &routes).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

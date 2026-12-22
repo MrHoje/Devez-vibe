@@ -16,10 +16,15 @@ function between(start, end) {
   return source.slice(first, last);
 }
 const callbacks = between('        _devezVibeState.BusyChanged +=', '        _devezVibeState.SessionChanged +=');
-const completion = between('    private void NotifyIfSessionFinished(', '    private void EmitSessionFinished(');
-const waitingNotification = between('    private void NotifyIfSessionWaiting(', '    private void EmitSessionWaiting(');
+// 두 메서드 사이에 추가된 창 상태와 완료 목록 구현은 이 호스트 시험에 포함하지 않는다.
+const completion = between('    private void NotifyIfSessionFinished(', '\n    }') + '\n    }';
+const waitingNotification = between('    private void NotifyIfSessionWaiting(', '\n    }') + '\n    }';
+const service = fs.readFileSync(path.join(host, 'Services', 'DevezVibeStateService.cs'), 'utf8');
+const appData = 'Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData)';
+if (!service.includes(appData)) throw new Error('호스트 상태 폴더를 시험용으로 격리할 수 없습니다.');
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'devez-question-host-'));
-fs.copyFileSync(path.join(host, 'Services', 'DevezVibeStateService.cs'), path.join(scratch, 'DevezVibeStateService.cs'));
+fs.writeFileSync(path.join(scratch, 'DevezVibeStateService.cs'),
+  service.replaceAll(appData, 'AppContext.BaseDirectory'));
 fs.writeFileSync(path.join(scratch, 'Harness.csproj'), `<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net9.0</TargetFramework>
   <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
@@ -63,12 +68,15 @@ sealed class Harness : IDisposable {
     readonly SessionItem session = new() { Id = "question-test-" + Guid.NewGuid().ToString("N") };
     const int FinishSettleMs = 1500;
     int finished, waitingNotifications;
-    static readonly string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DevezCode", "devezvibe");
+    static readonly string root = Path.Combine(AppContext.BaseDirectory, "DevezCode", "devezvibe");
     SessionItem FindOwnedSession(string id, string agent, string kind) => session;
     void MarkSessionActivity(string room) { }
     void UpdateSessionBusyDisplay() { }
-    void EmitSessionWaiting(SessionItem s) => waitingNotifications++;
-    void EmitSessionFinished(SessionItem s) => finished++;
+    const string CompactedRecordText = "Context compacted";
+    void AddSilentCompletionRecord(SessionItem s, string text, DateTime time) { }
+    bool IsSessionWatched(SessionItem s) => false;
+    void EmitSessionWaiting(SessionItem s, bool watchedEarlier = false) => waitingNotifications++;
+    void EmitSessionFinished(SessionItem s, bool watchedEarlier = false) => finished++;
     public Harness() {
 ${callbacks}
     }
@@ -146,6 +154,12 @@ ${waitingNotification}
         Check(false, false, 1);
         Emit("busy"); Settle(false); Check(false, false, 1);
     }
+    public void LoadingIntoFirstTurn() {
+        Write("waiting", "ready"); Write("busy", "loading"); Settle(false);
+        Check(false, false, 0);
+        Write("busy", "running"); Settle(false); Check(true, false, 0);
+        Write("busy", "idle"); Settle(false); Check(false, false, 1);
+    }
     public void LockedActivityDoesNotApplyStaleIdle() {
         Write("busy", "running"); Write("waiting", "ready"); Settle(false);
         Write("busy", "idle"); Write("busy", "running"); Write("waiting", "waiting");
@@ -215,7 +229,8 @@ ${waitingNotification}
         using (var race = new Harness()) race.ReorderedIdleIsGuarded();
         using (var race = new Harness()) race.ReorderedWaitingDoesNotReopenQuestion();
         using (var quiet = new Harness()) quiet.QuietActivitiesNeverComplete();
-        Console.WriteLine("호스트 수신 15개 시나리오 통과: 짧은 턴·중복·역순·파일 잠금·손상·실제 파일 감시·질문 대기·완료 알림");
+        using (var first = new Harness()) first.LoadingIntoFirstTurn();
+        Console.WriteLine("첫 턴 준비, 짧은 턴, 중복, 역순, 파일 잠금, 손상, 파일 감시, 질문 대기, 완료 알림 등 호스트 수신 시험 16개가 통과했습니다.");
     }
 }
 `);

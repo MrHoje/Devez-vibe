@@ -58,6 +58,10 @@ impl PreeditCapture {
         }
     }
 
+    pub fn in_frame(&self) -> bool {
+        self.buffer.is_some()
+    }
+
     /// True when this key belongs to a frame rather than to the prompt.
     pub fn claims(&self, key: &KeyEvent) -> bool {
         match key.code {
@@ -211,6 +215,17 @@ mod tests {
             capture.observe(key(PREEDIT_END, KeyEventKind::Press)),
             PreeditInput::Update(String::new())
         );
+    }
+
+    #[test]
+    fn a_host_submit_consumes_the_marker_release_before_the_enter() {
+        let mut capture = PreeditCapture { hosted: true, ..PreeditCapture::default() };
+        capture.observe(key(PREEDIT_START, KeyEventKind::Press));
+        assert!(capture.in_frame());
+        capture.observe(key(PREEDIT_START, KeyEventKind::Release));
+        assert_eq!(capture.observe(key(PREEDIT_ENTER_END, KeyEventKind::Press)), PreeditInput::EnterBoundary);
+        assert_eq!(capture.observe(key(PREEDIT_ENTER_END, KeyEventKind::Release)), PreeditInput::Swallowed);
+        assert!(!capture.in_frame());
     }
 
     #[test]

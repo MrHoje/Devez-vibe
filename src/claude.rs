@@ -20,7 +20,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{app_server::ServerEvent, language::tr};
+use crate::{app_server::{PendingMap, PendingRequest, ServerEvent}, language::tr};
 
 /// `/api`로 켠 API 키. 브리지는 요청마다 받은 값으로 다음 CLI의 `ANTHROPIC_API_KEY`를 정한다.
 static SERVED_API_KEY: std::sync::LazyLock<StdMutex<Option<String>>> =
@@ -29,9 +29,6 @@ static SERVED_API_KEY: std::sync::LazyLock<StdMutex<Option<String>>> =
 pub fn set_served_api_key(key: Option<String>) {
     *SERVED_API_KEY.lock().expect("Claude API key mutex") = key;
 }
-
-type PendingResponse = oneshot::Sender<Result<Value, String>>;
-type PendingMap = Arc<Mutex<HashMap<u64, PendingResponse>>>;
 
 /// 브리지가 죽지 않고 응답만 멈추면 요청이 영원히 매달려 스피너만 남는다.
 /// 세션 시작이나 큰 전사 복원도 이보다 오래 걸리지는 않으므로, 넘기면
@@ -99,11 +96,8 @@ impl ClaudeClient {
         self.ensure_started().await?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (response_tx, response_rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, response_tx);
-        if let Err(error) = self.send(json!({ "id": id, "method": method, "params": params })) {
-            self.pending.lock().await.remove(&id);
-            return Err(error);
-        }
+        let _request = PendingRequest::register(&self.pending, id, response_tx);
+        self.send(json!({ "id": id, "method": method, "params": params }))?;
         match timeout(REQUEST_TIMEOUT, response_rx).await {
             Ok(Ok(Ok(result))) => Ok(result),
             Ok(Ok(Err(error))) => bail!("{method}: {error}"),
@@ -112,7 +106,6 @@ impl ClaudeClient {
                 format!("{method}: the Claude SDK response channel closed."),
             )),
             Err(_) => {
-                self.pending.lock().await.remove(&id);
                 let minutes = REQUEST_TIMEOUT.as_secs() / 60;
                 bail!(tr(
                     format!("{method}: Claude SDK 브리지가 {minutes}분 동안 응답하지 않아 요청을 중단했습니다."),
@@ -283,7 +276,7 @@ impl ClaudeClient {
                 format!("{closed}\n{}", tail.iter().cloned().collect::<Vec<_>>().join("\n"))
             };
             drop(tail);
-            for (_, sender) in reader_pending.lock().await.drain() {
+            for (_, sender) in reader_pending.lock().expect("Claude pending mutex").drain() {
                 let _ = sender.send(Err(detail.clone()));
             }
             let _ = reader_events.send(ServerEvent::Closed(detail));
@@ -340,7 +333,7 @@ impl ClaudeServer {
         let (event_tx, events) = mpsc::unbounded_channel();
         let client = ClaudeClient {
             outbound: Arc::new(StdMutex::new(None)),
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            pending: Arc::new(StdMutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(1)),
             process: Arc::new(Mutex::new(None)),
             start_lock: Arc::new(Mutex::new(())),
@@ -522,7 +515,7 @@ fn recover_user_input_request_id(line: &str) -> Option<&str> {
 }
 
 async fn route_message(
-    message: Value,
+    mut message: Value,
     pending: &PendingMap,
     events: &mpsc::UnboundedSender<ServerEvent>,
     generation: u64,
@@ -530,15 +523,16 @@ async fn route_message(
     if let Some(id) = message.get("id").and_then(Value::as_u64)
         && (message.get("result").is_some() || message.get("error").is_some())
     {
-        if let Some(sender) = pending.lock().await.remove(&id) {
+        if let Some(sender) = pending.lock().expect("Claude pending mutex").remove(&id) {
             let response = match message.get("error") {
                 Some(error) => Err(format_rpc_error(error)),
-                None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                None => Ok(message["result"].take()),
             };
             let _ = sender.send(response);
         }
         return;
     }
+    let params = message.get_mut("params").map(Value::take).unwrap_or_default();
     let Some(method) = message.get("method").and_then(Value::as_str) else {
         let _ = events.send(ServerEvent::ProtocolWarning(
             tr("method 없는 Claude SDK 메시지를 무시했습니다.", "Ignored a Claude SDK message without a method.")
@@ -546,7 +540,6 @@ async fn route_message(
         ));
         return;
     };
-    let params = message.get("params").cloned().unwrap_or(Value::Null);
     match message.get("id") {
         Some(id) => {
             let _ = events.send(ServerEvent::Request {
@@ -843,7 +836,7 @@ mod tests {
     async fn a_dead_bridge_starts_again_instead_of_asking_for_a_restart() {
         let client = ClaudeClient {
             outbound: Arc::new(StdMutex::new(None)),
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            pending: Arc::new(StdMutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(1)),
             process: Arc::new(Mutex::new(None)),
             start_lock: Arc::new(Mutex::new(())),
@@ -877,7 +870,7 @@ mod tests {
         let (outbound, _inbox) = mpsc::unbounded_channel();
         let client = ClaudeClient {
             outbound: Arc::new(StdMutex::new(Some(outbound))),
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            pending: Arc::new(StdMutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(1)),
             process: Arc::new(Mutex::new(None)),
             start_lock: Arc::new(Mutex::new(())),
@@ -897,7 +890,7 @@ mod tests {
 
         assert!(error.contains("응답하지 않아"), "{error}");
         assert!(
-            client.pending.lock().await.is_empty(),
+            client.pending.lock().expect("Claude pending mutex").is_empty(),
             "끊은 요청은 대기 목록에 남기지 않는다"
         );
     }
@@ -909,7 +902,7 @@ mod tests {
         let (outbound, mut inbox) = mpsc::unbounded_channel();
         let client = ClaudeClient {
             outbound: Arc::new(StdMutex::new(Some(outbound))),
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            pending: Arc::new(StdMutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(1)),
             process: Arc::new(Mutex::new(None)),
             start_lock: Arc::new(Mutex::new(())),
@@ -1157,8 +1150,10 @@ mod tests {
     fn bridge_restores_tasks_and_only_resets_an_explicit_new_plan() {
         let bridge = include_str!("../npm/bridge/claude-agent-sdk-bridge.mjs");
 
-        assert!(bridge.contains("function historyState(messages)"));
-        assert!(bridge.contains("session.tasks = historyState(messages).tasks;"));
+        assert!(bridge.contains("function historyState(messages,"));
+        assert!(bridge.contains("const { turns } = historyState(added, history);"));
+        assert!(bridge.contains("session.tasks = recordResumeHistory(id, messages, version);"));
+        assert!(bridge.contains("const { tasks, turns } = historyState(messages);"));
         assert!(bridge.contains("if (numberedTaskIndex(subject) === 1) tasks.clear();"));
         assert!(bridge.contains(
             "applyTaskUpdate(session.tasks, input, turnId, () => emitPlan(session), Date.now());"

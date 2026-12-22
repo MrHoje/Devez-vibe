@@ -1265,6 +1265,7 @@ pub enum Action {
     Worktree(Option<String>),
     OpenResume,
     ResumeThread(String),
+    ActivateClaude(Option<String>),
     ActivateCodex,
     ActivateOpenCode,
     SetFast(bool),
@@ -1532,11 +1533,18 @@ struct DiffReference {
     text: String,
 }
 
+#[derive(Clone)]
 struct ActiveItem {
     block: Block,
     shell_batch: Option<String>,
     revision: u64,
     pace: TextPace,
+}
+
+struct FinishedStream {
+    visible: Vec<ActiveItem>,
+    before: Vec<Block>,
+    final_ticks: u8,
 }
 
 /// Providers deliver assistant text at their own uneven cadence: a phrase in one
@@ -1596,7 +1604,7 @@ impl StreamReveal {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct TextPace {
     pending: String,
     carry: f32,
@@ -3419,6 +3427,8 @@ fn closable_overlay(pending: &PendingInteraction) -> bool {
 
 pub struct SessionPicker {
     sessions: Vec<SessionInfo>,
+    loading: bool,
+    enter_when_ready: bool,
     cwd: String,
     current_thread_id: Option<String>,
     selected: usize,
@@ -3430,6 +3440,8 @@ impl SessionPicker {
     pub fn new(sessions: Vec<SessionInfo>, cwd: String, current_thread_id: Option<String>) -> Self {
         Self {
             sessions,
+            loading: false,
+            enter_when_ready: false,
             cwd,
             current_thread_id,
             selected: 0,
@@ -3438,10 +3450,25 @@ impl SessionPicker {
         }
     }
 
+    pub fn loading(cwd: String, current_thread_id: Option<String>) -> Self {
+        Self { loading: true, ..Self::new(Vec::new(), cwd, current_thread_id) }
+    }
+
+    pub fn fill(&mut self, sessions: Vec<SessionInfo>) -> Option<String> {
+        self.sessions = sessions;
+        self.loading = false;
+        self.selected = self.selected.min(self.filtered_len().saturating_sub(1));
+        if std::mem::take(&mut self.enter_when_ready) {
+            return self.filtered().get(self.selected).map(|row| row.id.clone());
+        }
+        None
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> SessionPickerResult {
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             return SessionPickerResult::None;
         }
+        self.enter_when_ready = self.loading && key.code == KeyCode::Enter;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => SessionPickerResult::Cancel,
@@ -3539,6 +3566,7 @@ impl SessionPicker {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        self.enter_when_ready = false;
         self.query.insert_str(text);
         self.selected = 0;
     }
@@ -3599,7 +3627,9 @@ impl SessionPicker {
             .collect::<Vec<_>>();
         if lines.is_empty() {
             lines.push(OverlayLine {
-                text: if self.query.is_empty() {
+                text: if self.loading {
+                    tr("세션 목록을 불러오는 중입니다.", "Loading sessions.").to_owned()
+                } else if self.query.is_empty() {
                     tr("이 폴더에서 찾은 세션이 없습니다.", "No sessions found in this folder.").to_owned()
                 } else {
                     tr("검색과 일치하는 세션이 없습니다.", "No sessions match your search.").to_owned()
@@ -4138,6 +4168,8 @@ struct ComposerEdit {
 
 pub struct AppState {
     pub editor: Editor,
+    pub(crate) reads: crate::BackgroundReads,
+    pub(crate) preparing_model: Option<(String, String)>,
     /// `!` entered on an empty composer runs the following text locally instead
     /// of sending it to a provider.
     shell_mode: bool,
@@ -4350,6 +4382,7 @@ pub struct AppState {
     stream_fade_tail: f32,
     /// Notices waiting for the text still being revealed, in arrival order.
     held_notifications: Vec<(String, Value)>,
+    finished_stream: Option<FinishedStream>,
     /// Quiet reveal ticks left before a fully visible live answer may complete.
     held_final_frame_ticks: u8,
     /// When `/compact` was sent. Compaction produces no assistant text, so the
@@ -4453,6 +4486,8 @@ pub struct AppState {
     watched_subagent: Option<String>,
     /// 띄운 하위 에이전트의 기록을 전사 블록으로 바꾼 것. 바뀔 때마다 판이 오른다.
     subagent_view_blocks: Vec<Block>,
+    subagent_turn_ends: Vec<usize>,
+    subagent_last_items: Option<(String, Vec<Value>)>,
     subagent_view_revision: u64,
     /// Codex 자식 항목과 OpenCode 자식 기록. 하위 에이전트를 띄우면 이것으로 그린다.
     codex_subagent_items: HashMap<String, Vec<Value>>,
@@ -4483,8 +4518,7 @@ pub struct AppState {
     opencode_provider_connected: bool,
     /// `/model` choice 3 per provider, keyed by `default_model_key`.
     provider_default_models: HashMap<&'static str, String>,
-    /// Set at launch when this machine has never picked a runtime. While it is
-    /// up the composer holds prompts back and points at the picker.
+    /// 전송 대상이 확인될 때까지 입력과 대기열을 보존한다.
     provider_choice_pending: bool,
     account_plan: AccountPlan,
     /// Set when a login lands, so the event loop re-reads the account over RPC.
@@ -4721,6 +4755,7 @@ impl AppState {
             turn_response_visible: false,
             stream_fade_tail: 0.0,
             held_notifications: Vec::new(),
+            finished_stream: None,
             held_final_frame_ticks: 0,
             last_completed_duration: None,
             last_completed_at: None,
@@ -4779,6 +4814,8 @@ impl AppState {
             task_list_moved_at: None,
             watched_subagent: None,
             subagent_view_blocks: Vec::new(),
+            subagent_turn_ends: Vec::new(),
+            subagent_last_items: None,
             subagent_view_revision: 0,
             codex_subagent_items: HashMap::new(),
             side_panel_diff: Vec::new(),
@@ -4806,6 +4843,8 @@ impl AppState {
             .collect(),
             provider_choice_pending: false,
             account_plan: AccountPlan::default(),
+            reads: Default::default(),
+            preparing_model: None,
             account_refresh_due: false,
             skills: Vec::new(),
             mentions: Vec::new(),
@@ -5173,7 +5212,7 @@ impl AppState {
             .map(|index| self.models[index].model.as_str())
     }
 
-    fn apply_provider_model(&mut self, provider: ModelProvider, query: &str) {
+    fn find_provider_model(&mut self, provider: ModelProvider, query: &str) -> Option<usize> {
         let Some(index) = self.provider_model_index(provider, query) else {
             self.committed
                 .push(Block::new(BlockKind::Error, "Model not found", {
@@ -5183,9 +5222,9 @@ impl AppState {
                         format!("{query}\nSwitch with /provider {provider}, then use /model to see available models."),
                     )
                 }));
-            return;
+            return None;
         };
-        self.apply_model(index, None);
+        Some(index)
     }
 
     /// The current provider's starred models, newest star first.
@@ -5285,6 +5324,53 @@ impl AppState {
         });
     }
 
+    pub fn protect_provider_draft(&mut self, held_input: bool) {
+        // 목록을 기다리는 동안 누른 Enter가 실패 직후 이전 제공자로 전송되지 않게 한다.
+        self.provider_choice_pending |= held_input || !self.editor.is_empty()
+            || !self.composer_images.is_empty() || !self.queued_prompts.is_empty();
+    }
+
+    pub fn require_provider_choice(&mut self, model: &str) {
+        self.provider_choice_pending = true;
+        self.push_notice(BlockKind::Warning, "Model unavailable", tr(
+            format!("저장된 모델 {model}을 불러오지 못했습니다. 전송할 provider를 선택하세요."),
+            format!("Couldn't load the saved model {model}. Choose a provider before sending."),
+        ));
+        self.open_runtime_picker();
+    }
+
+    pub fn activate_claude_models(&mut self, models: Vec<ModelInfo>, query: Option<&str>) -> Action {
+        if !models.iter().any(|model| ModelProvider::Claude.matches(model)) {
+            self.push_notice(BlockKind::Error, "Claude unavailable",
+                tr("Claude 모델 목록을 불러오지 못했습니다.", "Could not load the Claude model list.").to_owned());
+            return Action::None;
+        }
+        self.models.extend(models);
+        if let Some(query) = query {
+            self.choose_claude_model(query)
+        } else {
+            self.apply_runtime_choice(0)
+        }
+    }
+
+    fn choose_claude_model(&mut self, query: &str) -> Action {
+        if !self.models.iter().any(|m| crate::claude::is_claude_model(&m.model)) {
+            return Action::ActivateClaude(Some(query.to_owned()));
+        }
+        let Some(index) = self.find_provider_model(ModelProvider::Claude, query) else {
+            return Action::None;
+        };
+        let action = self.apply_runtime_choice(0);
+        self.apply_model(index, None);
+        action
+    }
+
+    fn ensure_claude_fallback(&mut self) {
+        if !self.models.iter().any(|m| crate::claude::is_claude_model(&m.model)) {
+            self.models.extend(crate::parse_models(&crate::claude::model_catalog()));
+        }
+    }
+
     /// Called once before the first frame. A machine with no runtime chosen yet
     /// opens the picker instead of assuming one, which is the whole point of
     /// having no default: the PC that cannot reach Codex never calls it.
@@ -5310,11 +5396,11 @@ impl AppState {
     /// connects through the provider picker instead; once connected, Enter moves
     /// the session onto its first model.
     fn apply_runtime_choice(&mut self, index: usize) -> Action {
+        if index == 0 && !self.models.iter().any(|m| crate::claude::is_claude_model(&m.model)) {
+            return Action::ActivateClaude(None);
+        }
         if index == 2 {
             return if self.opencode_loaded() {
-                // OpenCode를 고른 것도 선택이므로 대기를 푼다. 풀지 않으면
-                // 이후 모든 Enter가 선택 창을 다시 연다.
-                self.provider_choice_pending = false;
                 self.activate_first_opencode_model();
                 Action::None
             } else {
@@ -5324,10 +5410,9 @@ impl AppState {
         let connecting = !self.runtime_connected(index);
         let key_path = self.set_runtime_connection(index, true);
         let activate_codex = index == 1 && self.selected_provider() != ModelProvider::Codex;
-        match index {
-            1 if !activate_codex => self.switch_provider(ModelProvider::Codex),
-            1 => {}
-            _ => self.switch_provider(ModelProvider::Claude),
+        if !activate_codex {
+            self.switch_provider(if index == 1 { ModelProvider::Codex } else { ModelProvider::Claude });
+            self.provider_choice_pending = false;
         }
         if connecting {
             Action::PersistProviderConnection {
@@ -5356,6 +5441,7 @@ impl AppState {
         let mut activate_codex = false;
         if !connected && index == self.runtime_choice_index() {
             if index == 1 && self.claude_provider_enabled {
+                self.ensure_claude_fallback();
                 self.switch_provider(ModelProvider::Claude);
             } else if index == 0 && self.codex_provider_enabled {
                 activate_codex = true;
@@ -5363,7 +5449,7 @@ impl AppState {
         }
         // Dropping the last connection puts the session back where a fresh
         // install starts: nothing runs until something is picked.
-        self.provider_choice_pending = !self.any_provider_connected();
+        self.provider_choice_pending |= !self.any_provider_connected();
         Action::PersistProviderConnection {
             key_path,
             connected,
@@ -5374,7 +5460,6 @@ impl AppState {
     /// Flips one runtime's connection and answers with the settings key that
     /// records it, so the caller can hand the write to the event loop.
     fn set_runtime_connection(&mut self, index: usize, connected: bool) -> &'static str {
-        self.provider_choice_pending = false;
         if index == 1 {
             self.codex_provider_enabled = connected;
             CODEX_PROVIDER_KEY
@@ -5466,6 +5551,7 @@ impl AppState {
     /// this the status row keeps the previous provider's numbers until the next
     /// three-second metadata tick, which reads them for the new provider anyway.
     fn refresh_usage_for_selected_provider(&mut self) {
+        self.reads.account = None;
         let (five_hour_percent, weekly_percent, five_hour_reset_at) = match self.selected_provider()
         {
             ModelProvider::Claude => (
@@ -5485,10 +5571,7 @@ impl AppState {
     }
 
     pub fn switch_to_codex(&mut self) {
-        self.switch_provider(ModelProvider::Codex);
-        if let Some((ModelProvider::Codex, query)) = self.pending_provider_model.take() {
-            self.apply_provider_model(ModelProvider::Codex, &query);
-        }
+        self.finish_provider_selection(ModelProvider::Codex);
     }
 
     pub fn clear_pending_provider_model(&mut self) {
@@ -5496,20 +5579,24 @@ impl AppState {
     }
 
     pub fn switch_to_open_code(&mut self) {
-        // ACP가 실제로 떠서 모델 목록까지 받은 뒤에 불리므로 연결로 기록하고,
-        // 제공자 선택 대기도 여기서 푼다.
         self.opencode_provider_connected = true;
-        self.provider_choice_pending = false;
-        if let Some((ModelProvider::OpenCode, query)) = self.pending_provider_model.take() {
-            if self
-                .provider_model_index(ModelProvider::OpenCode, &query)
-                .is_some()
-            {
-                self.switch_provider(ModelProvider::OpenCode);
-            }
-            self.apply_provider_model(ModelProvider::OpenCode, &query);
+        self.finish_provider_selection(ModelProvider::OpenCode);
+    }
+
+    fn finish_provider_selection(&mut self, provider: ModelProvider) {
+        if let Some((target, query)) = self.pending_provider_model.take()
+            && target == provider
+        {
+            let Some(index) = self.find_provider_model(provider, &query) else {
+                return;
+            };
+            self.switch_provider(provider);
+            self.apply_model(index, None);
         } else {
-            self.switch_provider(ModelProvider::OpenCode);
+            self.switch_provider(provider);
+        }
+        if self.selected_provider() == provider {
+            self.provider_choice_pending = false;
         }
     }
 
@@ -5562,6 +5649,9 @@ impl AppState {
         }
         if !selected_codex {
             return false;
+        }
+        if self.claude_provider_enabled {
+            self.ensure_claude_fallback();
         }
         if self
             .provider_model_indices(ModelProvider::Claude)
@@ -5632,15 +5722,23 @@ impl AppState {
 
     /// Replaces Codex entries without disturbing the independently managed
     /// Claude and OpenCode catalogues already loaded into this session.
-    pub fn replace_codex_models(&mut self, mut models: Vec<ModelInfo>) {
-        models.retain(|model| ModelProvider::from_model(&model.model) == ModelProvider::Codex);
+    pub fn replace_codex_models(&mut self, models: Vec<ModelInfo>) {
+        self.replace_provider_models(ModelProvider::Codex, models);
+    }
+
+    pub fn replace_open_code_models(&mut self, models: Vec<ModelInfo>) {
+        self.replace_provider_models(ModelProvider::OpenCode, models);
+    }
+
+    fn replace_provider_models(&mut self, provider: ModelProvider, mut models: Vec<ModelInfo>) {
+        models.retain(|model| provider.matches(model));
         if models.is_empty() {
             return;
         }
         models.extend(
             self.models
                 .iter()
-                .filter(|model| ModelProvider::from_model(&model.model) != ModelProvider::Codex)
+                .filter(|model| !provider.matches(model))
                 .cloned(),
         );
         self.replace_models(models);
@@ -5650,6 +5748,16 @@ impl AppState {
     /// anything that would talk to the thread has to wait for it.
     pub fn thread_pending(&self) -> bool {
         self.thread_id.is_empty()
+    }
+
+    // 명령, 셸, 선택 창에는 새 대화가 필요하지 않다. 초안은 아직 백엔드로 보내지 않는다.
+    pub fn can_prepare_thread(&self) -> bool {
+        let changed = self.active_turn_model.as_deref().is_some_and(|model| !self.is_selected_provider_model(model));
+        (self.thread_pending() || changed) && !self.busy && !self.shell_mode
+            && !self.provider_choice_pending && self.pending.is_none()
+            && self.runtime_connected(self.runtime_choice_index())
+            && self.selected_provider() != ModelProvider::OpenCode
+            && self.editor.chars().first().is_some_and(|ch| *ch != '/')
     }
 
     pub fn note_untitled_thread(&mut self) {
@@ -5885,11 +5993,8 @@ impl AppState {
         self.turn_started_at = None;
     }
 
-    pub fn account_plan(&self) -> &AccountPlan {
-        &self.account_plan
-    }
-
     pub fn set_account_plan(&mut self, plan: AccountPlan) {
+        self.reads.account = None;
         if plan.five_hour_percent.is_some() {
             self.five_hour_percent = plan.five_hour_percent;
         }
@@ -6477,6 +6582,7 @@ impl AppState {
     /// session that no longer has credentials.
     pub fn apply_logout(&mut self) {
         self.account = "signed out".to_owned();
+        self.reads.account = None;
         self.account_plan = AccountPlan::default();
         self.push_notice(
             BlockKind::Warning,
@@ -6490,6 +6596,7 @@ impl AppState {
 
     /// Replaces the cached identity after a successful `/login`.
     pub fn set_account(&mut self, account: String) {
+        self.reads.account = None;
         self.account = account;
     }
 
@@ -7091,6 +7198,7 @@ impl AppState {
         model: &str,
         effort: Option<&str>,
     ) {
+        self.reads = Default::default();
         self.thread_id = thread_id;
         self.resume_id = String::new();
         let cwd = plain_folder(cwd);
@@ -7122,8 +7230,11 @@ impl AppState {
 
     /// Points the status line at what the server actually picked, without the
     /// confirmation card [`Self::apply_model`] posts for a user-driven change.
-    fn select_model_and_effort(&mut self, model: &str, effort: Option<&str>) {
+    pub(crate) fn select_model_and_effort(&mut self, model: &str, effort: Option<&str>) {
         let previous_provider = self.selected_provider();
+        if previous_provider != ModelProvider::from_model(model) {
+            self.reads.account = None;
+        }
         if let Some(index) = self
             .models
             .iter()
@@ -7186,6 +7297,7 @@ impl AppState {
         let Some(turns) = thread.get("turns").and_then(Value::as_array) else {
             return;
         };
+        let queued = self.take_loading_prompts();
         let prompt_history = turns
             .iter()
             .filter(|turn| !unanswered_cancelled_turn(turn))
@@ -7333,6 +7445,8 @@ impl AppState {
             );
             self.plan_turn_id = self.plan_summary.as_ref().map(|_| id.to_owned());
         }
+        // 재개 중 제출한 질문은 불러온 기록 마지막과 새 답변 사이에 놓는다.
+        self.committed.extend(queued);
     }
 
     fn restore_plan_snapshot(&mut self, plan: &PlanSnapshot) {
@@ -7425,6 +7539,13 @@ impl AppState {
         }
         self.stall_probe_at = Some(Instant::now());
         Some(turn_id)
+    }
+
+    pub fn stall_probe_current(&self, sent: Instant) -> bool {
+        self.stall_probe_at.is_some_and(|at| at <= sent)
+            && self.turn_progress_at.is_none_or(|at| at <= sent)
+            && self.compacting_started_at.is_none_or(|at| at <= sent)
+            && !self.stream_events_pending()
     }
 
     /// The runtime reports the turn we are still waiting on is over: its
@@ -7785,6 +7906,7 @@ impl AppState {
     }
 
     pub fn set_request_failed(&mut self, message: impl Into<String>) {
+        self.end_finished_stream();
         let restart_failed = self.busy && self.claude_crash_restarts > 0 && !self.turn_interrupted;
         if restart_failed {
             log_claude_recovery(&self.thread_id, self.claude_crash_restarts, "request_failed", None);
@@ -7946,7 +8068,7 @@ impl AppState {
     }
 
     pub fn note_response_frame_rendered(&mut self, committed: &[Block]) {
-        if self.turn_response_visible {
+        if self.turn_response_visible || self.finished_stream.is_some() {
             return;
         }
         let committed_response_visible = committed.iter().any(|block| {
@@ -7963,12 +8085,33 @@ impl AppState {
         self.turn_response_visible = committed_response_visible || live_response_visible;
     }
 
-    pub fn open_session_picker(&mut self, sessions: Vec<SessionInfo>) {
-        self.pending = Some(PendingInteraction::SessionPicker(SessionPicker::new(
-            sessions,
-            self.cwd.clone(),
-            Some(self.thread_id.clone()),
+    pub fn begin_session_list(&mut self) {
+        self.pending = Some(PendingInteraction::SessionPicker(SessionPicker::loading(
+            self.cwd.clone(), Some(self.thread_id.clone()),
         )));
+    }
+
+    pub fn session_list_pending(&self) -> bool {
+        matches!(&self.pending, Some(PendingInteraction::SessionPicker(picker)) if picker.loading)
+    }
+
+    pub fn finish_session_list(&mut self, result: Result<Vec<SessionInfo>, String>) -> Action {
+        let Some(PendingInteraction::SessionPicker(picker)) = &mut self.pending else {
+            return Action::Tick(false);
+        };
+        match result {
+            Ok(rows) => {
+                if let Some(id) = picker.fill(rows) {
+                    self.pending = None;
+                    return Action::ResumeThread(id);
+                }
+            }
+            Err(error) => {
+                self.pending = None;
+                self.push_notice(BlockKind::Error, "Session list failed", error);
+            }
+        }
+        Action::None
     }
 
     fn open_history_picker(&mut self) {
@@ -8234,6 +8377,10 @@ impl AppState {
     }
 
     pub fn prepare_resume(&mut self) {
+        self.reads = Default::default();
+        self.finished_stream = None;
+        self.held_notifications.clear();
+        self.held_final_frame_ticks = 0;
         self.end_compaction();
         self.turn_progress_at = None;
         self.stall_probe_at = None;
@@ -8281,6 +8428,8 @@ impl AppState {
         self.finished_subagents.clear();
         self.task_output = None;
         self.subagent_view_blocks.clear();
+        self.subagent_turn_ends.clear();
+        self.subagent_last_items = None;
         self.subagents_settled_at = None;
         self.runtime_children = false;
         self.children_ended_at = None;
@@ -8367,7 +8516,7 @@ impl AppState {
 
     /// 순정 Claude Code처럼 `!` 명령과 그 출력을 모델에 넘겨 답을 받는다.
     pub fn submit_shell_result(&mut self, command: &str, exit_code: i32, stdout: &str, stderr: &str) -> Action {
-        if self.provider_choice_pending && !self.any_provider_connected() {
+        if self.provider_choice_pending {
             return Action::None;
         }
         // 순정의 기본 출력 상한과 같은 길이에서 자른다.
@@ -8433,13 +8582,27 @@ impl AppState {
         }
     }
 
+    fn take_loading_prompts(&mut self) -> Vec<Block> {
+        if !self.host_loading || self.turn_prompts.is_empty() {
+            return Vec::new();
+        }
+        let prompts = &self.turn_prompts;
+        self.committed.extract_if(.., |block| {
+            matches!(block.kind, BlockKind::User) && prompts.iter().any(|p| p.id() == block.id())
+        }).collect()
+    }
+
     pub fn drain_committed(&mut self) -> Vec<Block> {
+        if let Some(stream) = self.finished_stream.as_mut() {
+            return std::mem::take(&mut stream.before);
+        }
         if self.show_welcome && !self.committed.is_empty() {
             let pending = std::mem::take(&mut self.committed);
             self.commit_welcome_card();
             self.committed.extend(pending);
         }
-        let mut committed = std::mem::take(&mut self.committed);
+        let waiting = if self.thread_pending() { self.take_loading_prompts() } else { Vec::new() };
+        let mut committed = std::mem::replace(&mut self.committed, waiting);
         if self.shell_display_mode == ShellDisplayMode::Hide {
             // Inline transcript rows become permanent as soon as they are
             // handed to the renderer. Drop Shell and Web Search blocks here
@@ -8532,13 +8695,26 @@ impl AppState {
             .filter(|_| !self.plan_panel_hidden)
     }
 
-    pub fn view(&self) -> View<'_> {
+    // 앞선 답변이 자리를 잡기 전에는 이미 보낸 질문만 임시로 표시한다.
+    pub fn preview_prompts(&self) -> &[Block] {
+        if self.finished_stream.is_some() || (self.host_loading && self.thread_pending()) {
+            &self.turn_prompts
+        } else {
+            &[]
+        }
+    }
+
+    fn live_blocks(&self) -> Vec<LiveBlockView<'_>> {
+        if let Some(stream) = &self.finished_stream {
+            return stream.visible.iter().map(|item| LiveBlockView {
+                block: &item.block, revision: item.revision,
+            }).collect();
+        }
         // Live operations already seen this turn are skipped; the turn's set is
         // only read here, so each frame keeps its own small set for duplicates
         // among the live blocks instead of copying every signature of the turn.
         let mut live_signatures = HashSet::new();
-        let live_blocks = self
-            .active_order
+        self.active_order
             .iter()
             .filter_map(|id| {
                 // Vibe는 도구 호출을 따로 그리지 않고 세는 줄 하나로 보인다.
@@ -8575,9 +8751,12 @@ impl AppState {
                     revision: item.revision,
                 })
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    pub fn view(&self) -> View<'_> {
         View {
-            live_blocks,
+            live_blocks: self.live_blocks(),
             overlay: self.overlay_view(),
             plan_summary: self.visible_plan_summary(),
             auto_collapse_plan_for_large_questions: crate::claude::is_claude_model(
@@ -8593,13 +8772,16 @@ impl AppState {
             editor: &self.editor,
             composer_images: &self.composer_images,
             queued_prompts: self.queued_prompts.iter().map(|queued| queued.display.clone()).collect(),
-            steered_prompts: self
-                .pending_steer_prompts
+            steered_prompts: self.preview_prompts().iter()
+                .map(|prompt| SteeredPromptView {
+                    model: prompt.title.clone(), display: prompt.body.clone(),
+                })
+                .chain(self.pending_steer_prompts
                 .iter()
                 .map(|pending| SteeredPromptView {
                     model: pending.model.clone(),
                     display: pending.display.clone(),
-                })
+                }))
                 .collect(),
             subagents: self.listed_subagent_rows(),
             subagent_view: self.viewing_subagent.as_deref().map(|id| {
@@ -8771,6 +8953,10 @@ impl AppState {
             self.subagents_settled_at = Some(Instant::now());
         }
         ids
+    }
+
+    pub fn subagent_probe_current(&self, sent: Instant) -> bool {
+        !self.busy && self.subagents_settled_at.is_some_and(|at| at <= sent)
     }
 
     /// Applies one thread/read result. `None` means the runtime could not give a
@@ -9106,12 +9292,19 @@ impl AppState {
         true
     }
 
-    pub fn take_host_enter(&mut self, key: &KeyEvent) -> bool {
-        key.kind != KeyEventKind::Release
-            && std::mem::take(&mut self.host_enter_pending)
+    pub fn is_host_enter(&self, key: &KeyEvent) -> bool {
+        self.host_enter_pending
             && key.kind == KeyEventKind::Press
             && key.code == KeyCode::Enter
             && key.modifiers.is_empty()
+    }
+
+    pub fn take_host_enter(&mut self, key: &KeyEvent) -> bool {
+        let enter = self.is_host_enter(key);
+        if key.kind != KeyEventKind::Release {
+            self.host_enter_pending = false;
+        }
+        enter
     }
 
     /// Keeps the preedit in step with what reaches the prompt. The committed
@@ -10576,6 +10769,7 @@ impl AppState {
     }
 
     fn flush_before_question(&mut self) {
+        self.end_finished_stream();
         // Released deltas can open a new paced stream that holds the notices
         // behind it again, the next turn's start among them. Each round applies
         // at least the first notice, so this ends once nothing is held.
@@ -11188,7 +11382,7 @@ impl AppState {
     }
 
     pub fn stream_events_pending(&self) -> bool {
-        self.stream_text_pending() || !self.held_notifications.is_empty()
+        self.finished_stream.is_some() || self.stream_text_pending() || !self.held_notifications.is_empty()
     }
 
     /// Whether the reveal pass has anything to do: text or held notices waiting,
@@ -11734,7 +11928,9 @@ impl AppState {
                     && params.get("id").and_then(Value::as_str) == self.viewing_subagent.as_deref()
                     && let Some(turns) = params.get("turns").and_then(Value::as_array)
                 {
-                    self.show_subagent_turns(turns);
+                    let prefix = params.get("replaceFrom").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let keep = params.get("keepItems").and_then(Value::as_u64).map(|n| n as usize);
+                    self.show_subagent_turns(prefix, keep, turns);
                 }
             }
             "turn/subagents/updated" => {
@@ -12112,7 +12308,7 @@ impl AppState {
         let text = self.editor.text();
         let command =
             text.starts_with('/') && !text.contains('\n') && self.slash_skill_prompt(&text).is_none();
-        if self.provider_choice_pending && !self.any_provider_connected() && !command {
+        if self.provider_choice_pending && !command {
             self.open_runtime_picker();
             return Action::None;
         }
@@ -12144,17 +12340,72 @@ impl AppState {
         self.submit_prompt(input, prompt)
     }
 
+    // 서버가 정상 종료한 턴만 먼저 정리한다. 남은 글자는 같은 속도로 계속 보이고
+    // 그 뒤의 질문과 다음 답변은 이 글자가 끝날 때까지 화면 기록에 합치지 않는다.
+    fn finish_for_follow_up(&mut self) -> bool {
+        if self.finished_stream.is_some() || self.turn_interrupted || self.pending_interrupt
+            || self.compacting() || self.awaiting_input() || self.provider_switch_pending()
+            || self.peer_response_mode.is_some() || self.turn_id.is_none()
+        {
+            return false;
+        }
+        let mut finished = false;
+        for (method, params) in &self.held_notifications {
+            if method == "turn/completed" {
+                if finished || params.pointer("/turn/id").and_then(Value::as_str) != self.turn_id.as_deref()
+                    || params.pointer("/turn/error").is_some_and(|value| !value.is_null())
+                    || !matches!(params.pointer("/turn/status").and_then(Value::as_str), None | Some("completed"))
+                {
+                    return false;
+                }
+                finished = true;
+            } else if crate::is_paced_text_delta(method) || matches!(method.as_str(),
+                "turn/started" | "turn/failed" | "turn/aborted" | "error" | "item/started")
+            {
+                return false;
+            }
+        }
+        if !finished { return false; }
+        // 마지막 페이드 구간에 들어간 짧은 답변은 따로 복사하지 않고 평소처럼 마친다.
+        if !self.active.values().any(|item| {
+            let pending = &item.pace.pending;
+            visible_cluster_end(pending, STREAM_FADE_MAX_TAIL as usize) < pending.len()
+        }) {
+            return false;
+        }
+        let visible = self.live_blocks().into_iter().filter_map(|view| {
+            self.active.values().find(|active| active.block.id() == view.block.id()).cloned()
+        }).collect::<Vec<_>>();
+        if !visible.iter().any(|item| !item.pace.pending.is_empty()) { return false; }
+        // 연달아 보낸 질문이라면 이전 화면에서 확정된 부분까지는 바로 그려야 한다.
+        let before = self.drain_committed();
+        self.flush_before_question();
+        self.finished_stream = Some(FinishedStream { visible, before, final_ticks: FINAL_STREAM_FRAME_TICKS });
+        true
+    }
+
+    fn end_finished_stream(&mut self) {
+        if let Some(mut stream) = self.finished_stream.take()
+            && !stream.before.is_empty()
+        {
+            stream.before.append(&mut self.committed);
+            self.committed = stream.before;
+        }
+    }
+
     /// The handoff stays armed until its prompt actually starts a turn (see
     /// `submit_text`), since a drained prompt can bounce back into the queue.
     pub fn take_queued_prompt(&mut self) -> Option<QueuedPrompt> {
+        if self.provider_choice_pending {
+            return None;
+        }
         if self.resume_queue_after_interrupt {
             // An acknowledged stop applies its held completion before the next
             // turn, but never turns an unacknowledged stop into a steer.
             self.flush_before_question();
-        } else if self.held_notifications.iter().any(|(method, _)| method == "turn/completed") {
-            // Completion is waiting behind paced text. Flushing here dumped the
-            // rest of every answer the moment its turn ended; the reveal loop
-            // drains the queue once the completion is released.
+        } else if self.held_notifications.iter().any(|(method, _)| method == "turn/completed")
+            && (self.queued_prompts.is_empty() || !self.finish_for_follow_up())
+        {
             return None;
         }
         if self.host_turn_busy()
@@ -12200,6 +12451,9 @@ impl AppState {
         }
         let input = self.take_editor_prompt();
         self.queued_prompts.push_back(input);
+        if !self.held_notifications.is_empty() && let Some(ready) = self.take_queued_prompt() {
+            return self.start_queued_prompt(ready);
+        }
         Action::None
     }
 
@@ -12249,6 +12503,12 @@ impl AppState {
                 self.set_composer_notice(tr("• 초안을 되돌렸습니다", "• Draft restored").to_owned());
             }
             return action;
+        }
+        if self.busy && self.held_notifications.iter().any(|(method, _)| method == "turn/completed")
+            && (!self.queued_prompts.is_empty() || !self.finish_for_follow_up())
+        {
+            self.requeue(input);
+            return Action::None;
         }
         if self.provider_switch_pending() {
             self.requeue(input);
@@ -12451,25 +12711,12 @@ impl AppState {
             "/provider" if parts.len() == 3 => {
                 let query = parts[2];
                 match parts[1].to_ascii_lowercase().as_str() {
-                    "claude" => {
-                        let Some(index) = self.provider_model_index(ModelProvider::Claude, query)
-                        else {
-                            self.committed.push(Block::new(
-                                BlockKind::Error,
-                                "Model not found",
-                                tr(
-                                    format!("{query}\n/provider claude로 전환한 뒤 /model에서 사용 가능한 모델을 확인하세요."),
-                                    format!("{query}\nSwitch with /provider claude, then use /model to see available models."),
-                                ),
-                            ));
-                            return Action::None;
-                        };
-                        let action = self.apply_runtime_choice(0);
-                        self.apply_model(index, None);
-                        action
-                    }
+                    "claude" => self.choose_claude_model(query),
                     "codex" if self.selected_provider() == ModelProvider::Codex => {
-                        self.apply_provider_model(ModelProvider::Codex, query);
+                        if let Some(index) = self.find_provider_model(ModelProvider::Codex, query) {
+                            self.apply_model(index, None);
+                            self.provider_choice_pending = !self.codex_provider_enabled;
+                        }
                         Action::None
                     }
                     "codex" => {
@@ -12480,9 +12727,8 @@ impl AppState {
                     "opencode" if crate::open_code::PROVIDER_ENABLED => {
                         if self.opencode_loaded() {
                             let Some(index) =
-                                self.provider_model_index(ModelProvider::OpenCode, query)
+                                self.find_provider_model(ModelProvider::OpenCode, query)
                             else {
-                                self.apply_provider_model(ModelProvider::OpenCode, query);
                                 return Action::None;
                             };
                             let action = self.apply_runtime_choice(2);
@@ -17262,6 +17508,8 @@ impl AppState {
         }
         self.viewing_subagent = id;
         self.subagent_view_blocks.clear();
+        self.subagent_turn_ends.clear();
+        self.subagent_last_items = None;
         self.subagent_view_revision += 1;
         self.refresh_codex_subagent_view();
         Action::Tick(true)
@@ -17708,6 +17956,13 @@ impl AppState {
         Some(id)
     }
 
+    pub fn task_output_current(&self, id: &str, sent: Instant) -> bool {
+        self.task_output_requested_at.is_some_and(|at| at <= sent)
+            && matches!(&self.pending, Some(PendingInteraction::BackgroundTasks {
+                detail: Some(row), ..
+            }) if row.id == id)
+    }
+
     /// 받은 출력을 상세 화면에 둔다. 출력 파일이 사라져 빈 글이 와도 이미 받은 출력은 덮지 않는다.
     pub fn set_task_output(&mut self, id: &str, output: String) {
         let viewing = matches!(
@@ -17881,19 +18136,38 @@ impl AppState {
     }
 
     /// 재개 때와 같은 turns를 받아 본문에 띄울 블록으로 바꾼다.
-    fn show_subagent_turns(&mut self, turns: &[Value]) {
-        let blocks = turns
-            .iter()
-            .flat_map(|turn| {
-                let items = turn
-                    .get("items")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                merged_turn_blocks(&self.cwd, turn, items, None)
-            })
-            .collect();
-        self.subagent_view_blocks = blocks;
+    fn show_subagent_turns(&mut self, prefix: usize, keep: Option<usize>, turns: &[Value]) {
+        let retained = keep.unwrap_or(0);
+        if prefix > self.subagent_turn_ends.len()
+            || (retained != 0 && (prefix + 1 != self.subagent_turn_ends.len()
+                || !self.subagent_last_items.as_ref().is_some_and(|(id, items)| {
+                    retained <= items.len() && turns.first().and_then(|t| t["id"].as_str()) == Some(id.as_str())
+                })))
+        {
+            // 중간 알림을 놓쳤으면 앞부분을 추측하지 않고 다시 구독한다.
+            self.watched_subagent = None;
+            return;
+        }
+        self.subagent_turn_ends.truncate(prefix);
+        let keep_blocks = self.subagent_turn_ends.last().copied().unwrap_or(0);
+        self.subagent_view_blocks.truncate(keep_blocks);
+        let mut previous = self.subagent_last_items.take();
+        for (index, turn) in turns.iter().enumerate() {
+            let items = turn.get("items").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            let restored = if index == 0 && retained > 0 {
+                let mut before = previous.take().expect("checked last turn").1;
+                before.truncate(retained);
+                before.extend_from_slice(items);
+                Some(before)
+            } else {
+                None
+            };
+            self.subagent_view_blocks.extend(merged_turn_blocks(&self.cwd, turn, restored.as_deref().unwrap_or(items), None));
+            self.subagent_turn_ends.push(self.subagent_view_blocks.len());
+            if keep.is_some() && index + 1 == turns.len() && let Some(id) = turn["id"].as_str() {
+                self.subagent_last_items = Some((id.to_owned(), restored.unwrap_or_else(|| items.to_vec())));
+            }
+        }
         self.subagent_view_revision += 1;
     }
 
@@ -17906,7 +18180,7 @@ impl AppState {
             return;
         };
         let turn = json!({ "items": items });
-        self.show_subagent_turns(&[turn]);
+        self.show_subagent_turns(0, None, &[turn]);
     }
 
     pub fn toggle_side_panel_mcp(&mut self, provider: &str) {
@@ -18951,8 +19225,7 @@ impl AppState {
         let mut clusters_left = (STREAM_RATE * elapsed.min(STREAM_MAX_STEP).as_secs_f32())
             .ceil()
             .max(1.0) as usize;
-        for id in &self.active_order {
-            let Some(active) = self.active.get_mut(id) else { continue };
+        let mut reveal_item = |active: &mut ActiveItem| {
             let assistant = matches!(active.block.kind, BlockKind::Assistant);
             while clusters_left > 0 {
                 let hidden = if assistant {
@@ -18993,6 +19266,22 @@ impl AppState {
                 break;
             }
             reveal.backlog += visible_cluster_count(&active.pace.pending);
+        };
+        if let Some(stream) = &mut self.finished_stream {
+            for active in &mut stream.visible { reveal_item(active); }
+            if reveal.backlog == 0 && reveal.clusters == 0 && !reveal.links_changed {
+                if stream.final_ticks == 0 {
+                    self.end_finished_stream();
+                    reveal.released = true;
+                } else {
+                    stream.final_ticks -= 1;
+                }
+            }
+            reveal.fade_changed = self.advance_stream_fade(reveal.clusters, elapsed);
+            return reveal;
+        }
+        for id in &self.active_order {
+            if let Some(active) = self.active.get_mut(id) { reveal_item(active); }
         }
         reveal.fade_changed = self.advance_stream_fade(reveal.clusters, elapsed);
         (reveal.final_frame_ready, reveal.released) =
@@ -23259,7 +23548,8 @@ mod tests {
     #[test]
     fn ctrl_r_inside_another_overlay_is_left_to_that_overlay() {
         let (mut state, _) = state_with_history_log("overlay");
-        state.open_session_picker(Vec::new());
+        state.begin_session_list();
+        state.finish_session_list(Ok(Vec::new()));
         state.handle_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL));
         assert!(matches!(state.pending, Some(PendingInteraction::SessionPicker(_))));
     }
@@ -27563,6 +27853,36 @@ mod tests {
     /// 줄을 누르면 그 하위 에이전트 기록이 본문에 뜨고, 끝나 목록에서 빠져도 보고 있는
     /// 행은 남는다. 보는 동안은 컴포저가 숨어 입력·전송을 받지 않고, Esc로 메인에
     /// 돌아오면 브리지도 그만 지켜본다.
+    #[test]
+    fn subagent_revisions_replace_only_the_changed_turns_and_recover_a_missing_prefix() {
+        let mut state = state_with_a_running_subagent();
+        state.view_subagent(Some("toolu_1".to_owned()));
+        state.take_subagent_watch_change();
+        let turn = |id: &str| json!({"id":id, "items":[{"id":id, "type":"agentMessage", "text":id}]});
+        let update = |prefix, turns: Vec<Value>| json!({"id":"toolu_1","replaceFrom":prefix,"turns":turns});
+        state.handle_notification("turn/subagent/history", &update(0, vec![turn("first"), turn("old")]));
+        let first = state.subagent_view_blocks[0].id();
+        state.handle_notification("turn/subagent/history", &update(1, vec![turn("new")]));
+        assert_eq!(state.subagent_view_blocks[0].id(), first);
+        assert!(state.subagent_view_blocks.iter().any(|b| b.body == "new"));
+        assert!(!state.subagent_view_blocks.iter().any(|b| b.body == "old"));
+        state.handle_notification("turn/subagent/history", &json!({
+            "id":"toolu_1", "replaceFrom":1, "keepItems":0, "turns":[turn("new")]
+        }));
+        state.handle_notification("turn/subagent/history", &json!({
+            "id":"toolu_1", "replaceFrom":1, "keepItems":1,
+            "turns":[{"id":"new","items":[{"id":"end","type":"agentMessage","text":"end"}]}]
+        }));
+        let (_, last) = state.subagent_last_items.as_ref().unwrap();
+        assert_eq!(last.len(), 2);
+        assert_eq!(last[0]["text"], "new");
+        assert_eq!(last[1]["text"], "end");
+        state.handle_notification("turn/subagent/history", &update(9, vec![]));
+        assert_eq!(state.take_subagent_watch_change(), Some(Some("toolu_1".into())));
+        state.handle_notification("turn/subagent/history", &update(0, vec![]));
+        assert!(state.subagent_view_blocks.is_empty());
+    }
+
     #[test]
     fn clicking_a_subagent_row_shows_its_transcript_until_main_is_back() {
         let mut state = state_with_a_running_subagent();
@@ -32207,6 +32527,27 @@ mod tests {
     }
 
     #[test]
+    fn loading_sessions_keeps_search_and_does_not_reopen_a_cancelled_picker() {
+        let mut state = test_state();
+        let row = SessionInfo {
+            id: "session-a".to_owned(), name: Some("needle".to_owned()), preview: String::new(),
+            cwd: state.cwd.clone(), updated_at: 0,
+        };
+        state.begin_session_list();
+        state.handle_paste("needle");
+        state.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(state.finish_session_list(Ok(vec![row.clone()])), Action::ResumeThread(id) if id == row.id));
+        state.begin_session_list();
+        state.handle_key(KeyEvent::from(KeyCode::Enter));
+        state.handle_paste("different");
+        assert!(matches!(state.finish_session_list(Ok(vec![row.clone()])), Action::None));
+        assert_eq!(state.overlay_view().unwrap().input.unwrap().text(), "different");
+        state.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(matches!(state.finish_session_list(Ok(vec![row])), Action::Tick(false)));
+        assert!(state.pending.is_none());
+    }
+
+    #[test]
     fn session_picker_scopes_to_cwd_and_can_expand_to_all_projects() {
         let sessions = vec![
             SessionInfo {
@@ -34723,6 +35064,96 @@ mod tests {
         panic!("the full live answer was never revealed");
     }
 
+    #[test]
+    fn a_prompt_typed_during_history_loading_follows_the_restored_answer() {
+        let mut state = test_state();
+        state.prepare_resume();
+        state.begin_thread_switch();
+        state.set_host_loading(true);
+        state.editor.set_text("새 질문");
+        assert!(state.preview_prompts().is_empty());
+        assert!(matches!(state.submit_editor(), Action::Submit(_)));
+        assert!(!state.drain_committed().iter().any(|b| b.body == "새 질문"));
+        assert_eq!(state.view().steered_prompts[0].display, "새 질문");
+        let preview = state.preview_prompts()[0].id();
+        state.attach_thread("restored".into(), "cwd".into(), "gpt-5.6-sol", Some("high"));
+        state.load_history(&json!({"turns":[{"id":"old","items":[
+            {"type":"agentMessage","id":"answer","text":"이전 답변"}
+        ]}]}), None);
+        state.set_host_loading(false);
+        let rows = state.drain_committed();
+        assert_eq!(rows.iter().filter(|b| b.body == "새 질문").count(), 1);
+        assert_eq!(rows.last().unwrap().body, "새 질문");
+        assert_eq!(rows.last().unwrap().id(), preview);
+        assert!(state.preview_prompts().is_empty());
+        assert!(rows.iter().any(|b| b.body == "이전 답변"));
+        assert!(state.view().steered_prompts.is_empty());
+    }
+
+    #[test]
+    fn finished_answers_keep_pacing_while_the_next_prompt_runs_once() {
+        for before_completion in [false, true] {
+            let mut state = test_state();
+            state.set_turn_started("first".into());
+            let text = "첫 답변".repeat(100);
+            state.handle_notification("item/agentMessage/delta", &json!({"itemId":"first-a","delta":text}));
+            drain_frames(&mut state, 30);
+            let visible = state.live_blocks()[0].block.body.clone();
+            state.editor.set_text("다음 질문");
+            if before_completion {
+                assert!(matches!(state.queue_editor(), Action::None));
+            }
+            state.handle_notification("turn/completed", &json!({"turn":{"id":"first","status":"completed"}}));
+            let action = if before_completion {
+                let queued = state.take_queued_prompt().unwrap();
+                state.start_queued_prompt(queued)
+            } else {
+                state.queue_editor()
+            };
+            assert!(matches!(action, Action::Submit(ref text) if text == "다음 질문"));
+            assert!(state.queued_prompts.is_empty());
+            assert_eq!(state.live_blocks()[0].block.body, visible);
+            assert!(state.drain_committed().is_empty());
+            assert_eq!(state.preview_prompts().len(), 1);
+            let preview = state.preview_prompts()[0].id();
+            state.handle_notification("turn/started", &json!({"turn":{"id":"second"}}));
+            state.handle_notification("item/agentMessage/delta", &json!({"itemId":"second-a","delta":"둘째 답변"}));
+            state.handle_notification("turn/completed", &json!({"turn":{"id":"second","status":"completed"}}));
+            let mut blocks = Vec::new();
+            for _ in 0..2000 {
+                let shown = |state: &AppState| state.live_blocks().first()
+                    .map_or(0, |item| item.block.body.chars().filter(|c| !c.is_whitespace()).count());
+                let before = shown(&state);
+                state.drain_stream_text(TEST_FRAME);
+                assert!(shown(&state).saturating_sub(before) <= 1);
+                blocks.extend(state.drain_committed());
+                if !state.stream_tick_needed() { break; }
+            }
+            let bodies: Vec<_> = blocks.iter().filter(|b| !b.body.is_empty()).map(|b| &b.body).collect();
+            let index = |s: &str| bodies.iter().position(|body| body.as_str() == s).unwrap();
+            assert!(index(&text) < index("다음 질문") && index("다음 질문") < index("둘째 답변"));
+            assert!(state.preview_prompts().is_empty());
+            assert!(blocks.iter().any(|block| block.id() == preview && block.body == "다음 질문"));
+            assert!(state.take_queued_prompt().is_none());
+            assert!(!state.busy);
+        }
+    }
+
+    #[test]
+    fn a_failed_or_unrelated_completion_cannot_release_queued_work_early() {
+        for turn in [json!({"id":"other"}), json!({"id":"first","status":"failed"}),
+            json!({"id":"first","error":{"message":"error"}}), json!({"id":"first","status":"interrupted"})] {
+            let mut state = test_state();
+            state.set_turn_started("first".into());
+            state.handle_notification("item/agentMessage/delta", &json!({"itemId":"x","delta":"아직 표시 중"}));
+            state.handle_notification("turn/completed", &json!({"turn":turn}));
+            state.editor.set_text("다음 질문");
+            assert!(matches!(state.queue_editor(), Action::None));
+            assert_eq!(state.queued_prompts.len(), 1);
+            assert!(state.finished_stream.is_none());
+        }
+    }
+
     /// Even a long-finished provider response stays on the bounded reveal path.
     /// Completion waits instead of forcing the pending tail into one frame.
     #[test]
@@ -35019,6 +35450,21 @@ mod tests {
         state.handle_notification("turn/completed", &json!({ "threadId": "session-one" }));
 
         assert!(!state.busy, "the bare form names this same thread");
+    }
+
+    #[test]
+    fn a_late_idle_probe_cannot_close_a_turn_that_has_made_progress() {
+        let mut state = test_state();
+        state.set_turn_started("live".to_owned());
+        state.turn_progress_at = Some(Instant::now() - TURN_STALL_SILENCE);
+        let id = state.take_stall_probe().unwrap();
+        let sent = Instant::now();
+        assert!(state.stall_probe_current(sent));
+        state.turn_progress_at = Some(sent + Duration::from_millis(1));
+        assert!(!state.stall_probe_current(sent));
+        assert_eq!(id, "live");
+        assert!(state.busy);
+        assert_eq!(state.turn_id.as_deref(), Some("live"));
     }
 
     #[test]
@@ -39736,6 +40182,105 @@ mod tests {
         state.handle_key(KeyEvent::from(KeyCode::Char(' ')));
         assert!(!state.any_provider_connected());
         assert!(state.provider_choice_pending);
+    }
+
+    #[test]
+    fn only_a_fresh_connected_prompt_can_prepare_a_thread() {
+        let mut state = provider_picker_state();
+        state.thread_id.clear();
+        assert!(!state.can_prepare_thread());
+        state.editor.set_text("/model");
+        assert!(!state.can_prepare_thread());
+        state.editor.set_text("초안");
+        assert!(state.can_prepare_thread());
+        state.shell_mode = true;
+        assert!(!state.can_prepare_thread());
+        state.shell_mode = false;
+        state.provider_choice_pending = true;
+        assert!(!state.can_prepare_thread());
+        state.provider_choice_pending = false;
+        state.thread_id = "bound".to_owned();
+        assert!(!state.can_prepare_thread());
+    }
+
+    #[test]
+    fn a_deferred_claude_choice_keeps_the_requested_model_and_the_composer() {
+        let mut state = provider_picker_state();
+        state.switch_to_codex();
+        state.models.retain(|m| !crate::claude::is_claude_model(&m.model));
+        state.selected_model = 0;
+        state.editor.set_text("보존할 질문");
+        assert!(matches!(state.run_slash_command("/provider claude opus"),
+            Action::ActivateClaude(Some(name)) if name == "opus"));
+        assert!(state.selected_provider() == ModelProvider::Codex);
+        let action = state.activate_claude_models(crate::parse_models(&crate::claude::model_catalog()), Some("opus"));
+        assert!(matches!(action, Action::None));
+        assert_eq!(state.selected_model_name(), "claude:opus");
+        assert_eq!(state.editor.text(), "보존할 질문");
+    }
+
+    #[test]
+    fn mobile_provider_choice_keeps_the_enter_and_the_draft_together() {
+        let mut state = provider_picker_state();
+        state.editor.set_text("전환 직후 질문");
+        state.host_enter_pending = true;
+        assert!(matches!(state.run_phone_command("/provider codex"), Action::ActivateCodex));
+        state.protect_provider_draft(true);
+        state.switch_to_codex();
+        let enter = KeyEvent::from(KeyCode::Enter);
+        assert!(state.is_host_enter(&enter));
+        assert!(state.take_host_enter(&enter));
+        assert!(matches!(state.handle_key(enter), Action::Submit(text) if text == "전환 직후 질문"));
+        assert_eq!(state.turn_prompts.len(), 1);
+        assert_eq!(state.turn_prompts[0].title, "gpt-5.6-sol");
+        assert!(!state.take_host_enter(&enter));
+    }
+
+    #[test]
+    fn failed_provider_switch_never_replays_enter_on_the_previous_provider() {
+        let mut state = provider_picker_state();
+        state.switch_to_codex();
+        state.models.retain(|m| !crate::claude::is_claude_model(&m.model));
+        state.selected_model = 0;
+        state.editor.set_text("작성한 질문");
+        state.protect_provider_draft(true);
+        state.activate_claude_models(crate::parse_models(&crate::claude::model_catalog()), Some("badmodel"));
+        assert!(matches!(state.handle_key(KeyEvent::from(KeyCode::Enter)), Action::None));
+        assert!(matches!(state.pending, Some(PendingInteraction::RuntimePicker { .. })));
+        assert_eq!(state.editor.text(), "작성한 질문");
+        state.handle_key(KeyEvent::from(KeyCode::Esc));
+        state.run_slash_command("/provider claude opus");
+        assert_eq!(state.selected_model_name(), "claude:opus");
+        assert!(matches!(state.handle_key(KeyEvent::from(KeyCode::Enter)), Action::Submit(text) if text == "작성한 질문"));
+    }
+
+    #[test]
+    fn deferred_provider_selection_only_releases_the_queue_after_a_valid_choice() {
+        let mut state = provider_picker_state();
+        state.run_slash_command("/provider codex missing");
+        state.queued_prompts.push_back("대기 중인 질문".into());
+        state.protect_provider_draft(false);
+        state.switch_to_codex();
+        assert_eq!(state.selected_model_name(), "claude:sonnet");
+        assert!(state.take_queued_prompt().is_none());
+        state.run_slash_command("/provider codex sol");
+        state.switch_to_codex();
+        assert_eq!(state.selected_model_name(), "gpt-5.6-sol");
+        assert_eq!(state.take_queued_prompt().unwrap().as_str(), "대기 중인 질문");
+    }
+
+    #[test]
+    fn unavailable_saved_provider_cannot_send_to_the_display_fallback() {
+        let mut state = provider_picker_state();
+        state.require_provider_choice("opencode:local/missing");
+        state.handle_key(KeyEvent::from(KeyCode::Esc));
+        state.editor.set_text("보낼 곳 확인");
+        assert!(matches!(state.handle_key(KeyEvent::from(KeyCode::Enter)), Action::None));
+        assert!(state.pending.is_some());
+        assert_eq!(state.editor.text(), "보낼 곳 확인");
+        assert!(matches!(state.submit_shell_result("echo", 0, "text", ""), Action::None));
+        state.apply_runtime_choice(0);
+        assert!(!state.provider_choice_pending);
     }
 
     /// Built on the real constructor, then pinned to both runtimes connected so
