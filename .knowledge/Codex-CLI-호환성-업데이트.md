@@ -84,6 +84,25 @@ Codex 0.x.y 기준으로 호환성 업데이트해
 - 새 턴·세션 전환으로 `prompt_suggestion_seq`가 바뀌면 진행 중인 요청을 중단하고, 늦게 온 결과도 버린다. 제안마다 짧은 요청이 한 번 더 나가므로 `/prompt-suggestions off`로 끌 수 있다.
 - 버전 동기화 때 `thread/sample`이 그대로인지, `thread/prediction/request`가 구현됐는지 확인하고, 정식 API가 동작하면 그쪽으로 바꾼다.
 
+## 하위 에이전트에 넘어가는 지침
+
+2026-12-22에 Codex 0.179.0에서 실측했다. 사용자가 그대로 두기로 해 코드는 바꾸지 않았다. Claude 쪽은 [턴 지침과 하위 에이전트 전달](Claude-Agent-SDK-호환성-업데이트.md)대로 막았다.
+
+- `spawn_agent`는 `fork_turns`를 생략하면 메인 대화를 통째로 복사한다. 그래서 `developerInstructions`(기본 지침)와 `additionalContext`(역할, 응답 언어, 자동 지식)가 함께 넘어간다. `fork_turns="none"`이면 기본 지침만 메인 설정에서 물려받는다. DevezVibe가 생성할 때 이 지침을 따로 넣지는 않는다.
+- 응답 중 추가 입력(`turn/steer`)의 `additionalContext`도 대화에 남아 그 뒤에 만든 하위 에이전트로 복사된다. 실행 중인 하위 에이전트에 사용자가 직접 입력하는 기능은 없다.
+- 영향: `gpt-6.3-astra`의 하위 에이전트는 메인용 답변 규칙을 따라 했고(2회 모두), `gpt-6-luna`는 따르지 않았다(1회). 보고가 메인용 길이 제한이나 형식을 따를 수 있다.
+
+| 시험한 방법 | 메인 | 하위 에이전트 |
+|---|---|---|
+| `features.multi_agent_v2.subagent_developer_instructions`에 "위 규칙은 메인용이니 따르지 말라"는 문구를 넣음 | 규칙 유지 | 따르지 않음, 지침 글은 복사본에 남음 |
+| 위 키를 빈 값으로 두고 `features.multi_agent_v2.preserve_fork_prefix=false`를 더함 | 규칙 유지 | 기본 지침만 빠지고 역할과 언어는 남음 |
+| 지침을 `collaborationMode.settings.developer_instructions`로 옮김 | 전달 안 됨 | 전달 안 됨 |
+
+- 막아야 한다면 첫 방법이 가장 작다. 두 키는 공식 문서에 없지만 0.179.0 `app-server`가 `-c`로 받았다. `~/.codex/agents`의 전용 에이전트는 자기 파일의 지침이 우선해 이 문구를 받지 못한다.
+- **미해결:** `collaborationMode.settings.developer_instructions`는 모델에 닿지 않는다. 그래서 매 턴 이 자리로 보내는 `CODEX_QUESTION_INSTRUCTIONS`(선택지 작성, 무응답 처리 안내)도 전달되지 않는다. 이 PC에 남은 0.173.0~0.179.0 대화 38개 모두 rollout의 `thread_settings_applied`에만 있고 개발자 메시지에는 없었다. 두 모델 모두 이 자리의 규칙은 따르지 않았고, 같은 문구를 `developerInstructions`나 `additionalContext`로 넣으면 따랐다. 질문 창 자체는 실행 설정(`default_mode_request_user_input`, `direct_only_tool_namespaces`)으로 열려 동작한다. 고치려면 기본 지침으로 옮긴다. 원인과 0.173.0 이전 동작은 확인하지 않았다.
+- 기존 실제 질문 시험은 지침을 `developerInstructions`로 넣거나 요청문에 도구 이름을 적어 이 누락을 드러내지 못한다.
+- 확인 방법: 모델에게 지침이 보이는지 묻는 답은 틀릴 수 있다. 실제로 보이는데 없다고 답했다. 하위 에이전트 rollout의 개발자 메시지로 판정하고, 메인이 규칙을 지키는지도 함께 본다. 메인 확인을 빼면 양쪽 모두 전달되지 않은 것을 해결로 착각한다. 시험 대화는 하위부터 `thread/delete`로 지운다.
+
 ## 확인 기록
 
 ### 2026-12-22 Codex 0.179.0 재확인, 코드 변경 없음
@@ -262,7 +281,7 @@ Codex 0.x.y 기준으로 호환성 업데이트해
 
 ### 선택 질문의 응답 대기
 
-- Codex 0.153.4의 기본 질문은 `features.default_mode_request_user_input=true`로 활성화한다. 매 `turn/start`에 `collaborationMode.mode: default`를 지정하고 질문 전용 지침을 함께 전달한다. 기존 1.8.4 대화에 남은 계획 모드도 여기서 되돌린다. 선택 모델·추론 수준·역할별 쓰기 권한은 유지하고 `turn/steer`는 현재 설정을 바꾸지 않는다.
+- Codex 0.153.4의 기본 질문은 `features.default_mode_request_user_input=true`로 활성화한다. 매 `turn/start`에 `collaborationMode.mode: default`를 지정하고 질문 전용 지침을 함께 전달한다(2026-12-22 확인: 이 지침은 모델에 닿지 않는다, 위 "하위 에이전트에 넘어가는 지침" 참고). 기존 1.8.4 대화에 남은 계획 모드도 여기서 되돌린다. 선택 모델·추론 수준·역할별 쓰기 권한은 유지하고 `turn/steer`는 현재 설정을 바꾸지 않는다.
 - **1.8.4 판단 정정:** `isBlocking: false`를 모델이 답변 전에 실행을 계속한다는 뜻으로 해석했으나, 이는 화면 표시 방식의 힌트다. 기본 질문 RPC는 일반 모드에서도 사용자의 응답을 보낼 때까지 도구 결과를 반환하지 않는다. 계획 모드를 강제하면 `update_plan`이 금지되는 별도의 문제가 있으므로 그 방식을 사용하지 않는다.
 - Astra의 `request_user_input_async`는 별개다. `agentMessage`의 `delivery: async`와 `questions`로 전달되며 이를 기본 질문 RPC와 혼동하지 않는다. 비동기 질문은 현재 턴을 중단하고 기존 질문 창에 보존한다. 턴 종료 확인 후 사용자가 제출한 답변을 같은 대화의 새 사용자 입력으로 전달한다. 응답할 RPC가 없으므로 가짜 RPC 답변이나 빈 답변을 보내지 않는다. 기본 질문 RPC가 답변 없이 해제되는 경우에는 기존 중단 처리를 유지한다.
 - 1.8.5의 비동기 질문 일괄 실패 처리는 질문을 표시하지 못하는 회귀였다. 기본 질문만 명시적으로 호출하도록 유도한 검증으로는 비동기 경로를 검증할 수 없다. `cargo test live_codex_async_question_recovery -- --ignored --nocapture`로 실제 Astra 비동기 질문·턴 중단·10초 대기·답변 후 재개를 별도 검증한다. 실제 응답의 `options: null`도 정상적인 직접 입력 질문으로 취급한다.

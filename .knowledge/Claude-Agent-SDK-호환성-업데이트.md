@@ -109,6 +109,17 @@ TUI를 띄우지 않고 실제 에이전트 동작을 확인할 때는 브리지
 - `/btw`는 응답 중 바로 분기하고 `/worktree`는 턴이 끝난 뒤 실행된다. 이 차이는 제공자와 무관하다.
 - DevezCode의 방 포크는 `session/fork`를 쓰지 않고 기록 파일을 복사한다. 마지막 턴이 끝나지 않았으면 복사본에 직접 표식을 붙인다(Claude는 `isMeta` 항목, Codex는 `turn_aborted`). 규칙은 DevezCode `.knowledge/에이전트추가규칙.md`의 세션 포크 절에 있다.
 
+## 턴 지침과 하위 에이전트 전달
+
+- Claude Code는 사용자가 입력한 메시지(`origin.kind: "human"`)를 하위 에이전트에 `queued_command` 첨부(`forwardedIntent`)로 넘긴다. 1.11.99까지는 역할, 응답 언어, 자동 지식, 제공자 인계 내용을 메시지 앞에 붙여 이 첨부를 타고 하위 에이전트까지 전달됐다. 시스템 지침 `append`는 원래 전달되지 않는다.
+- 2026-12-22부터 브리지는 이 내용을 `UserPromptSubmit` 훅의 `additionalContext`로 메인 세션에만 넣는다(`queueTurnContext`, `turnContextHook`). 하위 에이전트는 순정처럼 사용자 질문과 `CLAUDE.md`만 받는다. 프로젝트와 사용자의 `CLAUDE.md`에 적은 규칙은 계속 전달된다.
+- 훅 출력은 하나당 1만 자를 넘으면 앞 2KB 미리보기만 남는다. 그래서 9,000자씩 나눠 훅 20개로 받는다. 훅은 추가 입력마다 한 번씩, 이미지만 보낸 입력과 `disableAllHooks` 설정에서도 불린다(CLI 2.1.354 실측).
+- 메시지 앞에 붙는 글이 없어져 `/compact 설명`처럼 명령 이름으로 시작하는 일반 문장이 실제 명령으로 실행된다. 지침이 함께 온 입력이 `/`로 시작하면 줄바꿈 하나를 앞에 둬 막는다.
+- 이전 버전에서 저장한 대화에는 `<devez_provider_handoff>`가 남아 있어 기록 표시의 `stripHandoff`는 유지한다. 새 기록에서 턴 지침을 집계하려면 `hook_additional_context` 첨부를 읽는다.
+- 사용자가 고른 스킬 안내(`<devez-vibe-explicit-skills>`)는 메시지에 남아 하위 에이전트에도 보인다. Codex는 메인 대화를 복사하는 구조라 이 변경의 대상이 아니다([Codex 확인 결과](Codex-CLI-호환성-업데이트.md)의 "하위 에이전트에 넘어가는 지침").
+- Claude Code는 이전 사용자 메시지도 함께 넘기므로, 수정 전에 시작한 대화를 재개하면 예전 메시지에 붙은 지침은 계속 넘어간다.
+- 검증(2026-12-22): 실제 브리지에서 추가 입력, 재개, 이미지만 보낸 질문, 11만 9천 자 인계, 압축 뒤 질문 모두 메인이 지침을 지켰다. 같은 실행 파일로 3회씩 잰 시작과 응답 시간은 변경 전과 차이가 없었다. 턴 도중 자동 압축 직후의 지침 준수는 확인하지 않았다.
+
 ## 모델의 워크트리 이동
 
 - 모델이 `EnterWorktree`를 쓰면 SDK 세션의 작업 폴더만 바뀌고 DevezVibe의 `cwd`는 그대로다. 브리지가 `EnterWorktree`의 `worktreePath`, `ExitWorktree`의 `originalCwd`를 Codex와 같은 `thread/settings/updated`(`threadSettings.cwd`)로 보내고, 호스트는 이를 브랜치 표시 기준 폴더로만 쓴다. `cwd`를 바꾸면 재개·세션 목록·스킬 조회 기준까지 바뀌므로 표시에만 반영한다.

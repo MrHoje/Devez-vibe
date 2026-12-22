@@ -1022,6 +1022,7 @@ function makeOptions(params, sessionId, resume, currentId = () => sessionId) {
   // under bypass. The policy itself arrives with each prompt.
   options.hooks = {
     PreToolUse: [{ onFailure: "block", hooks: [(input) => toolPolicyHook(currentId(), input)] }],
+    UserPromptSubmit: [{ hooks: Array(TURN_CONTEXT_HOOKS).fill((input) => turnContextHook(currentId(), input)) }],
   };
   // Windows only, as for Codex: elsewhere an installed Claude Code older than
   // 2.1.326 is used as is, and it fails to start when given mcpServers.
@@ -5033,16 +5034,31 @@ const FORKED_MID_TURN_TEXT = "The previous turn was still running in the origina
   + "Its unfinished response is missing here because of the fork, not because you skipped it. "
   + "That turn, and any command it was running, may continue in the original session, so do not resume it unless asked.";
 
-function prependHandoff(content, handoffContext) {
-  if (!handoffContext) return content;
-  const handoff = String(handoffContext);
-  const prefix = `${HANDOFF_HEADER}${handoff.length}${HANDOFF_SEPARATOR}${handoff}${HANDOFF_FOOTER}`;
-  const firstText = content.find((item) => item.type === "text");
-  if (firstText) firstText.text = `${prefix}${firstText.text || ""}`;
-  else content.unshift({ type: "text", text: prefix });
-  return content;
+// Claude Code forwards what the user typed to every subagent, so the role, response
+// language and other turn context reach the main session through a hook instead of
+// the message. It cuts one hook's output at 10,000 characters: longer context is
+// split, one piece per registered hook.
+const TURN_CONTEXT_PIECE = 9_000;
+// shortcut: 180,000 characters a prompt, the rest goes with the next one; raise this
+// when PROVIDER_HANDOFF_MAX_CHARS (120,000) or the role guides outgrow it.
+const TURN_CONTEXT_HOOKS = 20;
+
+function queueTurnContext(session, context) {
+  let rest = String(context || "");
+  while (rest) {
+    // Never between the two halves of an emoji.
+    const end = /[\uD800-\uDBFF]/.test(rest[TURN_CONTEXT_PIECE - 1] || "") ? TURN_CONTEXT_PIECE - 1 : TURN_CONTEXT_PIECE;
+    (session.turnContext ??= []).push(rest.slice(0, end));
+    rest = rest.slice(end);
+  }
 }
 
+async function turnContextHook(sessionId, input) {
+  const piece = input?.agent_id ? undefined : lookupSession(sessionId)?.turnContext?.shift();
+  return piece ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: piece } } : {};
+}
+
+// Conversations saved by 1.11.99 and earlier carry the turn context inside the user's message.
 function stripHandoff(text) {
   if (!text.startsWith(HANDOFF_HEADER)) return text;
   const separator = text.indexOf(HANDOFF_SEPARATOR, HANDOFF_HEADER.length);
@@ -5089,14 +5105,13 @@ async function inputContent(input, handoffContext) {
       ].join("\n"),
     });
   }
-  const result = prependHandoff(content.length ? content : [{ type: "text", text: "" }], handoffContext);
-  if (userCommand) {
-    // Claude Code reads the command from the very start of the message text, so
-    // it goes ahead of the handoff block and whatever else the user typed.
-    const first = result.find((item) => item.type === "text");
-    first.text = `/${userCommand}\n\n${first.text}`;
-  }
-  return result;
+  let first = content.find((item) => item.type === "text");
+  if (!first && (userCommand || !content.length)) content.unshift(first = { type: "text", text: "" });
+  // Claude Code reads a command from the very start of the message text. The host
+  // sends real commands without context, so any other leading slash is plain text.
+  if (userCommand) first.text = `/${userCommand}\n\n${first.text}`;
+  else if (handoffContext && first?.text.startsWith("/")) first.text = `\n${first.text}`;
+  return content;
 }
 
 async function startPrompt(params) {
@@ -5139,8 +5154,9 @@ function drainPendingPrompt(session) {
   runPendingPrompt(session).catch(() => {});
 }
 
-function pushUserInput(session, content) {
+function pushUserInput(session, content, handoffContext) {
   const uuid = randomUUID();
+  queueTurnContext(session, handoffContext);
   session.queue.push({
     type: "user",
     uuid,
@@ -5214,7 +5230,7 @@ async function steerPrompt(params) {
   // instead of arriving with no turn to attach to.
   session.steerPending = (session.steerPending || 0) + 1;
   const content = await inputContent(params.input, params.handoffContext);
-  pushUserInput(session, content);
+  pushUserInput(session, content, params.handoffContext);
   return { turn: { id: turnId }, steered: true };
 }
 
@@ -5291,8 +5307,8 @@ async function runPrompt(session, params) {
     // Without a handoff the input is a bare command such as /compact, which must
     // stay at the start of the text; the notice waits for the next prompt.
     const forkNotice = session.forkedMidTurn && params.handoffContext;
-    let content = await inputContent(params.input, forkNotice
-      ? `${FORKED_MID_TURN_TEXT}\n\n${params.handoffContext}` : params.handoffContext);
+    let context = forkNotice ? `${FORKED_MID_TURN_TEXT}\n\n${params.handoffContext}` : params.handoffContext;
+    let content = await inputContent(params.input, context);
     // An automatic run may have opened a turn during the awaits above. Taking it
     // over left that turn without a completion; this prompt goes first after it.
     if (session.turn) {
@@ -5304,14 +5320,12 @@ async function runPrompt(session, params) {
     const turnId = beginTurn(session, params.input);
     const recovery = params.crashRestart ? session.recovery : null;
     if (recovery?.inputs.length) {
-      // Keep the restart instruction in the handoff so history shows only
+      // Keep the restart instruction in the turn context so history shows only
       // the user's recovered input, with the exact images originally sent.
-      const recovered = recovery.inputs.flatMap((input) => input.content).map((block) => block.type === "text"
-        ? { ...block, text: stripHandoff(block.text) } : block);
-      const context = [params.handoffContext, stripHandoff(content[0].text)].filter(Boolean).join("\n");
-      content = prependHandoff(recovered, context);
+      context = [params.handoffContext, content[0].text].filter(Boolean).join("\n");
+      content = recovery.inputs.flatMap((input) => input.content);
     }
-    const uuid = pushUserInput(session, content);
+    const uuid = pushUserInput(session, content, context);
     if (forkNotice) session.forkedMidTurn = false;
     if (params.crashRestart) {
       session.turn.restartUuid = uuid;
@@ -7520,7 +7534,7 @@ async function runSelfTest() {
     const reopened = lookupSession(releaseId);
     await startPrompt(restart);
     const sent = reopened.queue.values;
-    if (sent.length !== 1 || stripHandoff(sent[0].message.content[0].text) !== "unsaved") {
+    if (sent.length !== 1 || sent[0].message.content[0].text !== "unsaved") {
       throw new Error("Claude second crash lost the first question");
     }
     const done = (index) => consumeMessage(reopened, {
@@ -8001,7 +8015,7 @@ async function runSelfTest() {
     throw new Error(`Claude injected prompt history self-test failed: ${JSON.stringify(injected)}`);
   }
   // 서버가 남긴 진행 문구 래퍼 태그와, 한 기록에 합쳐진 추가 입력마다 붙은 핸드오프는 화면에 남기지 않는다.
-  const withHandoff = (text) => prependHandoff([{ type: "text", text }], "규칙")[0].text;
+  const withHandoff = (text) => `${HANDOFF_HEADER}2${HANDOFF_SEPARATOR}규칙${HANDOFF_FOOTER}${text}`;
   const leaked = historyTurns([
     { ...user("merged", ""), message: { role: "user", content: [{ type: "text", text: withHandoff("첫 입력") }, { type: "text", text: withHandoff("둘째 입력") }] } },
     { type: "assistant", uuid: "narration", message: { role: "assistant", model: "claude-opus-5-5", content: [{ type: "thinking", thinking: "<rewritten_narration>\n다시 빌드하겠습니다.\n</rewritten_narration>\n\n" }] } },
@@ -8789,8 +8803,8 @@ async function runSelfTest() {
       await startPrompt({ ...send("continue"), crashRestart: true });
       const retry = steerSession.queue.values.at(-1);
       const recovered = retry.message.content;
-      if (recovered.length !== 1 || stripHandoff(recovered[0].text) !== "missing"
-        || !recovered[0].text.includes("continue") || crashedInputs.has(steerSession.id)) {
+      if (recovered.length !== 1 || recovered[0].text !== "missing"
+        || steerSession.turnContext.at(-1) !== "role\ncontinue" || crashedInputs.has(steerSession.id)) {
         throw new Error("Claude crash recovery lost or duplicated input");
       }
       await consumeMessage(steerSession, { ...steerResult(0), origin: { kind: "task-notification" } });
@@ -8808,14 +8822,33 @@ async function runSelfTest() {
       // A fork taken mid-turn explains the cut-off once, never ahead of a bare command.
       steerSession.forkedMidTurn = true;
       const forkTexts = [];
+      const forkContexts = [];
       for (const params of [{ ...send("/compact"), handoffContext: undefined }, send("first"), send("second")]) {
+        steerSession.turnContext = [];
         await startPrompt(params);
         forkTexts.push(steerSession.queue.values.at(-1).message.content[0].text);
+        forkContexts.push(steerSession.turnContext.join(""));
         finishTurn(steerSession, null);
       }
-      if (forkTexts.map((text) => text.includes(FORKED_MID_TURN_TEXT)).join() !== "false,true,false"
-        || forkTexts.map(stripHandoff).join() !== "/compact,first,second") {
-        throw new Error(`Claude mid-turn fork notice self-test failed: ${JSON.stringify(forkTexts)}`);
+      if (forkContexts.join("|") !== `|${FORKED_MID_TURN_TEXT}\n\nrole|role`
+        || forkTexts.join() !== "/compact,first,second") {
+        throw new Error(`Claude mid-turn fork notice self-test failed: ${JSON.stringify([forkTexts, forkContexts])}`);
+      }
+      // Turn context stays out of the message, which subagents also receive, and
+      // reaches the main session whole and in order.
+      const longContext = `${"가".repeat(TURN_CONTEXT_PIECE - 1)}😀${"나".repeat(TURN_CONTEXT_PIECE)}`;
+      steerSession.turnContext = [];
+      await startPrompt({ ...send("/compact 설명"), handoffContext: longContext });
+      const plainSlash = steerSession.queue.values.at(-1).message.content[0].text;
+      finishTurn(steerSession, null);
+      const contextHook = async (input) =>
+        (await turnContextHook(steerSession.id, input)).hookSpecificOutput?.additionalContext ?? "";
+      const fromSubagent = await contextHook({ agent_id: "child" });
+      const pieces = [];
+      for (let i = 0; i < TURN_CONTEXT_HOOKS; i++) pieces.push(await contextHook({}));
+      if (plainSlash !== "\n/compact 설명" || fromSubagent || pieces.join("") !== longContext
+        || pieces.some((piece) => piece.length > TURN_CONTEXT_PIECE || /[\uD800-\uDBFF]$/.test(piece))) {
+        throw new Error(`Claude turn context self-test failed: ${JSON.stringify([plainSlash, fromSubagent, pieces.map((piece) => piece.length)])}`);
       }
     } finally {
       process.stdout.write = steerWrite;
