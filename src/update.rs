@@ -23,14 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Builder가 백그라운드 작업 결과를 기다리는 동안에는 한 줄로만 알리고, 결과가 나온 뒤 전체 답변을 한 번에 보여 줍니다.",
-    "Builder의 `Point`를 긴 답변마다 붙이지 않고, 결론이나 할 일을 다시 짚을 필요가 있을 때만 붙입니다. 길이를 셀 때 코드 블록은 뺍니다.",
+    "`/provider antigravity`로 Google Antigravity를 쓸 수 있습니다. `agy` CLI에 로그인해 두면 그 계정으로 연결되고, 파일 수정과 명령 실행 전에 승인을 묻습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "While Builder waits for background work, it posts a single line and gives the full answer once the result is in.",
-    "Builder no longer adds `Point` to every long answer, only when the conclusion or next step is worth repeating. Code blocks no longer count toward the length.",
+    "Use Google Antigravity with `/provider antigravity`. Once the `agy` CLI is signed in, it connects with that account and asks before editing files or running commands.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
