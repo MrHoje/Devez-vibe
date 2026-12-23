@@ -6,7 +6,7 @@
 공식 Codex `app-server`와 Claude Agent SDK를 사용하는 터미널 클라이언트입니다.
 
 Codex는 공식 `app-server`, Claude는 설치된 Claude Code와 Agent SDK가 인증·도구·스킬·
-프로젝트 지침을 담당하고, OpenCode는 `opencode acp`로 연결합니다. 이 프로젝트는 공통
+프로젝트 지침을 담당하고, OpenCode는 `opencode acp`, Antigravity는 `agy acp`로 연결합니다. 이 프로젝트는 공통
 화면과 입력 계층을 소유합니다.
 
 ## 설치
@@ -73,6 +73,9 @@ dvz version        # `dvz --version`과 동일
 OpenCode provider는 실행 중 `/provider opencode` 또는 `/connect`로 연결하며,
 API key 또는 OAuth로 인증합니다 (`opencode-go` 포함).
 
+Antigravity provider는 `agy` CLI(1.5.0 이상)를 설치하고 터미널에서 `agy login`으로 로그인한 뒤
+`/provider antigravity`로 연결합니다. 파일 수정과 명령 실행 전에 승인을 묻습니다.
+
 `dvz doctor`는 현재 실행 파일, 작업 폴더, 업데이트 전환 경로와 각 제공자의 실행 준비 상태를 점검합니다.
 
 ### Rex 서버 재시작 후 대화 이어가기
@@ -132,7 +135,7 @@ dvz update
 
 - 모델 카탈로그 기반 `/model` 선택과 `/effort`에서 서버가 지원하는 수준만 노출
 - `/model sol`, `/model terra`, `/model luna`, `/model spark` 등 짧은 별칭과 숫자키 선택
-- `/provider`로 Claude·Codex·OpenCode 전환, `/fast`로 fast 서비스 등급 전환
+- `/provider`로 Claude·Codex·OpenCode·Antigravity 전환, `/fast`로 fast 서비스 등급 전환
 - Claude provider에서 `/api`에서 API 키 변경과 API 키 호출 켜고 끄기 선택(`/api key KEY`, `/api on|off`도 가능)
 
 ### 스트리밍과 승인

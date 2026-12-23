@@ -42,6 +42,56 @@ fn explicit_skill_instruction(input: &[Value]) -> Option<String> {
     })
 }
 
+/// 같은 ACP 코드로 움직이는 CLI. 실행 방법과 설정 이름만 다르다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcpAgent {
+    OpenCode,
+    Antigravity,
+}
+
+impl AcpAgent {
+    pub fn of_model(model: &str) -> Option<Self> {
+        [Self::OpenCode, Self::Antigravity]
+            .into_iter()
+            .find(|agent| model.starts_with(agent.model_prefix()))
+    }
+
+    pub fn of_request(id: &Value) -> Option<Self> {
+        let backend = id.get("backend").and_then(Value::as_str)?;
+        [Self::OpenCode, Self::Antigravity]
+            .into_iter()
+            .find(|agent| agent.backend() == backend)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenCode => "OpenCode",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+
+    pub fn backend(self) -> &'static str {
+        match self {
+            Self::OpenCode => "opencode",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    fn model_prefix(self) -> &'static str {
+        match self {
+            Self::OpenCode => "opencode:",
+            Self::Antigravity => "antigravity:",
+        }
+    }
+
+    fn effort_option(self) -> &'static str {
+        match self {
+            Self::OpenCode => "effort",
+            Self::Antigravity => "thought_level",
+        }
+    }
+}
+
 type Outbound = Arc<StdMutex<Option<mpsc::UnboundedSender<Value>>>>;
 type InboundMap = Arc<StdMutex<HashMap<String, InboundRequest>>>;
 type DetachedMap = Arc<Mutex<HashMap<u64, DetachedTurn>>>;
@@ -55,6 +105,8 @@ type Notification = (String, Value);
 struct InboundRequest {
     id: Value,
     session_id: String,
+    /// 승인 요청이 제시한 선택지. 응답은 이 가운데 하나의 id로 해야 한다.
+    options: Value,
 }
 
 /// 백엔드가 죽지 않고 응답만 멈추면 요청이 영원히 매달려 스피너만 남는다.
@@ -224,7 +276,7 @@ impl SessionStreams {
         if self.message.is_none() {
             self.next_item += 1;
             let item = StreamItem {
-                id: format!("opencode-message-{}", self.next_item),
+                id: format!("{session_id}-message-{}", self.next_item),
                 source: message_id.map(ToOwned::to_owned),
                 text: String::new(),
             };
@@ -495,6 +547,7 @@ fn background_subagent_task_id(update: &Value) -> Option<&str> {
 
 #[derive(Clone)]
 pub struct OpenCodeClient {
+    agent: AcpAgent,
     outbound: Outbound,
     inbound: InboundMap,
     pending: PendingMap,
@@ -525,6 +578,7 @@ impl OpenCodeClient {
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        let label = self.agent.label();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (response_tx, response_rx) = oneshot::channel();
         let _request = PendingRequest::register(&self.pending, id, response_tx);
@@ -538,14 +592,14 @@ impl OpenCodeClient {
             Ok(Ok(Ok(result))) => Ok(result),
             Ok(Ok(Err(error))) => bail!("{method}: {error}"),
             Ok(Err(_)) => bail!(tr(
-                format!("{method}: OpenCode ACP 응답 채널이 종료되었습니다."),
-                format!("{method}: the OpenCode ACP response channel closed."),
+                format!("{method}: {label} ACP 응답 채널이 종료되었습니다."),
+                format!("{method}: the {label} ACP response channel closed."),
             )),
             Err(_) => {
                 let minutes = REQUEST_TIMEOUT.as_secs() / 60;
                 bail!(tr(
-                    format!("{method}: OpenCode가 {minutes}분 동안 응답하지 않아 요청을 중단했습니다."),
-                    format!("{method}: stopped the request because OpenCode didn't answer for {minutes} minutes."),
+                    format!("{method}: {label}가 {minutes}분 동안 응답하지 않아 요청을 중단했습니다."),
+                    format!("{method}: stopped the request because {label} didn't answer for {minutes} minutes."),
                 ))
             }
         }
@@ -569,7 +623,8 @@ impl OpenCodeClient {
                 }
                 _ => {
                     let turn_id = format!(
-                        "opencode-turn-{}",
+                        "{}-turn-{}",
+                        self.agent.backend(),
                         self.next_turn.fetch_add(1, Ordering::Relaxed)
                     );
                     active.active.insert(
@@ -632,16 +687,18 @@ impl OpenCodeClient {
     }
 
     pub fn respond(&self, id: Value, result: Value) -> Result<()> {
-        let result = if id.get("kind").and_then(Value::as_str) == Some("elicitation") {
-            result
-        } else {
-            permission_result(&result)
-        };
-        let id = open_code_request_id(&id)?;
-        self.inbound
+        let elicitation = id.get("kind").and_then(Value::as_str) == Some("elicitation");
+        let id = acp_request_id(&id)?;
+        let request = self
+            .inbound
             .lock()
             .expect("inbound mutex")
             .remove(&id.to_string());
+        let result = if elicitation {
+            result
+        } else {
+            permission_result(&result, request.as_ref().map(|request| &request.options))
+        };
         self.send(json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -650,7 +707,7 @@ impl OpenCodeClient {
     }
 
     pub fn respond_error(&self, id: Value, code: i64, message: &str) -> Result<()> {
-        let id = open_code_request_id(&id)?;
+        let id = acp_request_id(&id)?;
         self.inbound
             .lock()
             .expect("inbound mutex")
@@ -668,15 +725,22 @@ impl OpenCodeClient {
     }
 
     fn send(&self, message: Value) -> Result<()> {
+        let label = self.agent.label();
         self.outbound
             .lock()
             .expect("outbound mutex")
             .as_ref()
             .ok_or_else(|| {
-                anyhow!(tr("OpenCode ACP 연결이 이미 종료되었습니다.", "The OpenCode ACP connection has already closed."))
+                anyhow!(tr(
+                    format!("{label} ACP 연결이 이미 종료되었습니다."),
+                    format!("The {label} ACP connection has already closed."),
+                ))
             })?
             .send(message)
-            .map_err(|_| anyhow!(tr("OpenCode ACP에 메시지를 보낼 수 없습니다.", "Can't send a message to OpenCode ACP.")))
+            .map_err(|_| anyhow!(tr(
+                format!("{label} ACP에 메시지를 보낼 수 없습니다."),
+                format!("Can't send a message to {label} ACP."),
+            )))
     }
 }
 
@@ -1408,6 +1472,45 @@ impl OpenCodeServer {
                 .arg(cwd);
             Some(port)
         };
+        let provider_api = async {
+            Ok(match port {
+                Some(port) => (ProviderAuthServer::new(port)?, None, None),
+                None => {
+                    let (server, helper, job) = ProviderAuthServer::spawn_v2(&resolved, cwd).await?;
+                    (server, Some(helper), job)
+                }
+            })
+        };
+        Self::launch(AcpAgent::OpenCode, command, &resolved, provider_api).await
+    }
+
+    /// Antigravity CLI를 로그인된 그대로 띄운다. 자격 증명은 `agy`만 다루고
+    /// Devez Vibe는 읽거나 전달하지 않는다.
+    pub async fn spawn_antigravity(agy_path: &Path, cwd: &Path) -> Result<Self> {
+        let resolved = resolve_antigravity(agy_path);
+        let home = antigravity_home()?;
+        write_antigravity_settings(&home)?;
+        let mut command = command_for(&resolved);
+        crate::child_process::isolate_backend(&mut command);
+        command
+            .arg("acp")
+            .arg("--gemini-dir")
+            .arg(&home)
+            .current_dir(cwd);
+        // `agy`에는 모델·계정용 HTTP API가 없어 이 클라이언트는 자리만 채운다.
+        let provider_api = async { Ok((ProviderAuthServer::new(0)?, None, None)) };
+        Self::launch(AcpAgent::Antigravity, command, &resolved, provider_api).await
+    }
+
+    async fn launch(
+        agent: AcpAgent,
+        mut command: Command,
+        resolved: &Path,
+        provider_api: impl Future<
+            Output = Result<(ProviderAuthServer, Option<Child>, Option<crate::child_process::BackendJob>)>,
+        >,
+    ) -> Result<Self> {
+        let label = agent.label();
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1415,20 +1518,20 @@ impl OpenCodeServer {
         let mut child = command.spawn().with_context(|| {
             let resolved = resolved.display();
             tr(
-                format!("OpenCode ACP를 시작하지 못했습니다: {resolved}"),
-                format!("Couldn't start OpenCode ACP: {resolved}"),
+                format!("{label} ACP를 시작하지 못했습니다: {resolved}"),
+                format!("Couldn't start {label} ACP: {resolved}"),
             )
         })?;
         let job = crate::child_process::adopt_backend(&child);
-        let stdin = child.stdin.take().context(tr("OpenCode ACP stdin 연결 실패", "OpenCode ACP stdin connection failed"))?;
+        let stdin = child.stdin.take().with_context(|| tr(format!("{label} ACP stdin 연결 실패"), format!("{label} ACP stdin connection failed")))?;
         let stdout = child
             .stdout
             .take()
-            .context(tr("OpenCode ACP stdout 연결 실패", "OpenCode ACP stdout connection failed"))?;
+            .with_context(|| tr(format!("{label} ACP stdout 연결 실패"), format!("{label} ACP stdout connection failed")))?;
         let stderr = child
             .stderr
             .take()
-            .context(tr("OpenCode ACP stderr 연결 실패", "OpenCode ACP stderr connection failed"))?;
+            .with_context(|| tr(format!("{label} ACP stderr 연결 실패"), format!("{label} ACP stderr connection failed")))?;
 
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Value>();
         let outbound = Arc::new(StdMutex::new(Some(outbound_tx)));
@@ -1440,13 +1543,7 @@ impl OpenCodeServer {
         let loading: LoadingMap = Arc::new(Mutex::new(HashMap::new()));
         let tools: ToolMap = Arc::new(Mutex::new(HashMap::new()));
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
-        let (provider_auth, helper, helper_job) = match port {
-            Some(port) => (ProviderAuthServer::new(port)?, None, None),
-            None => {
-                let (server, helper, job) = ProviderAuthServer::spawn_v2(&resolved, cwd).await?;
-                (server, Some(helper), job)
-            }
-        };
+        let (provider_auth, helper, helper_job) = provider_api.await?;
 
         let writer_task = tokio::spawn(async move {
             let mut stdin = stdin;
@@ -1502,8 +1599,8 @@ impl OpenCodeServer {
                             }
                             Err(error) => {
                                 let _ = reader_events.send(ServerEvent::ProtocolWarning(tr(
-                                    format!("OpenCode ACP JSON 해석 실패: {error}"),
-                                    format!("Couldn't parse OpenCode ACP JSON: {error}"),
+                                    format!("{label} ACP JSON 해석 실패: {error}"),
+                                    format!("Couldn't parse {label} ACP JSON: {error}"),
                                 )));
                             }
                         }
@@ -1512,15 +1609,19 @@ impl OpenCodeServer {
                     Ok(None) => break,
                     Err(error) => {
                         let _ = reader_events.send(ServerEvent::ProtocolWarning(tr(
-                            format!("OpenCode ACP 출력 읽기 실패: {error}"),
-                            format!("Couldn't read OpenCode ACP output: {error}"),
+                            format!("{label} ACP 출력 읽기 실패: {error}"),
+                            format!("Couldn't read {label} ACP output: {error}"),
                         )));
                         break;
                     }
                 }
             }
+            let closed = tr(
+                format!("{label} ACP 연결이 종료되었습니다."),
+                format!("The {label} ACP connection closed."),
+            );
             for (_, sender) in reader_pending.lock().expect("pending mutex").drain() {
-                let _ = sender.send(Err(tr("OpenCode ACP 연결이 종료되었습니다.", "The OpenCode ACP connection closed.").to_owned()));
+                let _ = sender.send(Err(closed.clone()));
             }
             cancel_inbound_requests(&reader_inbound, &reader_outbound, &reader_events, None);
             // 연결이 죽으면 응답을 기다리던 턴을 닫아 스피너가 영원히 남지
@@ -1534,7 +1635,7 @@ impl OpenCodeServer {
                         "threadId": turn.session_id,
                         "turn": {
                             "id": turn.turn_id,
-                            "error": { "message": tr("OpenCode ACP 연결이 종료되었습니다.", "The OpenCode ACP connection closed.") }
+                            "error": { "message": closed }
                         }
                     }),
                 });
@@ -1550,7 +1651,7 @@ impl OpenCodeServer {
             for (method, params) in cleared {
                 notify(&reader_events, &method, params);
             }
-            let _ = reader_events.send(ServerEvent::Closed(tr("OpenCode ACP 연결이 종료되었습니다.", "The OpenCode ACP connection closed.").to_owned()));
+            let _ = reader_events.send(ServerEvent::Closed(closed));
         });
 
         let stderr_events = event_tx.clone();
@@ -1606,6 +1707,7 @@ impl OpenCodeServer {
         });
 
         let client = OpenCodeClient {
+            agent,
             outbound,
             inbound,
             pending,
@@ -1691,7 +1793,15 @@ impl OpenCodeServer {
         let session_id = response
             .get("sessionId")
             .and_then(Value::as_str)
-            .context(tr("OpenCode 모델 조회 세션에 id가 없습니다.", "The OpenCode model lookup session has no id."))?;
+            .context(tr("모델 조회 세션에 id가 없습니다.", "The model lookup session has no id."))?;
+        if self.client.agent == AcpAgent::Antigravity {
+            let models = antigravity_models(&response);
+            let _ = self
+                .client
+                .request("session/close", json!({ "sessionId": session_id }))
+                .await;
+            return Ok(json!({ "data": models, "nextCursor": null }));
+        }
         let provider_catalog = self
             .provider_auth
             .model_catalog()
@@ -1783,13 +1893,13 @@ impl OpenCodeServer {
         let session_id = response
             .get("sessionId")
             .and_then(Value::as_str)
-            .context(tr("OpenCode 새 세션에 id가 없습니다.", "The new OpenCode session has no id."))?;
+            .context(tr("새 세션에 id가 없습니다.", "The new session has no id."))?;
         let model = strip_model_prefix(model);
         self.set_model(session_id, model, effort).await?;
         Ok(thread_response(
             session_id,
             cwd,
-            &format!("opencode:{model}"),
+            &format!("{}{model}", self.client.agent.model_prefix()),
             effort.unwrap_or("default"),
         ))
     }
@@ -1820,12 +1930,17 @@ impl OpenCodeServer {
             .remove(session_id)
             .unwrap_or_default();
         let response = result?;
-        let turns = history_turns(session_id, &loaded.chunks, loaded.plan.as_deref());
-        let model = current_model(&response)
-            .map(|model| format!("opencode:{model}"))
-            .unwrap_or_else(|| "opencode:unknown/unknown".to_owned());
-        let effort = current_config_option(&response, "effort").unwrap_or("default");
-        let mut value = thread_response(session_id, cwd, &model, effort);
+        let mut turns = history_turns(session_id, &loaded.chunks, loaded.plan.as_deref());
+        for item in turns.iter_mut().filter_map(|turn| turn["items"].as_array_mut()).flatten() {
+            if let Some(provider) = item.get_mut("provider") {
+                *provider = json!(self.client.agent.label());
+            }
+        }
+        let agent = self.client.agent;
+        let model = current_model(&response).unwrap_or("unknown/unknown");
+        let model = format!("{}{model}", agent.model_prefix());
+        let effort = session_effort(&response, agent);
+        let mut value = thread_response(session_id, cwd, &model, &effort);
         value["thread"]["turns"] = Value::Array(turns.clone());
         if let Some(token_usage) = loaded.token_usage {
             value["tokenUsage"] = token_usage;
@@ -1905,11 +2020,11 @@ impl OpenCodeServer {
         let forked = response
             .get("sessionId")
             .and_then(Value::as_str)
-            .context(tr("OpenCode 분기 세션에 id가 없습니다.", "The forked OpenCode session has no id."))?
+            .context(tr("분기 세션에 id가 없습니다.", "The forked session has no id."))?
             .to_owned();
         // A fork starts on the workspace defaults, so the parent's own selection
         // has to be written onto the new session before it answers anything.
-        if let Some(model) = model.filter(|model| is_open_code_model(model)) {
+        if let Some(model) = model.filter(|model| AcpAgent::of_model(model) == Some(self.client.agent)) {
             self.set_model(&forked, model, effort).await?;
             return Ok(thread_response(
                 &forked,
@@ -1918,11 +2033,11 @@ impl OpenCodeServer {
                 effort.unwrap_or("default"),
             ));
         }
-        let model = current_model(&response)
-            .map(|model| format!("opencode:{model}"))
-            .unwrap_or_else(|| "opencode:unknown/unknown".to_owned());
-        let effort = current_config_option(&response, "effort").unwrap_or("default");
-        Ok(thread_response(&forked, cwd, &model, effort))
+        let agent = self.client.agent;
+        let model = current_model(&response).unwrap_or("unknown/unknown");
+        let model = format!("{}{model}", agent.model_prefix());
+        let effort = session_effort(&response, agent);
+        Ok(thread_response(&forked, cwd, &model, &effort))
     }
 
     pub async fn start_prompt(&self, session_id: &str, text: &str) -> Result<String> {
@@ -2021,7 +2136,7 @@ impl OpenCodeServer {
                     "session/set_config_option",
                     json!({
                         "sessionId": session_id,
-                        "configId": "effort",
+                        "configId": self.client.agent.effort_option(),
                         "value": effort
                     }),
                 )
@@ -2044,7 +2159,11 @@ impl OpenCodeServer {
     }
 
     pub async fn next_event(&mut self) -> Option<ServerEvent> {
-        self.events.recv().await
+        let mut event = self.events.recv().await?;
+        if self.client.agent != AcpAgent::OpenCode {
+            relabel_event(&mut event, self.client.agent);
+        }
+        Some(event)
     }
 
     pub async fn shutdown(mut self) {
@@ -2289,6 +2408,7 @@ async fn route_message(
             InboundRequest {
                 id: wrapped.clone(),
                 session_id: session_id.to_owned(),
+                options: message.pointer("/params/options").cloned().unwrap_or_default(),
             },
         );
         let _ = events.send(ServerEvent::Request {
@@ -2689,6 +2809,7 @@ fn tool_item(update: &Value, completed: bool) -> Value {
         let command = input
             .get("command")
             .or_else(|| input.get("cmd"))
+            .or_else(|| input.get("CommandLine"))
             .and_then(Value::as_str)
             .unwrap_or(title);
         return json!({
@@ -2833,6 +2954,7 @@ fn tool_exit_code(update: &Value) -> Option<i64> {
     update
         .pointer("/rawOutput/metadata/exit")
         .or_else(|| update.pointer("/rawOutput/metadata/exitCode"))
+        .or_else(|| update.pointer("/rawOutput/exit_code"))
         .and_then(Value::as_i64)
 }
 
@@ -2853,7 +2975,7 @@ fn tool_diffs(update: &Value) -> Vec<Value> {
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             json!({
-                "path": item.get("path").cloned().unwrap_or_else(|| json!("unknown")),
+                "path": item.get("path").and_then(Value::as_str).map_or("unknown", native_path),
                 "kind": { "type": if old.is_empty() { "add" } else { "update" } },
                 "diff": simple_diff(old, new)
             })
@@ -2880,10 +3002,11 @@ fn permission_request_params(params: Value) -> (String, Value) {
         _ => "item/permissions/requestApproval",
     }
     .to_owned();
-    let request = match kind {
+    let mut request = match kind {
         "execute" => json!({
             "command": raw.get("command")
                 .or_else(|| raw.get("cmd"))
+                .or_else(|| raw.get("CommandLine"))
                 .cloned()
                 .unwrap_or_else(|| tool.get("title").cloned().unwrap_or(Value::Null)),
             "cwd": raw.get("cwd").or_else(|| raw.get("workdir")).cloned(),
@@ -2903,40 +3026,65 @@ fn permission_request_params(params: Value) -> (String, Value) {
             }
         }),
     };
+    // Antigravity에는 "세션 동안 허용"이 없다. 고를 수 있게 두면 한 번만 허용된다.
+    let options = params.get("options").and_then(Value::as_array);
+    if options.is_some_and(|options| !options.iter().any(|option| option["kind"] == "allow_always")) {
+        request["suppressAlwaysAllowRule"] = json!(true);
+        request["availableDecisions"] = json!(["accept", "decline"]);
+    }
     (method, request)
 }
 
-fn permission_result(result: &Value) -> Value {
-    match result.get("decision").and_then(Value::as_str) {
-        Some("accept") => json!({ "outcome": { "outcome": "selected", "optionId": "once" } }),
-        Some("acceptForSession") => {
-            json!({ "outcome": { "outcome": "selected", "optionId": "always" } })
-        }
-        _ if result.get("scope").and_then(Value::as_str) == Some("session") => {
-            json!({ "outcome": { "outcome": "selected", "optionId": "always" } })
-        }
+fn permission_result(result: &Value, options: Option<&Value>) -> Value {
+    let (kind, fallback) = match result.get("decision").and_then(Value::as_str) {
+        Some("accept") => ("allow_once", "once"),
+        Some("acceptForSession") => ("allow_always", "always"),
+        _ if result.get("scope").and_then(Value::as_str) == Some("session") => ("allow_always", "always"),
         _ if result
             .get("permissions")
             .and_then(Value::as_object)
             .is_some_and(|permissions| !permissions.is_empty()) =>
         {
-            json!({ "outcome": { "outcome": "selected", "optionId": "once" } })
+            ("allow_once", "once")
         }
-        _ => json!({ "outcome": { "outcome": "selected", "optionId": "reject" } }),
-    }
+        _ => ("reject_once", "reject"),
+    };
+    let option = options
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|option| option["kind"] == kind)
+        .and_then(|option| option["optionId"].as_str())
+        .unwrap_or(fallback);
+    json!({ "outcome": { "outcome": "selected", "optionId": option } })
 }
 
-fn open_code_request_id(id: &Value) -> Result<Value> {
-    id.get("backend")
-        .and_then(Value::as_str)
-        .filter(|backend| *backend == "opencode")
+fn acp_request_id(id: &Value) -> Result<Value> {
+    AcpAgent::of_request(id)
         .and_then(|_| id.get("id"))
         .cloned()
-        .context(tr("OpenCode 요청 id가 올바르지 않습니다.", "The OpenCode request id is invalid."))
+        .context(tr("ACP 요청 id가 올바르지 않습니다.", "The ACP request id is invalid."))
 }
 
-pub fn is_open_code_request_id(id: &Value) -> bool {
-    id.get("backend").and_then(Value::as_str) == Some("opencode")
+/// 이 모듈은 이벤트를 OpenCode 이름으로 만든다. 다른 CLI의 것은 내보내기 전에
+/// 이름과 요청 표식을 바꿔, 화면 표기와 승인 응답이 제 서버로 간다.
+fn relabel_event(event: &mut ServerEvent, agent: AcpAgent) {
+    let params = match event {
+        ServerEvent::Request { id, params, .. } => {
+            id["backend"] = json!(agent.backend());
+            params
+        }
+        ServerEvent::Notification { params, .. } => params,
+        _ => return,
+    };
+    if let Some(backend) = params.pointer_mut("/requestId/backend") {
+        *backend = json!(agent.backend());
+    }
+    for path in ["/provider", "/serverName", "/item/provider"] {
+        if let Some(name) = params.pointer_mut(path) {
+            *name = json!(agent.label());
+        }
+    }
 }
 
 fn notify(events: &mpsc::UnboundedSender<ServerEvent>, method: &str, params: Value) {
@@ -2985,6 +3133,23 @@ fn current_config_option<'a>(response: &'a Value, id: &str) -> Option<&'a str> {
         .find(|option| option.get("id").and_then(Value::as_str) == Some(id))?
         .get("currentValue")?
         .as_str()
+}
+
+/// `agy`는 불러온 대화가 쓰던 추론 수준 대신 자기 기본값인 `high`를 알려 준다.
+/// 그대로 받으면 재개할 때마다 비싸지므로 새 대화처럼 가장 낮은 수준에서 시작한다.
+fn session_effort(response: &Value, agent: AcpAgent) -> String {
+    let option = agent.effort_option();
+    let lowest = (agent == AcpAgent::Antigravity)
+        .then(|| config_option_values(response, option).into_iter().min_by_key(|effort| effort_rank(effort)))
+        .flatten();
+    lowest.unwrap_or_else(|| current_config_option(response, option).unwrap_or("default").to_owned())
+}
+
+/// `agy`는 Windows 경로를 `/C:/…`로 보낸다.
+fn native_path(path: &str) -> &str {
+    path.strip_prefix('/')
+        .filter(|path| path.as_bytes().get(1) == Some(&b':'))
+        .unwrap_or(path)
 }
 
 fn config_option_values(response: &Value, id: &str) -> Vec<String> {
@@ -3095,14 +3260,19 @@ fn record_history_chunk(chunks: &mut Vec<HistoryChunk>, update: &Value) {
         return;
     }
     let text = text.unwrap_or_default();
+    let message_id = update.get("messageId").and_then(Value::as_str);
     if user
         && ["<devez-vibe-rules>", "<devez-vibe-explicit-skills>"]
             .iter()
             .any(|tag| text.trim_start().starts_with(tag))
     {
+        // 메시지 id를 주지 않는 CLI에서는 이 블록만이 새 질문의 시작을 알려 준다.
+        // 답 없이 끝난 앞 질문에 다음 질문이 이어 붙지 않게 여기서 끊는다.
+        if message_id.is_none() && chunks.last().is_some_and(|last| last.user && !last.text.is_empty()) {
+            chunks.push(HistoryChunk { user, message_id: None, text: String::new(), attachments: Vec::new() });
+        }
         return;
     }
-    let message_id = update.get("messageId").and_then(Value::as_str);
     if let Some(last) = chunks.last_mut()
         && last.user == user
         && (message_id.is_none() || last.message_id.as_deref() == message_id)
@@ -3192,11 +3362,110 @@ fn thread_response(session_id: &str, cwd: &Path, model: &str, effort: &str) -> V
 }
 
 fn strip_model_prefix(model: &str) -> &str {
-    model.strip_prefix("opencode:").unwrap_or(model)
+    AcpAgent::of_model(model).map_or(model, |agent| &model[agent.model_prefix().len()..])
 }
 
 pub fn is_open_code_model(model: &str) -> bool {
-    model.starts_with("opencode:")
+    AcpAgent::of_model(model) == Some(AcpAgent::OpenCode)
+}
+
+/// `gemini-helium`처럼 계열마다 한 행을 만들고, `gemini-helium-low`에서 추론
+/// 수준을 모은다. 첫 추론 수준이 기본값이므로 가장 가벼운 설정으로 시작한다.
+fn antigravity_models(response: &Value) -> Vec<Value> {
+    let variants = response
+        .pointer("/models/availableModels")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|model| model.get("modelId")?.as_str())
+        .collect::<Vec<_>>();
+    model_options(response)
+        .into_iter()
+        .map(|(family, name)| {
+            let mut efforts = variants
+                .iter()
+                .filter_map(|id| id.strip_prefix(family.as_str())?.strip_prefix('-'))
+                .filter(|effort| EFFORT_ORDER.contains(effort))
+                .collect::<Vec<_>>();
+            efforts.sort_by_key(|effort| effort_rank(effort));
+            let id = format!("{}{family}", AcpAgent::Antigravity.model_prefix());
+            json!({
+                "id": id,
+                "model": id,
+                "displayName": name,
+                "defaultReasoningEffort": efforts.first().copied().unwrap_or("default"),
+                "supportedReasoningEfforts": efforts
+                    .iter()
+                    .map(|effort| json!({ "reasoningEffort": effort }))
+                    .collect::<Vec<_>>(),
+                "isDefault": false
+            })
+        })
+        .collect()
+}
+
+/// 설치 프로그램이 PATH를 바꾸지 않는 Windows에서는 설치 폴더도 찾아본다.
+fn resolve_antigravity(agy_path: &Path) -> PathBuf {
+    let resolved = resolve_command(agy_path);
+    if resolved.is_file() {
+        return resolved;
+    }
+    env::var_os("LOCALAPPDATA")
+        .map(|root| PathBuf::from(root).join("agy").join("bin").join("agy.exe"))
+        .filter(|path| path.is_file())
+        .unwrap_or(resolved)
+}
+
+/// 사용자의 `~/.gemini`를 바꾸지 않고 승인 규칙을 걸 수 있는 전용 설정 폴더.
+/// 로그인은 OS 자격 증명 저장소에 있어 폴더가 달라도 그대로 쓴다.
+fn antigravity_home() -> Result<PathBuf> {
+    if let Some(root) = env::var_os("LOCALAPPDATA") {
+        return Ok(PathBuf::from(root).join("DevezVibe").join("antigravity"));
+    }
+    env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".config").join("devez-vibe").join("antigravity"))
+        .context(tr("Antigravity 설정 폴더를 찾을 수 없습니다.", "Can't find the Antigravity settings folder."))
+}
+
+/// 기본값에서는 작업 폴더 안의 파일 수정을 묻지 않는다. 이 규칙이 없으면 승인
+/// 없이 파일이 바뀌므로, 확인하지 못하면 실행하지 않는다.
+fn write_antigravity_settings(home: &Path) -> Result<()> {
+    let path = home.join("antigravity-cli").join("settings.json");
+    let current = match fs::read(&path) {
+        Ok(data) => serde_json::from_slice::<Value>(&data).unwrap_or_default(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
+        Err(error) => return Err(error).with_context(|| path.display().to_string()),
+    };
+    let guarded = with_antigravity_guards(current.clone());
+    if guarded == current {
+        return Ok(());
+    }
+    fs::create_dir_all(path.parent().expect("settings folder"))?;
+    // 동시에 뜨는 다른 `agy`가 쓰다 만 파일을 읽으면 규칙 없이 시작한다.
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&temp, serde_json::to_vec_pretty(&guarded)?)?;
+    fs::rename(&temp, &path).with_context(|| path.display().to_string())
+}
+
+fn with_antigravity_guards(mut settings: Value) -> Value {
+    const ASK_BEFORE_WRITING: &str = "write_file(*)";
+    if !settings.is_object() {
+        settings = json!({});
+    }
+    // 빈 값이 Default 모드다. 정하지 않으면 묻지 않는 Auto로 시작할 수 있다.
+    settings["agentMode"] = json!("");
+    if !settings["permissions"].is_object() {
+        settings["permissions"] = json!({});
+    }
+    let ask = &mut settings["permissions"]["ask"];
+    if !ask.is_array() {
+        *ask = json!([]);
+    }
+    let rules = ask.as_array_mut().expect("ask rules");
+    if !rules.iter().any(|rule| rule == ASK_BEFORE_WRITING) {
+        rules.push(json!(ASK_BEFORE_WRITING));
+    }
+    settings
 }
 
 pub fn has_connected_provider() -> bool {
@@ -3251,7 +3520,7 @@ fn format_rpc_error(error: &Value) -> String {
     let message = error
         .get("message")
         .and_then(Value::as_str)
-        .unwrap_or(tr("알 수 없는 OpenCode ACP 오류", "Unknown OpenCode ACP error"));
+        .unwrap_or(tr("알 수 없는 ACP 오류", "Unknown ACP error"));
     match error.get("code").and_then(Value::as_i64) {
         Some(code) => format!("{message} ({code})"),
         None => message.to_owned(),
@@ -3324,6 +3593,7 @@ mod tests {
         let (events, requests) = mpsc::unbounded_channel();
         (
             OpenCodeClient {
+                agent: AcpAgent::OpenCode,
                 outbound: Arc::new(StdMutex::new(Some(outbound))),
                 inbound: Arc::default(),
                 pending: Arc::default(),
@@ -3548,6 +3818,7 @@ mod tests {
         let (outbound, mut replies) = mpsc::unbounded_channel();
         let (events, mut requests) = mpsc::unbounded_channel();
         let client = OpenCodeClient {
+            agent: AcpAgent::OpenCode,
             outbound: Arc::new(StdMutex::new(Some(outbound))),
             inbound: Arc::default(),
             pending: Arc::default(),
@@ -3642,6 +3913,7 @@ mod tests {
         let (outbound, mut replies) = mpsc::unbounded_channel();
         let (events, mut requests) = mpsc::unbounded_channel();
         let client = OpenCodeClient {
+            agent: AcpAgent::OpenCode,
             outbound: Arc::new(StdMutex::new(Some(outbound))),
             inbound: Arc::default(),
             pending: Arc::default(),
@@ -3825,6 +4097,7 @@ mod tests {
     async fn completed_turn_status_is_bounded_and_never_marks_a_new_prompt_idle() {
         let (outbound, mut requests) = mpsc::unbounded_channel();
         let client = OpenCodeClient {
+            agent: AcpAgent::OpenCode,
             outbound: Arc::new(StdMutex::new(Some(outbound))),
             inbound: Arc::default(),
             pending: Arc::default(),
@@ -3997,6 +4270,7 @@ mod tests {
     async fn a_silent_backend_ends_the_request_instead_of_hanging() {
         let (outbound, _inbox) = mpsc::unbounded_channel();
         let client = OpenCodeClient {
+            agent: AcpAgent::OpenCode,
             outbound: Arc::new(StdMutex::new(Some(outbound))),
             inbound: Arc::default(),
             pending: Arc::default(),
@@ -4601,6 +4875,7 @@ mod tests {
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Value>();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<ServerEvent>();
         let client = OpenCodeClient {
+            agent: AcpAgent::OpenCode,
             outbound: Arc::new(StdMutex::new(Some(outbound_tx))),
             inbound: Arc::default(),
             pending: Arc::default(),
@@ -4737,6 +5012,7 @@ mod tests {
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Value>();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<ServerEvent>();
         let client = OpenCodeClient {
+            agent: AcpAgent::OpenCode,
             outbound: Arc::new(StdMutex::new(Some(outbound_tx))),
             inbound: Arc::default(),
             pending: Arc::default(),
@@ -5588,16 +5864,112 @@ mod tests {
     #[test]
     fn permission_decisions_map_to_acp_options() {
         assert_eq!(
-            permission_result(&json!({ "decision": "acceptForSession" }))
+            permission_result(&json!({ "decision": "acceptForSession" }), None)
                 .pointer("/outcome/optionId")
                 .and_then(Value::as_str),
             Some("always")
         );
         assert_eq!(
-            permission_result(&json!({ "permissions": { "opencode": {} }, "scope": "turn" }))
+            permission_result(&json!({ "permissions": { "opencode": {} }, "scope": "turn" }), None)
                 .pointer("/outcome/optionId")
                 .and_then(Value::as_str),
             Some("once")
         );
+    }
+
+    #[test]
+    fn antigravity_answers_with_the_offered_options_and_hides_session_approval() {
+        let options = json!([
+            { "kind": "allow_once", "optionId": "allow" },
+            { "kind": "reject_once", "optionId": "deny" }
+        ]);
+        let option = |result: Value| permission_result(&result, Some(&options))["outcome"]["optionId"].clone();
+        assert_eq!(option(json!({ "decision": "accept" })), "allow");
+        assert_eq!(option(json!({ "decision": "decline" })), "deny");
+        assert_eq!(option(json!({ "permissions": {} })), "deny");
+
+        let (method, request) = permission_request_params(json!({
+            "toolCall": { "kind": "execute", "rawInput": { "CommandLine": "echo hi" } },
+            "options": options
+        }));
+        assert_eq!(method, "item/commandExecution/requestApproval");
+        assert_eq!(request["command"], "echo hi");
+        assert_eq!(request["availableDecisions"], json!(["accept", "decline"]));
+        let (_, open_code) = permission_request_params(json!({
+            "toolCall": { "kind": "execute" }, "options": [{ "kind": "allow_always", "optionId": "always" }]
+        }));
+        assert!(open_code.get("availableDecisions").is_none());
+    }
+
+    #[test]
+    fn antigravity_models_start_at_the_lowest_effort() {
+        let models = antigravity_models(&json!({
+            "models": { "availableModels": [
+                { "modelId": "gemini-helium-high" }, { "modelId": "gemini-helium-low" },
+                { "modelId": "gemini-helium-medium" }, { "modelId": "gemini-4-hydrogen-low" }
+            ] },
+            "configOptions": [{ "id": "model", "options": [
+                { "value": "gemini-helium", "name": "Gemini Helium" },
+                { "value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen" }
+            ] }]
+        }));
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0]["model"], "antigravity:gemini-helium");
+        assert_eq!(models[0]["defaultReasoningEffort"], "low");
+        assert_eq!(
+            models[0]["supportedReasoningEfforts"],
+            json!([{ "reasoningEffort": "low" }, { "reasoningEffort": "medium" }, { "reasoningEffort": "high" }])
+        );
+    }
+
+    #[test]
+    fn a_resumed_antigravity_session_ignores_the_costlier_default_effort() {
+        let response = |id: &str| json!({ "configOptions": [{ "id": id, "currentValue": "high", "options": [
+            { "value": "medium" }, { "value": "low" }, { "value": "high" }
+        ] }] });
+        assert_eq!(session_effort(&response("thought_level"), AcpAgent::Antigravity), "low");
+        assert_eq!(session_effort(&response("effort"), AcpAgent::OpenCode), "high");
+        assert_eq!(native_path("/C:/repo/a.txt"), "C:/repo/a.txt");
+        assert_eq!(native_path("/home/a.txt"), "/home/a.txt");
+    }
+
+    #[test]
+    fn antigravity_settings_always_ask_before_writing_and_keep_the_rest() {
+        let guarded = with_antigravity_guards(json!({
+            "agentMode": "auto", "theme": "dark", "permissions": { "ask": ["command(rm)"], "deny": ["command(format)"] }
+        }));
+        assert_eq!(guarded, json!({
+            "agentMode": "", "theme": "dark",
+            "permissions": { "ask": ["command(rm)", "write_file(*)"], "deny": ["command(format)"] }
+        }));
+        assert_eq!(with_antigravity_guards(guarded.clone()), guarded);
+        assert_eq!(with_antigravity_guards(Value::Null)["permissions"]["ask"], json!(["write_file(*)"]));
+    }
+
+    #[test]
+    fn antigravity_events_carry_their_own_name_and_request_mark() {
+        let mut request = ServerEvent::Request {
+            id: json!({ "backend": "opencode", "id": "1" }),
+            method: "item/fileChange/requestApproval".to_owned(),
+            params: json!({ "serverName": "OpenCode" }),
+        };
+        relabel_event(&mut request, AcpAgent::Antigravity);
+        let ServerEvent::Request { id, params, .. } = request else { unreachable!() };
+        assert_eq!(AcpAgent::of_request(&id), Some(AcpAgent::Antigravity));
+        assert_eq!(acp_request_id(&id).unwrap(), "1");
+        assert_eq!(params["serverName"], "Antigravity");
+    }
+
+    #[test]
+    fn an_unanswered_prompt_stays_apart_from_the_next_one_on_replay() {
+        let mut chunks = Vec::new();
+        for text in ["<devez-vibe-rules>\n규칙\n</devez-vibe-rules>", "거절한 요청", "<devez-vibe-rules>\n규칙\n</devez-vibe-rules>", "다시 요청"] {
+            record_history_chunk(&mut chunks, &json!({
+                "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": text }
+            }));
+        }
+        let turns = history_turns("s", &chunks, None);
+        let texts = turns.iter().map(|turn| turn["items"][0]["content"][0]["text"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(texts, ["거절한 요청", "다시 요청"]);
     }
 }

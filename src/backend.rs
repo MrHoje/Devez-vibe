@@ -21,7 +21,7 @@ use crate::{
         raw_thread_id, visible_thread_id,
     },
     language::tr,
-    open_code::{OpenCodeServer, is_open_code_model, is_open_code_request_id},
+    open_code::{AcpAgent, OpenCodeServer, is_open_code_model},
     state::ModelProvider,
 };
 
@@ -47,6 +47,8 @@ enum RuntimeKind {
     Codex,
     OpenCode,
     Claude,
+    /// 공유 기록 파일에는 남기지 않는다. [`stored_route`] 참고.
+    Antigravity,
 }
 
 impl RuntimeKind {
@@ -55,9 +57,27 @@ impl RuntimeKind {
             Self::Codex => "Codex",
             Self::OpenCode => "OpenCode",
             Self::Claude => "Claude",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+
+    /// ACP로 움직이는 두 런타임은 요청 경로가 같다.
+    fn is_acp(self) -> bool {
+        matches!(self, Self::OpenCode | Self::Antigravity)
+    }
+}
+
+impl From<AcpAgent> for RuntimeKind {
+    fn from(agent: AcpAgent) -> Self {
+        match agent {
+            AcpAgent::OpenCode => Self::OpenCode,
+            AcpAgent::Antigravity => Self::Antigravity,
         }
     }
 }
+
+/// 공유 기록 없이도 `-r`이 Antigravity 대화를 알아보게 하는 접두사.
+const ANTIGRAVITY_THREAD: &str = "agy_";
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Route {
@@ -84,6 +104,10 @@ struct Route {
     open_code_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     open_code_effort: Option<String>,
+    #[serde(skip)]
+    antigravity_id: Option<String>,
+    #[serde(skip)]
+    antigravity_seen_through: u64,
     /// Monotonic-enough wall-clock stamp used when several dvz processes merge
     /// their route maps. Older route files deserialize this as zero.
     #[serde(default)]
@@ -122,6 +146,7 @@ impl Route {
             RuntimeKind::Codex => self.codex_seen_through,
             RuntimeKind::OpenCode => self.open_code_seen_through,
             RuntimeKind::Claude => self.claude_seen_through,
+            RuntimeKind::Antigravity => self.antigravity_seen_through,
         }
     }
 
@@ -130,8 +155,17 @@ impl Route {
             RuntimeKind::Codex => &mut self.codex_seen_through,
             RuntimeKind::OpenCode => &mut self.open_code_seen_through,
             RuntimeKind::Claude => &mut self.claude_seen_through,
+            RuntimeKind::Antigravity => &mut self.antigravity_seen_through,
         };
         *seen = (*seen).max(block_id);
+    }
+
+    fn acp_id(&self, kind: RuntimeKind) -> Option<&String> {
+        match kind {
+            RuntimeKind::OpenCode => self.open_code_id.as_ref(),
+            RuntimeKind::Antigravity => self.antigravity_id.as_ref(),
+            RuntimeKind::Codex | RuntimeKind::Claude => None,
+        }
     }
 }
 
@@ -148,6 +182,7 @@ pub struct BackendServer {
     picker_claude: JoinSet<Result<Value>>,
     codex_unavailable_reason: Option<String>,
     open_code: Option<OpenCodeServer>,
+    antigravity: Option<OpenCodeServer>,
     claude: ClaudeServer,
     codex_path: PathBuf,
     open_code_path: PathBuf,
@@ -246,6 +281,7 @@ impl BackendServer {
             picker_claude: JoinSet::new(),
             codex_unavailable_reason: None,
             open_code: None,
+            antigravity: None,
             claude,
             codex_path: codex_path.to_path_buf(),
             open_code_path: open_code_path.to_path_buf(),
@@ -361,7 +397,17 @@ impl BackendServer {
                         None => Ok(empty_list_response()),
                     }
                 },
-                async { self.open_code.as_ref()?.model_catalog(&self.cwd).await.ok() },
+                async {
+                    let mut models = Vec::new();
+                    for server in [&self.open_code, &self.antigravity].into_iter().flatten() {
+                        if let Ok(mut catalog) = server.model_catalog(&self.cwd).await
+                            && let Some(found) = catalog["data"].as_array_mut()
+                        {
+                            models.append(found);
+                        }
+                    }
+                    Some(json!({ "data": models }))
+                },
                 self.claude_model_catalog(),
             ).await,
             "thread/list" => Ok(self.finish_session_list(self.fetch_session_list(params).await?)),
@@ -375,32 +421,18 @@ impl BackendServer {
                         .await?;
                     self.register_claude_response(&mut response, cwd)?;
                     Ok(response)
-                } else if model.is_some_and(is_open_code_model) {
-                    let open_code = self.open_code()?;
+                } else if let Some(kind) = model.and_then(AcpAgent::of_model).map(RuntimeKind::from) {
                     let cwd = request_cwd(&params).unwrap_or_else(|| self.cwd.clone());
-                    let response = open_code
+                    let response = self
+                        .acp(kind)?
                         .start_session(
                             &cwd,
                             model.expect("checked"),
                             params.get("effort").and_then(Value::as_str),
                         )
                         .await?;
-                    let id = response
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .context(tr(
-                            "OpenCode thread/start 응답에 id가 없습니다.",
-                            "The OpenCode thread/start response has no id.",
-                        ))?;
-                    self.register_route(
-                        id,
-                        RuntimeKind::OpenCode,
-                        None,
-                        Some(id.to_owned()),
-                        None,
-                        cwd,
-                    );
-                    self.note_selection(id, model, params.get("effort").and_then(Value::as_str), None);
+                    let (id, response) = self.register_acp_response(kind, response, cwd)?;
+                    self.note_selection(&id, model, params.get("effort").and_then(Value::as_str), None);
                     Ok(response)
                 } else {
                     let response = self.codex()?.request(method, params).await?;
@@ -428,19 +460,19 @@ impl BackendServer {
                         .await?;
                     self.register_claude_response_as(&mut response, cwd, Some(&visible))?;
                     Ok(response)
-                } else if self.is_open_code_thread(&visible) {
-                    let open_code = self.open_code()?;
+                } else if let Some(kind) = Some(self.route_kind(&visible)).filter(|kind| kind.is_acp()) {
+                    let open_code = self.acp(kind)?;
                     let route = self.route(&visible);
                     let cwd = request_cwd(&params)
                         .or_else(|| route.as_ref().map(|route| route.cwd.clone()))
                         .unwrap_or_else(|| self.cwd.clone());
                     apply_remembered_open_code_selection(&mut params, route.as_ref());
-                    let backing = self.backing_id(&visible, RuntimeKind::OpenCode)?;
+                    let backing = self.backing_id(&visible, kind)?;
                     let mut response = open_code.resume_session(&cwd, &backing).await?;
                     let model = params
                         .get("model")
                         .and_then(Value::as_str)
-                        .filter(|model| is_open_code_model(model))
+                        .filter(|model| AcpAgent::of_model(model).map(RuntimeKind::from) == Some(kind))
                         .map(ToOwned::to_owned);
                     let effort = params
                         .get("effort")
@@ -457,14 +489,8 @@ impl BackendServer {
                         }
                     }
                     response["id"] = json!(visible);
-                    self.register_route(
-                        &visible,
-                        RuntimeKind::OpenCode,
-                        self.route(&visible).and_then(|route| route.codex_id),
-                        Some(backing),
-                        self.route(&visible).and_then(|route| route.claude_id),
-                        cwd,
-                    );
+                    response["thread"]["id"] = json!(visible);
+                    self.register_acp_route(&visible, kind, backing, cwd);
                     Ok(response)
                 } else {
                     let backing = self.backing_id(&visible, RuntimeKind::Codex)?;
@@ -483,18 +509,19 @@ impl BackendServer {
                 self.mixed_provider_history(&visible, &params).await
             }
             "thread/turns/list"
-                if self.route_kind(thread_id(&params)?) == RuntimeKind::OpenCode =>
+                if self.route_kind(thread_id(&params)?).is_acp() =>
             {
                 let visible = self.canonical_visible(thread_id(&params)?);
+                let kind = self.route_kind(&visible);
                 if let Some(page) = self.saved_history(&visible) {
                     return Ok(page);
                 }
                 // 사이드카가 없으면 session/load가 재생해 준 내역으로 채운다.
                 // opencode CLI에서 만든 세션도 이 경로로 복원된다.
                 let backing = self
-                    .backing_id(&visible, RuntimeKind::OpenCode)
+                    .backing_id(&visible, kind)
                     .unwrap_or_else(|_| visible.clone());
-                let page = match self.open_code() {
+                let page = match self.acp(kind) {
                     Ok(open_code) => open_code.history_page(&backing).await,
                     Err(_) => None,
                 };
@@ -599,10 +626,10 @@ impl BackendServer {
                                 &params,
                             )
                             .await
-                    } else if selected == RuntimeKind::OpenCode {
-                        let (backing, model) = self.ensure_open_code_route(&visible, &params).await?;
+                    } else if selected.is_acp() {
+                        let (backing, model) = self.ensure_acp_route(&visible, selected, &params).await?;
                         if let Some(model) = model {
-                            self.open_code()?
+                            self.acp(selected)?
                                 .set_model(
                                     &backing,
                                     &model,
@@ -616,7 +643,7 @@ impl BackendServer {
                             .map(Vec::as_slice)
                             .unwrap_or_default();
                         let turn = self
-                            .open_code()?
+                            .acp(selected)?
                             .start_prompt_content(
                                 &backing,
                                 input,
@@ -650,14 +677,15 @@ impl BackendServer {
             }
             "turn/interrupt" => {
                 let visible = thread_id(&params)?;
-                if self.route_kind(visible) == RuntimeKind::Claude {
+                let kind = self.route_kind(visible);
+                if kind == RuntimeKind::Claude {
                     let backing = self.backing_id(visible, RuntimeKind::Claude)?;
                     self.claude
                         .request("session/interrupt", json!({ "sessionId": backing }))
                         .await
-                } else if self.route_kind(visible) == RuntimeKind::OpenCode {
-                    let backing = self.backing_id(visible, RuntimeKind::OpenCode)?;
-                    self.open_code()?.cancel(&backing)?;
+                } else if kind.is_acp() {
+                    let backing = self.backing_id(visible, kind)?;
+                    self.acp(kind)?.cancel(&backing)?;
                     Ok(json!({}))
                 } else {
                     params["threadId"] = json!(self.backing_id(visible, RuntimeKind::Codex)?);
@@ -707,38 +735,20 @@ impl BackendServer {
                         self.note_selection(&forked, model.as_deref(), effort.as_deref(), None);
                     }
                     Ok(response)
-                } else if self.route_kind(visible) == RuntimeKind::OpenCode {
-                    let route = self.route(visible);
-                    let backing = route
-                        .as_ref()
-                        .and_then(|route| route.open_code_id.as_deref())
-                        .unwrap_or(visible);
+                } else if let Some(kind) = Some(self.route_kind(visible)).filter(|kind| kind.is_acp()) {
+                    let backing = self.backing_id(visible, kind)?;
                     let model = params.get("model").and_then(Value::as_str);
                     let effort = params
                         .get("effort")
                         .and_then(Value::as_str)
                         .filter(|effort| !effort.is_empty());
                     let response = self
-                        .open_code()?
-                        .fork_session(&cwd, backing, model, effort)
+                        .acp(kind)?
+                        .fork_session(&cwd, &backing, model, effort)
                         .await?;
-                    let id = response
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .context(tr(
-                            "OpenCode thread/fork 응답에 id가 없습니다.",
-                            "The OpenCode thread/fork response has no id.",
-                        ))?;
-                    self.register_route(
-                        id,
-                        RuntimeKind::OpenCode,
-                        None,
-                        Some(id.to_owned()),
-                        None,
-                        cwd,
-                    );
+                    let (id, response) = self.register_acp_response(kind, response, cwd)?;
                     self.note_selection(
-                        id,
+                        &id,
                         response.get("model").and_then(Value::as_str),
                         response.get("reasoningEffort").and_then(Value::as_str),
                         None,
@@ -758,9 +768,9 @@ impl BackendServer {
                     self.claude
                         .request("session/compact", json!({ "sessionId": backing }))
                         .await
-                } else if self.route_kind(visible) == RuntimeKind::OpenCode {
-                    let backing = self.backing_id(visible, RuntimeKind::OpenCode)?;
-                    let turn = self.open_code()?.start_prompt(&backing, "/compact").await?;
+                } else if let Some(kind) = Some(self.route_kind(visible)).filter(|kind| kind.is_acp()) {
+                    let backing = self.backing_id(visible, kind)?;
+                    let turn = self.acp(kind)?.start_prompt(&backing, "/compact").await?;
                     Ok(json!({ "turn": { "id": turn } }))
                 } else {
                     params["threadId"] = json!(self.backing_id(visible, RuntimeKind::Codex)?);
@@ -778,6 +788,10 @@ impl BackendServer {
                     .context(tr("세션 이름을 입력하세요.", "Enter a session name."))?;
                 let visible = self.canonical_visible(thread_id(&params)?);
                 let active = self.route_kind(&visible);
+                anyhow::ensure!(active != RuntimeKind::Antigravity, tr(
+                    "Antigravity 대화는 이름을 바꿀 수 없습니다.",
+                    "Antigravity conversations can't be renamed.",
+                ));
                 let cwd = self
                     .route(&visible)
                     .map(|route| route.cwd)
@@ -883,7 +897,7 @@ impl BackendServer {
             "thread/settings/update" | "thread/unsubscribe"
                 if matches!(
                     self.route_kind(thread_id(&params)?),
-                    RuntimeKind::OpenCode | RuntimeKind::Claude
+                    RuntimeKind::OpenCode | RuntimeKind::Antigravity | RuntimeKind::Claude
                 ) =>
             {
                 Ok(json!({}))
@@ -975,6 +989,22 @@ impl BackendServer {
         }
     }
 
+    /// Antigravity를 띄우고 로그인된 계정의 모델을 읽는다.
+    pub async fn start_antigravity(&mut self) -> Result<Value> {
+        let cwd = self.cwd.clone();
+        self.ensure_antigravity().await?.model_catalog(&cwd).await.map_err(|error| {
+            // ACP의 인증 필요 오류 코드.
+            if error.to_string().contains("-32000") {
+                error.context(tr(
+                    "Antigravity에 로그인되어 있지 않습니다. 터미널에서 `agy login`을 실행한 뒤 다시 선택하세요.",
+                    "Antigravity isn't signed in. Run `agy login` in a terminal, then choose it again.",
+                ))
+            } else {
+                error
+            }
+        })
+    }
+
     pub async fn open_code_model_catalog(&self, requested: Option<&str>) -> Result<Value> {
         self.open_code()?.model_catalog_for(&self.cwd, requested).await
     }
@@ -1001,12 +1031,14 @@ impl BackendServer {
         let backing = self.backing_id(visible, kind);
         let claude = self.claude.client();
         let codex = self.client();
-        let open = self.open_code.as_ref().map(OpenCodeServer::client);
+        let open = self.acp(kind).ok().map(OpenCodeServer::client);
         async move {
             let id = backing?;
             match kind {
                 RuntimeKind::Claude => claude.request("session/turnStatus", json!({"sessionId":id})).await,
-                RuntimeKind::OpenCode => Ok(open.context("OpenCode unavailable")?.turn_status(&id, Some(&turn)).await),
+                RuntimeKind::OpenCode | RuntimeKind::Antigravity => {
+                    Ok(open.context("ACP unavailable")?.turn_status(&id, Some(&turn)).await)
+                }
                 RuntimeKind::Codex => {
                     let client = codex.context("Codex unavailable")?;
                     let mut response = client.request("thread/read", json!({"threadId": id})).await?;
@@ -1064,7 +1096,7 @@ impl BackendServer {
             tokio::spawn(async move {
                 let _ = client.request("session/prepare", request).await;
             });
-        } else if !is_open_code_model(model) && let Some(codex) = &self.codex {
+        } else if AcpAgent::of_model(model).is_none() && let Some(codex) = &self.codex {
             codex.prepare_thread(if visible.is_empty() {
                 params
             } else {
@@ -1139,7 +1171,7 @@ impl BackendServer {
                         .await;
                 });
             }
-            RuntimeKind::OpenCode => {}
+            RuntimeKind::OpenCode | RuntimeKind::Antigravity => {}
         }
     }
 
@@ -1164,7 +1196,7 @@ impl BackendServer {
     pub fn integration_client(&self, model: &str) -> Option<IntegrationClient> {
         if is_claude_model(model) {
             Some(IntegrationClient::Claude(self.claude.client()))
-        } else if is_open_code_model(model) {
+        } else if AcpAgent::of_model(model).is_some() {
             None
         } else {
             self.client().map(IntegrationClient::Codex)
@@ -1311,6 +1343,7 @@ impl BackendServer {
         match self.route_kind(&visible) {
             RuntimeKind::Codex => self.start_codex().await,
             RuntimeKind::OpenCode => self.ensure_open_code().await.map(|_| ()),
+            RuntimeKind::Antigravity => self.ensure_antigravity().await.map(|_| ()),
             RuntimeKind::Claude => Ok(()),
         }?;
         // A mixed session's visible history may need both native transcripts for
@@ -1384,8 +1417,8 @@ impl BackendServer {
     pub fn respond(&self, id: Value, result: Value) -> Result<()> {
         if is_claude_request_id(&id) {
             self.claude.respond(id, result)
-        } else if is_open_code_request_id(&id) {
-            self.open_code()?.respond(id, result)
+        } else if let Some(agent) = AcpAgent::of_request(&id) {
+            self.acp(agent.into())?.respond(id, result)
         } else {
             self.codex()?.respond(id, result)
         }
@@ -1394,8 +1427,8 @@ impl BackendServer {
     pub fn respond_error(&self, id: Value, code: i64, message: &str) -> Result<()> {
         if is_claude_request_id(&id) {
             self.claude.respond_error(id, code, message)
-        } else if is_open_code_request_id(&id) {
-            self.open_code()?.respond_error(id, code, message)
+        } else if let Some(agent) = AcpAgent::of_request(&id) {
+            self.acp(agent.into())?.respond_error(id, code, message)
         } else {
             self.codex()?.respond_error(id, code, message)
         }
@@ -1410,21 +1443,14 @@ impl BackendServer {
         {
             return Some(pending);
         }
-        let (source, event) = match (self.codex.as_mut(), self.open_code.as_mut()) {
-            (Some(codex), Some(open_code)) => tokio::select! {
-                event = codex.next_event() => (RuntimeKind::Codex, event),
-                event = open_code.next_event() => (RuntimeKind::OpenCode, event),
-                event = self.claude.next_event() => (RuntimeKind::Claude, event),
-            },
-            (Some(codex), None) => tokio::select! {
-                event = codex.next_event() => (RuntimeKind::Codex, event),
-                event = self.claude.next_event() => (RuntimeKind::Claude, event),
-            },
-            (None, Some(open_code)) => tokio::select! {
-                event = open_code.next_event() => (RuntimeKind::OpenCode, event),
-                event = self.claude.next_event() => (RuntimeKind::Claude, event),
-            },
-            (None, None) => (RuntimeKind::Claude, self.claude.next_event().await),
+        let (source, event) = tokio::select! {
+            event = async { self.codex.as_mut().expect("checked").next_event().await }, if self.codex.is_some() =>
+                (RuntimeKind::Codex, event),
+            event = async { self.open_code.as_mut().expect("checked").next_event().await }, if self.open_code.is_some() =>
+                (RuntimeKind::OpenCode, event),
+            event = async { self.antigravity.as_mut().expect("checked").next_event().await }, if self.antigravity.is_some() =>
+                (RuntimeKind::Antigravity, event),
+            event = self.claude.next_event() => (RuntimeKind::Claude, event),
         };
         if source == RuntimeKind::Codex
             && (event.is_none() || matches!(event, Some(ServerEvent::Closed(_))))
@@ -1443,16 +1469,22 @@ impl BackendServer {
                 message: detail,
             });
         }
-        if source == RuntimeKind::OpenCode
+        if source.is_acp()
             && (event.is_none() || matches!(event, Some(ServerEvent::Closed(_))))
         {
             let detail = match event {
                 Some(ServerEvent::Closed(detail)) => detail,
-                _ => tr("OpenCode ACP 이벤트 채널이 종료되었습니다.", "The OpenCode ACP event channel closed.")
-                    .to_owned(),
+                _ => {
+                    let label = source.label();
+                    tr(
+                        format!("{label} ACP 이벤트 채널이 종료되었습니다."),
+                        format!("The {label} ACP event channel closed."),
+                    )
+                }
             };
-            if let Some(open_code) = self.open_code.take() {
-                tokio::spawn(open_code.shutdown());
+            let server = if source == RuntimeKind::OpenCode { &mut self.open_code } else { &mut self.antigravity };
+            if let Some(server) = server.take() {
+                tokio::spawn(server.shutdown());
             }
             return Some(ServerEvent::ProtocolWarning(detail));
         }
@@ -1530,6 +1562,7 @@ impl BackendServer {
             picker_codex,
             picker_claude,
             open_code,
+            antigravity,
             claude,
             writes,
             ..
@@ -1548,6 +1581,11 @@ impl BackendServer {
                     open_code.shutdown().await;
                 }
             },
+            async move {
+                if let Some(antigravity) = antigravity {
+                    antigravity.shutdown().await;
+                }
+            },
             claude.shutdown()
         );
     }
@@ -1559,6 +1597,34 @@ impl BackendServer {
                 "OpenCode가 설치되어 있지 않거나 ACP를 시작할 수 없습니다.",
                 "OpenCode isn't installed or can't start ACP.",
             ))
+    }
+
+    fn acp(&self, kind: RuntimeKind) -> Result<&OpenCodeServer> {
+        if kind != RuntimeKind::Antigravity {
+            return self.open_code();
+        }
+        self.antigravity.as_ref().context(tr(
+            "Antigravity에 연결되어 있지 않습니다. /provider에서 Antigravity를 선택하세요.",
+            "Antigravity isn't connected. Choose Antigravity in /provider.",
+        ))
+    }
+
+    async fn ensure_antigravity(&mut self) -> Result<&OpenCodeServer> {
+        if self.antigravity.is_none() {
+            let started = async {
+                let server = OpenCodeServer::spawn_antigravity(Path::new("agy"), &self.cwd).await?;
+                if let Err(error) = server.initialize().await {
+                    server.shutdown().await;
+                    return Err(error);
+                }
+                Ok(server)
+            };
+            self.antigravity = Some(started.await.context(tr(
+                "Antigravity CLI(`agy`) 1.5.0 이상이 필요합니다. 설치하거나 터미널에서 `agy update`를 실행하세요.",
+                "Antigravity CLI (`agy`) 1.5.0 or later is required. Install it or run `agy update` in a terminal.",
+            ))?);
+        }
+        self.acp(RuntimeKind::Antigravity)
     }
 
     fn codex(&self) -> Result<&AppServer> {
@@ -1688,6 +1754,41 @@ impl BackendServer {
         }
     }
 
+    /// 새 ACP 세션을 화면의 대화로 등록한다.
+    fn register_acp_response(&self, kind: RuntimeKind, mut response: Value, cwd: PathBuf) -> Result<(String, Value)> {
+        let backing = response
+            .get("id")
+            .and_then(Value::as_str)
+            .with_context(|| {
+                let label = kind.label();
+                tr(format!("{label} 세션 응답에 id가 없습니다."), format!("The {label} session response has no id."))
+            })?
+            .to_owned();
+        let visible = if kind == RuntimeKind::Antigravity {
+            format!("{ANTIGRAVITY_THREAD}{backing}")
+        } else {
+            backing.clone()
+        };
+        response["id"] = json!(visible);
+        response["thread"]["id"] = json!(visible);
+        self.register_acp_route(&visible, kind, backing, cwd);
+        Ok((visible, response))
+    }
+
+    fn register_acp_route(&self, visible: &str, kind: RuntimeKind, backing: String, cwd: PathBuf) {
+        let open_code_id = (kind == RuntimeKind::OpenCode).then(|| backing.clone());
+        self.update_route(visible, kind, None, open_code_id, None, cwd);
+        if kind == RuntimeKind::Antigravity
+            && let Some(route) = self.routes.lock().expect("routes mutex").get_mut(visible)
+        {
+            route.antigravity_id = Some(backing);
+        }
+        self.refresh_aliases();
+        if self.route(visible).is_some_and(|route| route.is_worth_storing()) {
+            self.persist_routes();
+        }
+    }
+
     /// `register_route` without the save, for callers that record many routes in
     /// a row and save once at the end.
     fn update_route(
@@ -1714,6 +1815,8 @@ impl BackendServer {
                 claude_effort: None,
                 open_code_model: None,
                 open_code_effort: None,
+                antigravity_id: None,
+                antigravity_seen_through: 0,
                 updated_at: 0,
             });
             route.active = active;
@@ -1821,7 +1924,7 @@ impl BackendServer {
             let known = match kind {
                 RuntimeKind::Codex => route.codex_id.as_deref(),
                 RuntimeKind::Claude => route.claude_id.as_deref(),
-                RuntimeKind::OpenCode => route.open_code_id.as_deref(),
+                RuntimeKind::OpenCode | RuntimeKind::Antigravity => route.acp_id(kind).map(String::as_str),
             };
             known == Some(backing) && route.cwd == cwd
         }) {
@@ -1837,6 +1940,8 @@ impl BackendServer {
             RuntimeKind::Codex => codex_id = Some(backing.to_owned()),
             RuntimeKind::OpenCode => open_code_id = Some(backing.to_owned()),
             RuntimeKind::Claude => claude_id = Some(backing.to_owned()),
+            // Antigravity 대화는 목록에서 찾지 않는다.
+            RuntimeKind::Antigravity => return false,
         }
         self.update_route(visible, active, codex_id, open_code_id, claude_id, cwd);
         true
@@ -2010,7 +2115,7 @@ impl BackendServer {
         let selection = match route.active {
             RuntimeKind::Claude => Some((&mut route.claude_model, &mut route.claude_effort, model.filter(|m| is_claude_model(m)))),
             RuntimeKind::OpenCode => Some((&mut route.open_code_model, &mut route.open_code_effort, model.filter(|m| is_open_code_model(m)))),
-            RuntimeKind::Codex => None,
+            RuntimeKind::Codex | RuntimeKind::Antigravity => None,
         };
         if let Some((saved_model, saved_effort, requested)) = selection {
             for (saved, new) in [(saved_model, requested), (saved_effort, effort)] {
@@ -2038,20 +2143,21 @@ impl BackendServer {
         self.note_resume_id(visible);
     }
 
-    fn is_open_code_thread(&self, visible: &str) -> bool {
-        self.route_kind(visible) == RuntimeKind::OpenCode
-    }
-
     fn backing_id(&self, visible: &str, kind: RuntimeKind) -> Result<String> {
         let visible = self.canonical_visible(visible);
         let route = self.route(&visible);
         let backing = match kind {
             RuntimeKind::Codex => route.and_then(|route| route.codex_id),
-            RuntimeKind::OpenCode => route.and_then(|route| route.open_code_id),
+            RuntimeKind::OpenCode | RuntimeKind::Antigravity => {
+                route.and_then(|route| route.acp_id(kind).cloned())
+            }
             RuntimeKind::Claude => route.and_then(|route| route.claude_id),
         };
         backing
-            .or_else(|| (self.route_kind(&visible) == kind).then(|| visible.to_owned()))
+            .or_else(|| {
+                (self.route_kind(&visible) == kind)
+                    .then(|| visible.strip_prefix(ANTIGRAVITY_THREAD).unwrap_or(&visible).to_owned())
+            })
             .with_context(|| {
                 tr(
                     format!("세션 `{visible}`의 런타임 연결을 찾을 수 없습니다."),
@@ -2060,35 +2166,29 @@ impl BackendServer {
             })
     }
 
-    async fn ensure_open_code_route(
+    async fn ensure_acp_route(
         &self,
         visible: &str,
+        kind: RuntimeKind,
         params: &Value,
     ) -> Result<(String, Option<String>)> {
         let model = params
             .get("model")
             .and_then(Value::as_str)
-            .filter(|model| is_open_code_model(model))
+            .filter(|model| AcpAgent::of_model(model).map(RuntimeKind::from) == Some(kind))
             .map(ToOwned::to_owned);
         if let Some(route) = self.route(visible)
-            && let Some(backing) = route.open_code_id
+            && let Some(backing) = route.acp_id(kind).cloned()
         {
-            if route.active == RuntimeKind::OpenCode {
-                return Ok((backing, model));
+            if route.active != kind {
+                self.register_acp_route(visible, kind, backing.clone(), route.cwd);
             }
-            self.register_route(
-                visible,
-                RuntimeKind::OpenCode,
-                route.codex_id,
-                Some(backing.clone()),
-                route.claude_id,
-                route.cwd,
-            );
             return Ok((backing, model));
         }
-        let model = model.context(tr(
-            "OpenCode 런타임으로 전환할 모델이 없습니다.",
-            "There is no model to switch to on the OpenCode runtime.",
+        let label = kind.label();
+        let model = model.with_context(|| tr(
+            format!("{label} 런타임으로 전환할 모델이 없습니다."),
+            format!("There is no model to switch to on the {label} runtime."),
         ))?;
         let cwd = self
             .route(visible)
@@ -2096,23 +2196,18 @@ impl BackendServer {
             .or_else(|| request_cwd(params))
             .unwrap_or_else(|| self.cwd.clone());
         let response = self
-            .open_code()?
+            .acp(kind)?
             .start_session(&cwd, &model, params.get("effort").and_then(Value::as_str))
             .await?;
         let backing = response
             .get("id")
             .and_then(Value::as_str)
-            .context(tr("OpenCode 전환 세션에 id가 없습니다.", "The OpenCode switch session has no id."))?
+            .with_context(|| tr(
+                format!("{label} 전환 세션에 id가 없습니다."),
+                format!("The {label} switch session has no id."),
+            ))?
             .to_owned();
-        let codex_id = self.route(visible).and_then(|route| route.codex_id);
-        self.register_route(
-            visible,
-            RuntimeKind::OpenCode,
-            codex_id,
-            Some(backing.clone()),
-            self.route(visible).and_then(|route| route.claude_id),
-            cwd,
-        );
+        self.register_acp_route(visible, kind, backing.clone(), cwd);
         Ok((backing, None))
     }
 
@@ -2344,16 +2439,38 @@ fn load_plan_record(path: &Path) -> Option<Value> {
 }
 
 /// The runtime a thread id names on its own: Claude namespaces its sessions,
-/// OpenCode prefixes `ses_`, and everything else is a Codex thread. Only used when
+/// OpenCode prefixes `ses_`, Antigravity `agy_`, and everything else is a Codex thread. Only used when
 /// the route store has nothing on the id — a session that never mixed runtimes.
 fn id_runtime(visible: &str) -> RuntimeKind {
     if is_claude_thread(visible) {
         RuntimeKind::Claude
     } else if visible.starts_with("ses_") {
         RuntimeKind::OpenCode
+    } else if visible.starts_with(ANTIGRAVITY_THREAD) {
+        RuntimeKind::Antigravity
     } else {
         RuntimeKind::Codex
     }
+}
+
+/// 기록 파일은 실행 중인 이전 버전과 함께 쓰는데, 모르는 런타임 이름이 하나라도
+/// 있으면 이전 버전은 파일 전체를 읽지 못한다. 그래서 Antigravity로 옮긴 대화는
+/// 마지막으로 쓴 다른 런타임으로 남기고, 처음부터 Antigravity인 대화는 빼 둔다.
+/// shortcut: 다시 열면 Antigravity가 아닌 그 런타임으로 이어진다, 이전 버전이 새 이름을 견디게 되면 그대로 저장한다.
+fn stored_route(route: &Route) -> Option<Route> {
+    let mut route = route.clone();
+    if route.active == RuntimeKind::Antigravity {
+        route.active = [
+            (RuntimeKind::OpenCode, route.open_code_id.is_some()),
+            (RuntimeKind::Codex, route.codex_id.is_some()),
+            (RuntimeKind::Claude, route.claude_id.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, present)| *present)
+        .map(|(kind, _)| kind)
+        .max_by_key(|kind| route.seen_through(*kind))?;
+    }
+    Some(route)
 }
 
 fn load_routes(path: &Path) -> HashMap<String, Route> {
@@ -2385,11 +2502,12 @@ fn save_routes(path: &Path, routes: &HashMap<String, Route>) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     for (visible, route) in routes.iter().filter(|(_, route)| route.is_worth_storing()) {
+        let Some(route) = stored_route(route) else { continue };
         let replace = stored.get(visible).is_none_or(|existing| {
             existing.updated_at == 0 || route.updated_at >= existing.updated_at
         });
         if replace {
-            stored.insert(visible.clone(), route.clone());
+            stored.insert(visible.clone(), route);
         }
     }
     write_locked_json(path, &stored)
@@ -2486,6 +2604,7 @@ fn route_aliases(routes: &HashMap<String, Route>) -> HashMap<String, String> {
             route.codex_id.as_ref(),
             route.open_code_id.as_ref(),
             route.claude_id.as_ref(),
+            route.antigravity_id.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -2540,6 +2659,7 @@ fn resume_id_for(route: &Route) -> Option<String> {
         RuntimeKind::Claude => route.claude_id.as_deref().map(visible_thread_id),
         RuntimeKind::Codex => route.codex_id.clone(),
         RuntimeKind::OpenCode => route.open_code_id.clone(),
+        RuntimeKind::Antigravity => stored_route(route).as_ref().and_then(resume_id_for),
     }
 }
 
@@ -3036,10 +3156,11 @@ fn apply_codex_tool_policy(params: &mut Value) {
 
 fn combined_turn_instructions(params: &Value, runtime: RuntimeKind) -> Option<String> {
     // Claude holds the full rules as its system prompt and Codex as its thread
-    // instructions, so neither turn restates them. OpenCode has no standing
+    // instructions, so neither turn restates them. An ACP runtime has no standing
     // instruction slot of its own, so unlike the other two it must carry the
     // shared rules with the turn or they never reach it.
-    let rules = (runtime == RuntimeKind::OpenCode)
+    let rules = runtime
+        .is_acp()
         .then(|| {
             params
                 .pointer("/additionalContext/devez-vibe-rules/value")
@@ -3131,8 +3252,8 @@ fn selected_runtime(model: Option<&str>, current: RuntimeKind) -> RuntimeKind {
     model.map_or(current, |model| {
         if is_claude_model(model) {
             RuntimeKind::Claude
-        } else if is_open_code_model(model) {
-            RuntimeKind::OpenCode
+        } else if let Some(agent) = AcpAgent::of_model(model) {
+            agent.into()
         } else {
             RuntimeKind::Codex
         }
@@ -3521,6 +3642,7 @@ mod tests {
             picker_claude: JoinSet::new(),
             codex_unavailable_reason: None,
             open_code: None,
+            antigravity: None,
             claude: ClaudeServer::new(Path::new("node"), Path::new("claude"), &cwd).unwrap(),
             codex_path: PathBuf::from("codex"),
             open_code_path: PathBuf::from("opencode"),
@@ -3883,6 +4005,8 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
             claude_effort: None,
             open_code_model: None,
             open_code_effort: None,
+            antigravity_id: None,
+            antigravity_seen_through: 0,
             updated_at: 0,
         }
     }
@@ -4511,7 +4635,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
                     ".", None, None, "startup", "low", "default", "high",
                 );
                 params["additionalContext"] = crate::turn_additional_context(role, None);
-                for runtime in [RuntimeKind::Codex, RuntimeKind::Claude, RuntimeKind::OpenCode] {
+                for runtime in [RuntimeKind::Codex, RuntimeKind::Claude, RuntimeKind::OpenCode, RuntimeKind::Antigravity] {
                     let outgoing = match runtime {
                         RuntimeKind::Codex => {
                             let mut turn = params.clone();
@@ -4523,7 +4647,9 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
                             claude_session_params(&params, Path::new("."), None)["systemPrompt"],
                             combined_turn_instructions(&params, runtime).unwrap(),
                         ),
-                        RuntimeKind::OpenCode => combined_turn_instructions(&params, runtime).unwrap(),
+                        RuntimeKind::OpenCode | RuntimeKind::Antigravity => {
+                            combined_turn_instructions(&params, runtime).unwrap()
+                        }
                     };
                     assert_eq!(
                         outgoing.contains("200 characters"),
@@ -4723,5 +4849,135 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0]["preview"], "Codex 후속 대화");
+    }
+
+    /// 이전 버전은 모르는 런타임 이름이 하나만 있어도 공유 파일 전체를 읽지 못한다.
+    #[test]
+    fn the_shared_route_store_never_names_antigravity() {
+        let root = env::temp_dir().join(format!("dvz-agy-routes-{}-{}", process::id(), store_timestamp()));
+        let path = root.join("session-routes.json");
+        let server = backend_with_routes(HashMap::from([(
+            "claude:cc".to_owned(),
+            route(RuntimeKind::Claude, Some("cx"), Some("cc")),
+        )]));
+        let cwd = PathBuf::from("C:/repo");
+        server.note_selection("claude:cc", None, None, Some((RuntimeKind::Codex, 13)));
+        server.note_selection("claude:cc", None, None, Some((RuntimeKind::Claude, 20)));
+        server.register_acp_route("claude:cc", RuntimeKind::Antigravity, "agy-session".to_owned(), cwd.clone());
+        let (visible, _) = server
+            .register_acp_response(RuntimeKind::Antigravity, json!({ "id": "1-2-3-4-5" }), cwd)
+            .unwrap();
+        assert_eq!(server.route_kind("claude:cc"), RuntimeKind::Antigravity);
+
+        save_routes(&path, &server.routes.lock().unwrap()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.to_lowercase().contains("antigravity") && !text.contains("agy"), "{text}");
+        let restored = load_routes(&path);
+        assert!(!restored.contains_key(&visible));
+        assert_eq!(restored["claude:cc"].active, RuntimeKind::Claude, "마지막으로 쓴 런타임으로 이어진다");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 기록 파일에 남지 않으므로 다음 실행은 id만 보고 Antigravity 세션을 찾아야 한다.
+    #[test]
+    fn an_antigravity_conversation_resumes_from_its_id_alone() {
+        let server = backend_with_routes(HashMap::new());
+        let (visible, response) = server
+            .register_acp_response(RuntimeKind::Antigravity, json!({ "id": "1-2-3-4-5" }), PathBuf::from("."))
+            .unwrap();
+        assert_eq!((response["id"].as_str(), response["thread"]["id"].as_str()), (Some("agy_1-2-3-4-5"), Some("agy_1-2-3-4-5")));
+        assert_eq!(server.resume_id(&visible), visible);
+
+        let restarted = backend_with_routes(HashMap::new());
+        assert_eq!(restarted.route_kind(&visible), RuntimeKind::Antigravity);
+        assert_eq!(restarted.backing_id(&visible, RuntimeKind::Antigravity).unwrap(), "1-2-3-4-5");
+    }
+
+    /// 실제 구독 한도를 쓰므로 가장 저렴한 모델의 가장 낮은 추론 수준만 부른다.
+    #[tokio::test]
+    #[ignore = "Antigravity 로그인과 모델 호출 필요"]
+    async fn live_antigravity_asks_before_writing_and_resumes() {
+        use crate::state::{Action, AppState};
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        async fn turn(server: &mut BackendServer, state: &mut AppState, prompt: &str, answer: KeyCode) -> Result<(String, usize)> {
+            let mut params = json!({
+                "threadId": state.thread_id, "model": "antigravity:gemini-helium", "effort": "low",
+                "input": state.turn_input(prompt.to_owned()),
+            });
+            params["additionalContext"] = crate::turn_additional_context(crate::agent::AgentMode::Standard, None);
+            server.request("turn/start", params).await?;
+            let (mut text, mut asked) = (String::new(), 0);
+            loop {
+                match server.next_event().await.context("이벤트 종료")? {
+                    ServerEvent::Notification { method, params } => {
+                        state.handle_notification(&method, &params);
+                        if method == "item/completed" && params["item"]["type"] == "agentMessage" {
+                            assert_eq!(params["item"]["provider"], "Antigravity");
+                            text.push_str(params["item"]["text"].as_str().unwrap_or_default());
+                        }
+                        if method == "turn/completed" {
+                            anyhow::ensure!(params.pointer("/turn/error").is_none_or(Value::is_null), "응답 오류: {params}");
+                            return Ok((text, asked));
+                        }
+                    }
+                    ServerEvent::Request { id, method, params } => {
+                        asked += 1;
+                        assert!(matches!(state.begin_server_request(id, &method, &params), Action::None));
+                        let rows = state.view().overlay.context("승인 창")?
+                            .lines.iter().map(|line| line.text.clone()).collect::<Vec<_>>();
+                        println!("{method}: {rows:?}");
+                        let Action::RpcResponse { id, result } = state.handle_key(KeyEvent::from(answer)) else {
+                            anyhow::bail!("승인 응답이 만들어지지 않음");
+                        };
+                        server.respond(id, result)?;
+                    }
+                    ServerEvent::Closed(detail) => anyhow::bail!("연결 종료: {detail}"),
+                    _ => {}
+                }
+            }
+        }
+
+        let cwd = env::temp_dir().join(format!("dvz-agy-live-{}", store_timestamp()));
+        fs::create_dir_all(&cwd).unwrap();
+        let mut server = backend_with_routes(HashMap::new());
+        server.cwd = cwd.clone();
+        let mut resumed = backend_with_routes(HashMap::new());
+        resumed.cwd = cwd.clone();
+        let outcome = tokio::time::timeout(Duration::from_secs(150), async {
+            let started = std::time::Instant::now();
+            let models = crate::parse_models(&server.start_antigravity().await?);
+            println!("모델 목록: {:?}", started.elapsed());
+            let mut state = AppState::new(String::new(), cwd.to_string_lossy().into(), String::new(),
+                models, "antigravity:gemini-helium", None);
+            anyhow::ensure!(state.selected_effort() == "low", "기본 추론 수준: {}", state.selected_effort());
+            let opened = server.request("thread/start", json!({
+                "cwd": cwd, "model": "antigravity:gemini-helium", "effort": "low",
+            })).await?;
+            state.thread_id = opened["thread"]["id"].as_str().context("대화 id")?.to_owned();
+            let file = cwd.join("made.txt");
+            let write = "파일 도구로 made.txt를 만들어 내용으로 '사과-731'만 쓰고, 끝나면 '완료'라고만 답하세요. 셸은 쓰지 마세요.";
+
+            let (_, asked) = turn(&mut server, &mut state, write, KeyCode::Esc).await?;
+            println!("거절까지: {:?}", started.elapsed());
+            anyhow::ensure!(asked > 0 && !file.exists(), "거절했는데 파일이 생김, 승인 {asked}회");
+            let (text, asked) = turn(&mut server, &mut state, write, KeyCode::Enter).await?;
+            println!("허용 뒤 답변: {text}, {:?}", started.elapsed());
+            anyhow::ensure!(asked > 0 && fs::read_to_string(&file)?.contains("사과-731"), "허용했는데 파일이 없음");
+
+            resumed.prepare_resume_runtime(&state.thread_id).await?;
+            let history = resumed.request("thread/resume", json!({ "threadId": state.thread_id, "cwd": cwd })).await?;
+            println!("재개 기록: {}", history["thread"]["turns"]);
+            anyhow::ensure!(history["reasoningEffort"] == "low", "재개한 추론 수준: {}", history["reasoningEffort"]);
+            anyhow::ensure!(history["thread"]["id"] == json!(state.thread_id), "재개한 대화 id: {}", history["thread"]["id"]);
+            let (text, _) = turn(&mut resumed, &mut state, "방금 파일에 쓴 내용만 도구 없이 답하세요.", KeyCode::Esc).await?;
+            println!("재개 뒤 답변: {text}");
+            anyhow::ensure!(text.contains("731"), "재개 뒤 문맥이 없음: {text}");
+            Ok(())
+        }).await;
+        server.shutdown().await;
+        resumed.shutdown().await;
+        let _ = fs::remove_dir_all(&cwd);
+        outcome.expect("시간 초과").unwrap();
     }
 }

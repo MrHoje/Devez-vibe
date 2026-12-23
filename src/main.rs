@@ -247,6 +247,8 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
         // 명시한 모델이 저장된 기본값보다 우선한다. 연결 실패 시에는 아래에서 다시 선택하게 한다.
         let _ = server.start_open_code().await;
     }
+    let requested_antigravity =
+        requested_model.and_then(open_code::AcpAgent::of_model) == Some(open_code::AcpAgent::Antigravity);
     // Codex has to be up before the session and model lists are read: both skip their
     // Codex half while the app-server is down, so `dvz -r <gpt thread>` would resolve
     // against a Claude-only world — no GPT models to show, no GPT sessions to pick.
@@ -285,6 +287,8 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
         ("Claude subscription".to_owned(), false)
     } else if requested_open_code {
         ("OpenCode".to_owned(), false)
+    } else if requested_antigravity {
+        ("Antigravity CLI".to_owned(), false)
     } else {
         // 계정 확인은 토큰을 갱신하지 않는다. 조회 대상이 이미 정해진 목록만 함께 읽는다.
         let (account, catalog) = tokio::join!(
@@ -334,6 +338,8 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
         parse_models(&server.codex_model_catalog().await?)
     } else if requested_open_code {
         parse_models(&server.open_code_model_catalog(requested_model).await.unwrap_or_default())
+    } else if requested_antigravity {
+        parse_models(&server.start_antigravity().await.unwrap_or_default())
     } else if let Some(preview) = preview {
         preview
     } else {
@@ -345,10 +351,10 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
     {
         models.extend(parse_models(&server.claude_model_catalog().await));
     }
-    let missing_open_code = requested_model.filter(|requested| {
-        requested_open_code && !is_resuming && !models.iter().any(|model| model.matches_query(requested))
+    let missing_acp = requested_model.filter(|requested| {
+        (requested_open_code || requested_antigravity) && !is_resuming && !models.iter().any(|model| model.matches_query(requested))
     });
-    if models.is_empty() && missing_open_code.is_some() {
+    if models.is_empty() && missing_acp.is_some() {
         models = parse_models(&server.claude_model_catalog().await);
     }
     if models.is_empty() {
@@ -404,7 +410,7 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
     // No runtime is connected until this machine has picked one, so a fresh
     // install opens the picker on the first frame rather than assuming.
     state.prompt_for_provider_if_unconnected();
-    if let Some(model) = missing_open_code {
+    if let Some(model) = missing_acp {
         state.require_provider_choice(model);
     }
     if codex_login_needed {
@@ -3635,6 +3641,7 @@ async fn run_action(
                 open_provider_connection(server, state, renderer).await?;
             }
         }
+        Action::ActivateAntigravity => activate_antigravity(server, state, renderer).await?,
         Action::PersistProviderConnection {
             key_path,
             connected,
@@ -5147,6 +5154,27 @@ async fn activate_open_code(
     Ok(())
 }
 
+async fn activate_antigravity(
+    server: &mut BackendServer,
+    state: &mut AppState,
+    renderer: &mut Renderer,
+) -> Result<()> {
+    begin_provider_change(state, renderer, "Antigravity")?;
+    match await_provider(state, renderer, server.start_antigravity()).await? {
+        Ok(response) => {
+            state.replace_antigravity_models(parse_models(&response));
+            state.switch_to_antigravity();
+            refresh_account(server, state).await;
+        }
+        Err(error) => {
+            state.clear_pending_provider_model();
+            state.push_notice(BlockKind::Error, "Antigravity unavailable", format!("{error:#}"));
+        }
+    }
+    state.set_provider_changing(None);
+    Ok(())
+}
+
 async fn open_provider_connection(
     server: &mut BackendServer,
     state: &mut AppState,
@@ -5263,6 +5291,10 @@ async fn refresh_new_thread_catalogs(
                     .to_owned(),
             ],
         });
+    }
+
+    if open_code::AcpAgent::of_model(&model).is_some() {
+        return Ok(Vec::new());
     }
 
     let using_codex = is_codex_model(&model);
@@ -6745,7 +6777,7 @@ async fn start_skills_refresh(
 ) -> mpsc::Receiver<SkillsResult> {
     let model = state.selected_model_name().to_owned();
     let startup_error =
-        if !claude::is_claude_model(&model) && !open_code::is_open_code_model(&model) {
+        if is_codex_model(&model) {
             server
                 .start_codex()
                 .await
@@ -6828,7 +6860,7 @@ fn integration_app_thread_id(server: &BackendServer, state: &AppState) -> Option
 }
 
 fn app_thread_id_for_model(model: &str, codex_thread_id: Option<String>) -> Option<String> {
-    (!claude::is_claude_model(model) && !open_code::is_open_code_model(model))
+    is_codex_model(model)
         .then_some(codex_thread_id)
         .flatten()
 }
@@ -8144,7 +8176,7 @@ async fn refresh_account(server: &BackendServer, state: &mut AppState) {
 fn read_account(server: &BackendServer, state: &AppState) -> impl Future<Output = AccountRead> + Send + use<> {
     let client = server.integration_client(state.selected_model_name());
     let cwd = state.cwd.clone();
-    let open_code = open_code::is_open_code_model(state.selected_model_name());
+    let acp = open_code::AcpAgent::of_model(state.selected_model_name());
     async move {
         match client {
             Some(IntegrationClient::Claude(client)) => {
@@ -8158,8 +8190,10 @@ fn read_account(server: &BackendServer, state: &AppState) -> impl Future<Output 
                 );
                 (account.ok().as_ref().map(codex_account_label), plan.ok().as_ref().map(AccountPlan::from_rate_limits))
             }
-            None if open_code => (Some("OpenCode CLI".to_owned()), Some(AccountPlan::default())),
-            None => (None, None),
+            None => match acp {
+                Some(agent) => (Some(format!("{} CLI", agent.label())), Some(AccountPlan::default())),
+                None => (None, None),
+            },
         }
     }
 }
@@ -8533,14 +8567,14 @@ fn requested_startup_model<'a>(
 }
 
 fn is_codex_model(model: &str) -> bool {
-    !claude::is_claude_model(model) && !open_code::is_open_code_model(model)
+    !claude::is_claude_model(model) && open_code::AcpAgent::of_model(model).is_none()
 }
 
 fn session_provider(model: &str) -> &'static str {
     if claude::is_claude_model(model) {
         "claude"
-    } else if open_code::is_open_code_model(model) {
-        "opencode"
+    } else if let Some(agent) = open_code::AcpAgent::of_model(model) {
+        agent.backend()
     } else {
         "codex"
     }

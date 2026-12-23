@@ -27,6 +27,7 @@ use crate::{
         PluginTarget,
     },
     language::{self, tr},
+    open_code::AcpAgent,
     pricing::{self, CostLedger, TokenTotals},
     prompt_history::Prompt,
     provider::{ProviderAuthRequest, ProviderPicker, ProviderPickerResult},
@@ -410,7 +411,10 @@ impl ClaudePermissionMode {
 /// Rows of the `/provider` picker, in the order they are drawn. OpenCode is a
 /// connect-only row: it has no settings key, its connection lives in the
 /// opencode `auth.json` that the backend mirrors into the model catalog.
-const RUNTIME_CHOICES: [&str; 3] = ["Claude", "Codex", "OpenCode"];
+/// Antigravity is started on demand too; its sign-in lives in the `agy` CLI.
+const RUNTIME_CHOICES: [&str; 4] = ["Claude", "Codex", "OpenCode", "Antigravity"];
+const PROVIDER_USAGE: &str =
+    "/provider [claude|codex|opencode|antigravity]\n/provider [claude|codex|opencode|antigravity] MODEL";
 const CLAUDE_PERMISSION_TABS: [&str; 5] =
     ["Allow", "Ask", "Deny", "Directories", "Recently denied"];
 const CLAUDE_PERMISSION_SCOPES: [(&str, &str); 3] = [
@@ -464,9 +468,8 @@ impl SlashCommand {
     /// and `/help` on the runtimes they cannot reach.
     fn supports(&self, provider: ModelProvider) -> bool {
         match self.name {
-            "/logout" | "/mcp" | "/plugins" | "/reload-plugins" => {
-                provider != ModelProvider::OpenCode
-            }
+            "/logout" | "/mcp" | "/plugins" | "/reload-plugins" => !provider.is_acp(),
+            "/skills" | "/rename" => provider != ModelProvider::Antigravity,
             "/fast" => provider != ModelProvider::Claude,
             "/ultracode" | "/api" | "/advisor" => provider == ModelProvider::Claude,
             _ => true,
@@ -477,8 +480,8 @@ impl SlashCommand {
 const SLASH_COMMANDS: [SlashCommand; 40] = [
     SlashCommand {
         name: "/provider",
-        korean: "Claude·Codex provider 전환 또는 OpenCode 연결",
-        english: "Switch between the Claude and Codex providers, or connect OpenCode",
+        korean: "Claude·Codex provider 전환 또는 OpenCode·Antigravity 연결",
+        english: "Switch between the Claude and Codex providers, or connect OpenCode or Antigravity",
         takes_argument: true,
     },
     SlashCommand {
@@ -1038,17 +1041,26 @@ pub(crate) enum ModelProvider {
     Codex,
     Claude,
     OpenCode,
+    Antigravity,
 }
 
 impl ModelProvider {
     fn from_model(model: &str) -> Self {
         if model.starts_with("claude:") {
             Self::Claude
-        } else if model.starts_with("opencode:") {
-            Self::OpenCode
         } else {
-            Self::Codex
+            match AcpAgent::of_model(model) {
+                Some(AcpAgent::OpenCode) => Self::OpenCode,
+                Some(AcpAgent::Antigravity) => Self::Antigravity,
+                None => Self::Codex,
+            }
         }
+    }
+
+    /// OpenCode and Antigravity share the ACP client, so neither can steer a
+    /// running turn, report usage, or manage MCP and plugins from this UI.
+    fn is_acp(self) -> bool {
+        matches!(self, Self::OpenCode | Self::Antigravity)
     }
 
     fn label(self) -> &'static str {
@@ -1056,6 +1068,7 @@ impl ModelProvider {
             Self::Codex => "Codex",
             Self::Claude => "Claude",
             Self::OpenCode => "OpenCode",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -1069,6 +1082,7 @@ impl ModelProvider {
             Self::Codex => "codex_default_model",
             Self::Claude => "claude_default_model",
             Self::OpenCode => "opencode_default_model",
+            Self::Antigravity => "antigravity_default_model",
         }
     }
 }
@@ -1095,7 +1109,7 @@ impl ModelInfo {
             })
             .collect::<Vec<_>>();
         let model = value.get("model")?.as_str()?.to_owned();
-        let default_effort = if ModelProvider::from_model(&model) != ModelProvider::OpenCode
+        let default_effort = if !ModelProvider::from_model(&model).is_acp()
             && efforts.iter().any(|effort| effort.id == "high")
         {
             "high".to_owned()
@@ -1268,6 +1282,7 @@ pub enum Action {
     ActivateClaude(Option<String>),
     ActivateCodex,
     ActivateOpenCode,
+    ActivateAntigravity,
     SetFast(bool),
     /// Codex 0.154의 `turn/settings/update`. 진행 중인 턴에도 새 모델·추론
     /// 수준을 적용한다.
@@ -2042,7 +2057,7 @@ pub enum SkillProvider {
 
 impl SkillProvider {
     pub fn from_model(model: &str) -> Self {
-        if model.starts_with("claude:") || model.starts_with("opencode:") {
+        if ModelProvider::from_model(model) != ModelProvider::Codex {
             Self::Claude
         } else {
             Self::Codex
@@ -4836,6 +4851,7 @@ impl AppState {
                 ModelProvider::Codex,
                 ModelProvider::Claude,
                 ModelProvider::OpenCode,
+                ModelProvider::Antigravity,
             ]
             .into_iter()
             .filter_map(|provider| {
@@ -4924,7 +4940,7 @@ impl AppState {
         match provider {
             ModelProvider::Claude => Some(&mut self.claude_integrations),
             ModelProvider::Codex => Some(&mut self.codex_integrations),
-            ModelProvider::OpenCode => None,
+            ModelProvider::OpenCode | ModelProvider::Antigravity => None,
         }
     }
 
@@ -5174,7 +5190,7 @@ impl AppState {
     }
 
     fn provider_model_index(&self, provider: ModelProvider, query: &str) -> Option<usize> {
-        if provider == ModelProvider::OpenCode {
+        if provider.is_acp() {
             return self
                 .provider_model_indices(provider)
                 .into_iter()
@@ -5184,8 +5200,8 @@ impl AppState {
                         || model.model.eq_ignore_ascii_case(query)
                         || model
                             .model
-                            .strip_prefix("opencode:")
-                            .is_some_and(|id| id.eq_ignore_ascii_case(query))
+                            .split_once(':')
+                            .is_some_and(|(_, id)| id.eq_ignore_ascii_case(query))
                         || model.display_name.eq_ignore_ascii_case(query)
                 });
         }
@@ -5282,6 +5298,7 @@ impl AppState {
         match self.selected_provider() {
             ModelProvider::Codex => 1,
             ModelProvider::OpenCode => 2,
+            ModelProvider::Antigravity => 3,
             _ => 0,
         }
     }
@@ -5291,6 +5308,12 @@ impl AppState {
         self.models
             .iter()
             .any(|model| crate::open_code::is_open_code_model(&model.model))
+    }
+
+    /// `agy` signs in outside this app, so its row reads connected once its
+    /// models have actually answered in this session.
+    fn antigravity_loaded(&self) -> bool {
+        self.models.iter().any(|model| ModelProvider::Antigravity.matches(model))
     }
 
     /// Lands the session on the first opencode model after a provider connects,
@@ -5309,6 +5332,8 @@ impl AppState {
             self.codex_provider_enabled
         } else if index == 2 {
             self.opencode_provider_connected
+        } else if index == 3 {
+            self.antigravity_loaded()
         } else {
             self.claude_provider_enabled
         }
@@ -5318,6 +5343,7 @@ impl AppState {
         self.claude_provider_enabled
             || self.codex_provider_enabled
             || self.opencode_provider_connected
+            || self.antigravity_loaded()
     }
 
     pub fn open_runtime_picker(&mut self) {
@@ -5430,6 +5456,10 @@ impl AppState {
                 Action::ActivateOpenCode
             };
         }
+        // Always goes through the backend, which restarts `agy` if it has exited.
+        if index == 3 {
+            return Action::ActivateAntigravity;
+        }
         let connecting = !self.runtime_connected(index);
         let key_path = self.set_runtime_connection(index, true);
         let activate_codex = index == 1 && self.selected_provider() != ModelProvider::Codex;
@@ -5453,10 +5483,10 @@ impl AppState {
     /// Space on a `/provider` row: connect or disconnect that runtime and record
     /// it for later launches. Dropping the runtime in use hands the session to
     /// whatever is still connected; if nothing is, the composer waits for a pick.
-    /// The OpenCode row has nothing to toggle — its connection lives in
-    /// `auth.json`, so only Enter (use or connect) applies to it.
+    /// The OpenCode and Antigravity rows have nothing to toggle — their sign-in
+    /// lives in the CLI, so only Enter (use or connect) applies to them.
     fn toggle_runtime_connection(&mut self, index: usize) -> Action {
-        if index == 2 {
+        if index >= 2 {
             return Action::None;
         }
         let connected = !self.runtime_connected(index);
@@ -5582,9 +5612,9 @@ impl AppState {
                 self.account_plan.weekly_percent,
                 self.account_plan.five_hour_reset_at,
             ),
-            // OpenCode는 사용량 정보를 주지 않는다. Codex 수치를 빌려
+            // ACP 제공자는 사용량 정보를 주지 않는다. Codex 수치를 빌려
             // 보여 주는 대신 비워 둔다.
-            ModelProvider::OpenCode => (None, None, None),
+            ModelProvider::OpenCode | ModelProvider::Antigravity => (None, None, None),
             _ => read_codex_usage(),
         };
         self.five_hour_percent = five_hour_percent;
@@ -5604,6 +5634,10 @@ impl AppState {
     pub fn switch_to_open_code(&mut self) {
         self.opencode_provider_connected = true;
         self.finish_provider_selection(ModelProvider::OpenCode);
+    }
+
+    pub fn switch_to_antigravity(&mut self) {
+        self.finish_provider_selection(ModelProvider::Antigravity);
     }
 
     fn finish_provider_selection(&mut self, provider: ModelProvider) {
@@ -5637,7 +5671,7 @@ impl AppState {
             _ => None,
         };
         let pending_codex = pending_id.is_some_and(|id|
-            !crate::claude::is_claude_request_id(id) && !crate::open_code::is_open_code_request_id(id));
+            !crate::claude::is_claude_request_id(id) && AcpAgent::of_request(id).is_none());
         if !selected_codex && !running_codex && !pending_codex {
             return false;
         }
@@ -5753,6 +5787,10 @@ impl AppState {
         self.replace_provider_models(ModelProvider::OpenCode, models);
     }
 
+    pub fn replace_antigravity_models(&mut self, models: Vec<ModelInfo>) {
+        self.replace_provider_models(ModelProvider::Antigravity, models);
+    }
+
     fn replace_provider_models(&mut self, provider: ModelProvider, mut models: Vec<ModelInfo>) {
         models.retain(|model| provider.matches(model));
         if models.is_empty() {
@@ -5778,7 +5816,7 @@ impl AppState {
         !self.busy && !self.shell_mode
             && !self.provider_choice_pending && self.pending.is_none()
             && self.runtime_connected(self.runtime_choice_index())
-            && self.selected_provider() != ModelProvider::OpenCode
+            && !self.selected_provider().is_acp()
     }
 
     fn may_need_provider_thread(&self) -> bool {
@@ -6096,7 +6134,7 @@ impl AppState {
     }
 
     pub fn update_skills_for_provider(&mut self, provider: SkillProvider, response: &Value) {
-        if self.selected_provider() != ModelProvider::OpenCode
+        if !self.selected_provider().is_acp()
             && SkillProvider::from_model(self.selected_model_name()) == provider
         {
             self.update_skills(response);
@@ -6125,7 +6163,7 @@ impl AppState {
                 skill.path == path
             }
         };
-        if self.selected_provider() != ModelProvider::OpenCode
+        if !self.selected_provider().is_acp()
             && SkillProvider::from_model(self.selected_model_name()) == provider
         {
             for skill in &mut self.skills {
@@ -7845,7 +7883,7 @@ impl AppState {
     pub fn enter_steers(&self) -> bool {
         let text = self.editor.text();
         self.busy
-            && self.selected_provider() != ModelProvider::OpenCode
+            && !self.selected_provider().is_acp()
             && !self.shell_mode
             && !(text.starts_with('/')
                 && !text.contains('\n')
@@ -8868,7 +8906,7 @@ impl AppState {
                 "Run a shell command"
             } else if self.provider_switch_pending() {
                 "Enter: queue for switched provider · Alt+Enter: queue"
-            } else if self.busy && self.selected_provider() == ModelProvider::OpenCode {
+            } else if self.busy && self.selected_provider().is_acp() {
                 "Enter: queue · Alt+Enter: queue"
             } else if self.busy {
                 "Enter: steer · Alt+Enter: queue"
@@ -9145,9 +9183,9 @@ impl AppState {
                 )
             } else if self
                 .selected_model()
-                .is_some_and(|model| model.model.starts_with("opencode:"))
+                .is_some_and(|model| ModelProvider::from_model(&model.model).is_acp())
             {
-                // OpenCode에는 사용량 출처가 없어 Codex 파일을 읽지 않는다.
+                // ACP 제공자에는 사용량 출처가 없어 Codex 파일을 읽지 않는다.
                 (None, None, None)
             } else {
                 read_codex_usage()
@@ -10541,7 +10579,7 @@ impl AppState {
                     None => "form",
                     Some(value) => value.as_str().unwrap_or(""),
                 };
-                let invalid_open_code_form = crate::open_code::is_open_code_request_id(&id)
+                let invalid_open_code_form = AcpAgent::of_request(&id).is_some()
                     && (mode != "form"
                         || !params.get("requestedSchema").is_some_and(|schema| {
                             schema.get("type").and_then(Value::as_str) == Some("object")
@@ -12218,6 +12256,7 @@ impl AppState {
                             "Codex" => "Codex error",
                             "Claude" => "Claude error",
                             "OpenCode" => "OpenCode error",
+                            "Antigravity" => "Antigravity error",
                             _ => "Provider error",
                         }
                     },
@@ -12564,7 +12603,7 @@ impl AppState {
         }
         // A prompt sent mid-compaction would race the summary the runtime is
         // still writing, so it waits in the queue like one sent during a turn.
-        if self.compacting() || (self.busy && self.selected_provider() == ModelProvider::OpenCode) {
+        if self.compacting() || (self.busy && self.selected_provider().is_acp()) {
             self.requeue(input);
             return Action::None;
         }
@@ -12672,6 +12711,25 @@ impl AppState {
                 return Action::None;
             }
         }
+        if self.selected_provider() == ModelProvider::Antigravity {
+            let command = parts.first().copied().unwrap_or_default();
+            let body = match command {
+                "/login" => Some(tr(
+                    "터미널에서 `agy login`을 실행한 뒤 /provider antigravity로 다시 연결하세요.",
+                    "Run `agy login` in a terminal, then reconnect with /provider antigravity.",
+                )),
+                "/logout" => Some(tr("터미널에서 `agy logout`을 실행하세요.", "Run `agy logout` in a terminal.")),
+                "/mcp" | "/plugins" | "/reload-plugins" | "/reload-skills" | "/skills" | "/rename" => Some(tr(
+                    "Antigravity provider에서는 아직 지원하지 않습니다.",
+                    "The Antigravity provider doesn't support this yet.",
+                )),
+                _ => None,
+            };
+            if let Some(body) = body {
+                self.push_notice(BlockKind::System, "Antigravity", format!("{command}\n{body}"));
+                return Action::None;
+            }
+        }
         match parts.first().copied().unwrap_or_default() {
             "/help" => {
                 let provider_help = if crate::open_code::PROVIDER_ENABLED {
@@ -12682,7 +12740,13 @@ impl AppState {
                 // The suggestion list already hides what the selected runtime
                 // cannot reach; `/help` lists the same set so the two agree.
                 let on_opencode = self.selected_provider() == ModelProvider::OpenCode;
-                let login_help = if on_opencode {
+                let on_antigravity = self.selected_provider() == ModelProvider::Antigravity;
+                let login_help = if on_antigravity {
+                    tr(
+                        "/login  Antigravity 로그인 방법\n/logout  Antigravity 로그아웃 방법\n",
+                        "/login  How to sign in to Antigravity\n/logout  How to sign out of Antigravity\n",
+                    )
+                } else if on_opencode {
                     tr(
                         "/login  OpenCode provider 연결·로그인\n",
                         "/login  Connect or sign in to an OpenCode provider\n",
@@ -12698,7 +12762,9 @@ impl AppState {
                         "/login  Sign in with a ChatGPT account\n/logout  Disconnect the account\n",
                     )
                 };
-                let integration_help = if on_opencode {
+                let integration_help = if on_antigravity {
+                    ""
+                } else if on_opencode {
                     tr(
                         "/skills  Skill 목록 보기·선택\n",
                         "/skills  Browse and select skills\n",
@@ -12714,10 +12780,11 @@ impl AppState {
                 } else {
                     tr("/fast  Fast 서비스 티어 전환\n", "/fast  Toggle the Fast service tier\n")
                 };
-                let rename_help = tr(
-                    "/rename NAME  세션 이름 바꾸기\n",
-                    "/rename NAME  Rename the session\n",
-                );
+                let rename_help = if on_antigravity {
+                    ""
+                } else {
+                    tr("/rename NAME  세션 이름 바꾸기\n", "/rename NAME  Rename the session\n")
+                };
                 let effort_help = if self
                     .selected_model()
                     .is_some_and(|model| !model.efforts.is_empty())
@@ -12730,8 +12797,8 @@ impl AppState {
                     BlockKind::System,
                     "Commands",
                     tr(
-                        format!("/provider [claude|codex|opencode]  provider 선택\n/provider [claude|codex|opencode] MODEL  provider와 모델 선택\n/model [MODEL] [EFFORT]  현재 provider의 모델과 effort 선택\n{provider_help}{fast_help}/auto-knowledge [on|off]  지식 자동 기록 켜기·끄기\n{effort_help}/Response [All|Completed]  응답 압축 방식\n/shell [hide|collapse|expand]  Shell 표시 방식\n/diff [hide|collapse|expand]  Diff 표시 방식\n/vibemode [off|on|super]  응답·Shell·Diff 표시 한 번에 설정\n/theme [minimal|soft|dark|gray|softpink|midnight]  화면 테마\n/language [korean|english]  화면 언어\n/skin  모델 색 스킨\n/agent [builder|planner|goal-runner|reviewer|researcher]  에이전트 역할 선택\n/statusline  하단 상태줄 항목 표시\n/side-panel  우측 사이드패널 열기·닫기\n{integration_help}/btw [MESSAGE]  임시 사이드 대화\n/compact  컨텍스트 압축\n/copy  마지막 답변 복사\n/worktree [NAME]  git 작업 트리에서 대화 이어 가기\n/resume [SESSION]  이전 세션 선택\n/continue  /resume 별칭\n{rename_help}/new  새 대화\n/clear  /new 별칭\n{login_help}/status  현재 설정\n/usage  사용 한도\n/quit  종료\n/exit  /quit 별칭\n\n$  Plugin·Skill·App 검색\n@  Plugin·Skill·파일·폴더 검색\nEsc 또는 Ctrl+C  실행 중단\nCtrl+Enter / Shift+Enter  줄바꿈\nTab  에이전트 역할 전환\nAlt+Enter  응답 중 프롬프트 대기열에 추가\nCtrl+Z / Ctrl+Y  입력 실행 취소·다시 실행\nCtrl+S  입력 초안 보관·되돌리기\nCtrl+R  프롬프트 이력 검색\nShift+Space 또는 Alt+W  작업 단계 접기/펴기\nAlt+P  우측 사이드패널 열기·닫기(폭은 패널 머리글의 [◀][▶])\nShift+Tab  Claude 권한 모드 전환"),
-                        format!("/provider [claude|codex|opencode]  Select a provider\n/provider [claude|codex|opencode] MODEL  Select a provider and model\n/model [MODEL] [EFFORT]  Select the current provider's model and effort\n{provider_help}{fast_help}/auto-knowledge [on|off]  Turn automatic knowledge recording on or off\n{effort_help}/Response [All|Completed]  Response compression\n/shell [hide|collapse|expand]  Shell display\n/diff [hide|collapse|expand]  Diff display\n/vibemode [off|on|super]  Set response, shell, and diff display at once\n/theme [minimal|soft|dark|gray|softpink|midnight]  Screen theme\n/language [korean|english]  Screen language\n/skin  Model color skin\n/agent [builder|planner|goal-runner|reviewer|researcher]  Choose the agent role\n/statusline  Status line items\n/side-panel  Open or close the right side panel\n{integration_help}/btw [MESSAGE]  Ephemeral side conversation\n/compact  Compact the context\n/copy  Copy the last response\n/worktree [NAME]  Continue the conversation in a git worktree\n/resume [SESSION]  Pick an earlier session\n/continue  Alias for /resume\n{rename_help}/new  New conversation\n/clear  Alias for /new\n{login_help}/status  Current settings\n/usage  Usage limits\n/quit  Quit\n/exit  Alias for /quit\n\n$  Search plugins, skills, and apps\n@  Search plugins, skills, files, and folders\nEsc or Ctrl+C  Stop the run\nCtrl+Enter / Shift+Enter  New line\nTab  Switch the agent role\nAlt+Enter  Queue a prompt while a response runs\nCtrl+Z / Ctrl+Y  Undo or redo input\nCtrl+S  Stash or restore the input draft\nCtrl+R  Search prompt history\nShift+Space or Alt+W  Collapse or expand task steps\nAlt+P  Open or close the right side panel (resize with [◀][▶] in the panel header)\nShift+Tab  Switch the Claude permission mode"),
+                        format!("/provider [claude|codex|opencode|antigravity]  provider 선택\n/provider [claude|codex|opencode|antigravity] MODEL  provider와 모델 선택\n/model [MODEL] [EFFORT]  현재 provider의 모델과 effort 선택\n{provider_help}{fast_help}/auto-knowledge [on|off]  지식 자동 기록 켜기·끄기\n{effort_help}/Response [All|Completed]  응답 압축 방식\n/shell [hide|collapse|expand]  Shell 표시 방식\n/diff [hide|collapse|expand]  Diff 표시 방식\n/vibemode [off|on|super]  응답·Shell·Diff 표시 한 번에 설정\n/theme [minimal|soft|dark|gray|softpink|midnight]  화면 테마\n/language [korean|english]  화면 언어\n/skin  모델 색 스킨\n/agent [builder|planner|goal-runner|reviewer|researcher]  에이전트 역할 선택\n/statusline  하단 상태줄 항목 표시\n/side-panel  우측 사이드패널 열기·닫기\n{integration_help}/btw [MESSAGE]  임시 사이드 대화\n/compact  컨텍스트 압축\n/copy  마지막 답변 복사\n/worktree [NAME]  git 작업 트리에서 대화 이어 가기\n/resume [SESSION]  이전 세션 선택\n/continue  /resume 별칭\n{rename_help}/new  새 대화\n/clear  /new 별칭\n{login_help}/status  현재 설정\n/usage  사용 한도\n/quit  종료\n/exit  /quit 별칭\n\n$  Plugin·Skill·App 검색\n@  Plugin·Skill·파일·폴더 검색\nEsc 또는 Ctrl+C  실행 중단\nCtrl+Enter / Shift+Enter  줄바꿈\nTab  에이전트 역할 전환\nAlt+Enter  응답 중 프롬프트 대기열에 추가\nCtrl+Z / Ctrl+Y  입력 실행 취소·다시 실행\nCtrl+S  입력 초안 보관·되돌리기\nCtrl+R  프롬프트 이력 검색\nShift+Space 또는 Alt+W  작업 단계 접기/펴기\nAlt+P  우측 사이드패널 열기·닫기(폭은 패널 머리글의 [◀][▶])\nShift+Tab  Claude 권한 모드 전환"),
+                        format!("/provider [claude|codex|opencode|antigravity]  Select a provider\n/provider [claude|codex|opencode|antigravity] MODEL  Select a provider and model\n/model [MODEL] [EFFORT]  Select the current provider's model and effort\n{provider_help}{fast_help}/auto-knowledge [on|off]  Turn automatic knowledge recording on or off\n{effort_help}/Response [All|Completed]  Response compression\n/shell [hide|collapse|expand]  Shell display\n/diff [hide|collapse|expand]  Diff display\n/vibemode [off|on|super]  Set response, shell, and diff display at once\n/theme [minimal|soft|dark|gray|softpink|midnight]  Screen theme\n/language [korean|english]  Screen language\n/skin  Model color skin\n/agent [builder|planner|goal-runner|reviewer|researcher]  Choose the agent role\n/statusline  Status line items\n/side-panel  Open or close the right side panel\n{integration_help}/btw [MESSAGE]  Ephemeral side conversation\n/compact  Compact the context\n/copy  Copy the last response\n/worktree [NAME]  Continue the conversation in a git worktree\n/resume [SESSION]  Pick an earlier session\n/continue  Alias for /resume\n{rename_help}/new  New conversation\n/clear  Alias for /new\n{login_help}/status  Current settings\n/usage  Usage limits\n/quit  Quit\n/exit  Alias for /quit\n\n$  Search plugins, skills, and apps\n@  Search plugins, skills, files, and folders\nEsc or Ctrl+C  Stop the run\nCtrl+Enter / Shift+Enter  New line\nTab  Switch the agent role\nAlt+Enter  Queue a prompt while a response runs\nCtrl+Z / Ctrl+Y  Undo or redo input\nCtrl+S  Stash or restore the input draft\nCtrl+R  Search prompt history\nShift+Space or Alt+W  Collapse or expand task steps\nAlt+P  Open or close the right side panel (resize with [◀][▶] in the panel header)\nShift+Tab  Switch the Claude permission mode"),
                     ),
                 ));
                 Action::None
@@ -12744,14 +12811,13 @@ impl AppState {
                 "claude" => self.apply_runtime_choice(0),
                 "codex" => self.apply_runtime_choice(1),
                 "opencode" if crate::open_code::PROVIDER_ENABLED => self.apply_runtime_choice(2),
+                // `anti`와 `agy`는 `/p`처럼 도움말과 제안에 싣지 않는 단축어다.
+                "antigravity" | "anti" | "agy" => self.apply_runtime_choice(3),
                 _ => {
                     self.committed.push(Block::new(
                         BlockKind::Error,
                         "Usage",
-                        tr(
-                            "/provider [claude|codex|opencode]\n/provider [claude|codex|opencode] MODEL",
-                            "/provider [claude|codex|opencode]\n/provider [claude|codex|opencode] MODEL",
-                        ),
+                        PROVIDER_USAGE,
                     ));
                     Action::None
                 }
@@ -12788,14 +12854,15 @@ impl AppState {
                             self.apply_runtime_choice(2)
                         }
                     }
+                    "antigravity" | "anti" | "agy" => {
+                        self.pending_provider_model = Some((ModelProvider::Antigravity, query.to_owned()));
+                        self.apply_runtime_choice(3)
+                    }
                     _ => {
                         self.committed.push(Block::new(
                             BlockKind::Error,
                             "Usage",
-                            tr(
-                                "/provider [claude|codex|opencode]\n/provider [claude|codex|opencode] MODEL",
-                                "/provider [claude|codex|opencode]\n/provider [claude|codex|opencode] MODEL",
-                            ),
+                            PROVIDER_USAGE,
                         ));
                         Action::None
                     }
@@ -12805,10 +12872,7 @@ impl AppState {
                 self.committed.push(Block::new(
                     BlockKind::Error,
                     "Usage",
-                    tr(
-                        "/provider [claude|codex|opencode]\n/provider [claude|codex|opencode] MODEL",
-                        "/provider [claude|codex|opencode]\n/provider [claude|codex|opencode] MODEL",
-                    ),
+                    PROVIDER_USAGE,
                 ));
                 Action::None
             }
@@ -13432,7 +13496,7 @@ impl AppState {
         }
         let body = if lines.is_empty() {
             // 한도를 알려 주는 제공자가 값을 못 받았을 때와 아예 알려 주지 않는 제공자를 구분한다.
-            if self.selected_provider() == ModelProvider::OpenCode {
+            if self.selected_provider().is_acp() {
                 tr(
                     "이 제공자는 사용량 정보를 제공하지 않습니다.".to_owned(),
                     "This provider doesn't report usage.".to_owned(),
@@ -13465,6 +13529,10 @@ impl AppState {
         let permissions = self
             .claude_permission_mode()
             .map(|mode| format!("{} ({})", mode.label(), mode.wire()))
+            .or_else(|| {
+                (self.selected_provider() == ModelProvider::Antigravity)
+                    .then(|| "Ask before edits and commands".to_owned())
+            })
             .unwrap_or_else(|| {
                 format!(
                     "{} ({})",
@@ -13473,7 +13541,7 @@ impl AppState {
                 )
             });
         let connections = format!(
-            "Claude {} · Codex {} · OpenCode {}",
+            "Claude {} · Codex {} · OpenCode {} · Antigravity {}",
             if self.claude_provider_enabled {
                 "Connected"
             } else {
@@ -13485,6 +13553,11 @@ impl AppState {
                 "Off"
             },
             if self.opencode_provider_connected {
+                "Connected"
+            } else {
+                "Off"
+            },
+            if self.antigravity_loaded() {
                 "Connected"
             } else {
                 "Off"
@@ -13793,7 +13866,7 @@ impl AppState {
                         self.pending = Some(PendingInteraction::RuntimePicker { selected });
                         return self.toggle_runtime_connection(selected);
                     }
-                    KeyCode::Char(ch @ '1'..='3') => {
+                    KeyCode::Char(ch @ '1'..='4') => {
                         let row = ch.to_digit(10).unwrap_or(1) as usize - 1;
                         return self.apply_runtime_choice(row);
                     }
@@ -15260,7 +15333,7 @@ impl AppState {
                     })
                     .collect(),
                 slider: None,
-                hint: "1-3 Select  ·  ↑↓ Move  ·  Enter Use  ·  Space Toggle connection  ·  Esc Close"
+                hint: "1-4 Select  ·  ↑↓ Move  ·  Enter Use  ·  Space Toggle connection  ·  Esc Close"
                     .to_owned(),
                 style: OverlayStyle::Picker,
                 input: None,
@@ -17049,6 +17122,16 @@ impl AppState {
             let effort = effort.unwrap_or_else(|| model.default_effort.clone());
             let value = format!("{} {effort}", model.model);
             self.provider_default_models.insert(key, value.clone());
+            return Action::PersistProviderModelDefault { key, value };
+        }
+        // 실행 중인 이전 버전은 `antigravity:`를 Codex 모델로 읽으므로 함께 쓰는 기본값에는 남기지 않는다.
+        if ModelProvider::from_model(&model.model) == ModelProvider::Antigravity {
+            let value = format!("{} {}", model.model, self.selected_effort);
+            self.provider_default_models.insert(key, value.clone());
+            self.push_notice(BlockKind::Warning, "Default model", tr(
+                "Antigravity 안에서만 기본값으로 저장했습니다. 새로 시작할 때의 기본 모델은 바뀌지 않습니다.",
+                "Saved as the default within Antigravity only. The startup default model is unchanged.",
+            ));
             return Action::PersistProviderModelDefault { key, value };
         }
         // The overall default is also its provider's, so switching away and
@@ -19008,13 +19091,7 @@ impl AppState {
 
     fn welcome_view(&self) -> WelcomeView {
         WelcomeView {
-            provider: if self.selected_model_name().starts_with("claude:") {
-                "Claude".to_owned()
-            } else if self.selected_model_name().starts_with("opencode:") {
-                "OpenCode".to_owned()
-            } else {
-                "Codex".to_owned()
-            },
+            provider: self.selected_provider().label().to_owned(),
             plan: self.account_plan.plan_display(),
             credits: self.account_plan.credit_lines(),
             cwd: self.cwd.clone(),
@@ -20076,6 +20153,15 @@ fn dollar_completion_panel_title(
         }
         (CompletionSource::Provider, ModelProvider::OpenCode) => {
             "Skills\u{001e}  User     Plugins   [ OpenCode ]"
+        }
+        (CompletionSource::User, ModelProvider::Antigravity) => {
+            "Skills\u{001e}[ User ]   Plugins     Antigravity"
+        }
+        (CompletionSource::Plugin, ModelProvider::Antigravity) => {
+            "Skills\u{001e}  User   [ Plugins ]   Antigravity"
+        }
+        (CompletionSource::Provider, ModelProvider::Antigravity) => {
+            "Skills\u{001e}  User     Plugins   [ Antigravity ]"
         }
     }
 }
@@ -21584,13 +21670,7 @@ fn relative_time(timestamp: u64) -> String {
 /// Which runtime a model runs on. Only the family matters: a conversation is
 /// pinned to the runtime that owns its session.
 fn model_runtime(model: &str) -> &'static str {
-    if crate::claude::is_claude_model(model) {
-        "Claude"
-    } else if crate::open_code::is_open_code_model(model) {
-        "OpenCode"
-    } else {
-        "Codex"
-    }
+    ModelProvider::from_model(model).label()
 }
 
 /// The composer's editor, with this folder's earlier prompts ready for up/down
@@ -31024,7 +31104,7 @@ mod tests {
             "/login",
             "/skills",
             "/rename NAME",
-            "/provider [claude|codex|opencode] MODEL",
+            "/provider [claude|codex|opencode|antigravity] MODEL",
         ] {
             assert!(help.contains(command), "{command}");
         }
@@ -32469,9 +32549,9 @@ mod tests {
             assert!(
                 error
                     .body
-                    .contains("/provider [claude|codex|opencode] MODEL")
+                    .contains("/provider [claude|codex|opencode|antigravity] MODEL")
             );
-            assert!(!error.body.contains("[claude|codex|opencode] [MODEL]"));
+            assert!(!error.body.contains("[claude|codex|opencode|antigravity] [MODEL]"));
             assert_eq!(state.selected_model_name(), model);
         }
         state.run_slash_command("/model missing-model");
@@ -40109,7 +40189,8 @@ mod tests {
             [
                 "1. Claude · Connected",
                 "2. Codex · Connected",
-                "3. OpenCode · Not connected"
+                "3. OpenCode · Not connected",
+                "4. Antigravity · Not connected",
             ]
         );
         assert!(overlay.lines[0].selected);
@@ -40229,7 +40310,8 @@ mod tests {
             [
                 "1. Claude · Not connected",
                 "2. Codex · Not connected",
-                "3. OpenCode · Not connected"
+                "3. OpenCode · Not connected",
+                "4. Antigravity · Not connected",
             ]
         );
         state.pending = None;
@@ -41341,5 +41423,55 @@ mod tests {
         assert_eq!(format_elapsed(229), "3m 49s");
         assert_eq!(format_elapsed(3_600), "1h 0m 0s");
         assert_eq!(format_elapsed(3_829), "1h 3m 49s");
+    }
+
+    #[test]
+    fn choosing_antigravity_connects_first_then_runs_its_cheapest_effort() {
+        let mut state = AppState::new(
+            String::new(), "cwd".to_owned(), "account".to_owned(),
+            vec![test_model("claude:sonnet", "Claude Sonnet", true)], "claude:sonnet", Some("high"),
+        );
+        state.claude_provider_enabled = true;
+        state.run_slash_command("/provider");
+        let rows = |state: &AppState| state.overlay_view().unwrap().lines.iter().map(|line| line.text.clone()).collect::<Vec<_>>();
+        assert_eq!(rows(&state)[3], "4. Antigravity · Not connected");
+        assert!(matches!(state.handle_key(KeyEvent::from(KeyCode::Char('4'))), Action::ActivateAntigravity));
+        for command in ["/p anti", "/p agy", "/provider anti", "/provider AGY", "/provider agy gemini-helium",
+            "/provider antigravity gemini-4-hydrogen"]
+        {
+            assert!(matches!(state.run_slash_command(command), Action::ActivateAntigravity), "{command}");
+        }
+        state.run_slash_command("/provider ant");
+        assert_eq!(state.committed.last().unwrap().title, "Usage");
+        assert!(!["anti]", "|anti|", "agy"].iter().any(|alias| PROVIDER_USAGE.contains(alias)));
+        for typed in ["/p", "/p a", "/p anti", "/provider agy"] {
+            state.editor.set_text(typed);
+            assert!(state.matching_slash_commands().iter().all(|command| command.name.starts_with(typed)), "{typed}");
+        }
+        state.editor.set_text("");
+        state.clear_pending_provider_model();
+
+        let models = ["gemini-helium", "gemini-4-hydrogen"].map(|name| ModelInfo::from_value(&json!({
+            "id": format!("antigravity:{name}"), "model": format!("antigravity:{name}"), "displayName": name,
+            "defaultReasoningEffort": "low",
+            "supportedReasoningEfforts": [{ "reasoningEffort": "low" }, { "reasoningEffort": "high" }]
+        })).unwrap());
+        state.replace_antigravity_models(models.to_vec());
+        state.switch_to_antigravity();
+        assert_eq!(state.selected_model_name(), "antigravity:gemini-helium");
+        assert_eq!(state.selected_effort, "low");
+        assert_eq!(state.welcome_view().provider, "Antigravity");
+        assert!(!state.enter_steers());
+        state.run_slash_command("/provider");
+        assert_eq!(rows(&state)[3], "4. Antigravity · Connected");
+        state.handle_key(KeyEvent::from(KeyCode::Esc));
+
+        // 공용 기본 모델은 실행 중인 이전 버전도 읽으므로 바꾸지 않는다.
+        for scope in ModelScope::CHOICES {
+            assert!(!matches!(state.apply_model_scope(state.selected_model, 0, scope), Action::PersistModelDefault { .. }));
+        }
+        for command in ["/mcp", "/plugins", "/skills", "/rename 이름", "/login", "/logout"] {
+            assert!(matches!(state.run_slash_command(command), Action::None), "{command}");
+        }
     }
 }
