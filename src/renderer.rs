@@ -41,7 +41,7 @@ use crate::{
     },
     syntax::{self, SyntaxKind},
     terminal_width::{
-        GRAPHEME_WIDTH_SIGNAL, UnicodeWidthChar, UnicodeWidthStr, cell_units, circled_decimal,
+        GRAPHEME_WIDTH_SIGNAL, UnicodeWidthChar, UnicodeWidthStr, cell_units,
         console_width, display_unit, is_console_only_invisible, use_devezcode_graphemes,
         use_devezcode_paw_width, width_may_differ_on_host, wrap_ascii_space, wrap_width,
     },
@@ -1207,6 +1207,16 @@ struct ComposerSelection {
     /// Screen row the composer's first prompt row was painted on.
     first_row: usize,
     layout: ComposerLayout,
+}
+
+impl ComposerSelection {
+    /// 화면의 `row`행이 폭 때문에 접혀 다음 행으로 이어지는지. 직접 넣은 줄바꿈은 두 행의 위치 사이에
+    /// 글자 하나를 남긴다.
+    fn folds_after(&self, row: usize) -> bool {
+        row.checked_sub(self.first_row)
+            .and_then(|offset| self.layout.rows.get(offset..offset + 2))
+            .is_some_and(|rows| rows[0].end == rows[1].start)
+    }
 }
 
 /// One resolved terminal cell. Desktop Rex can draw a rule in the last column with autowrap disabled.
@@ -3450,11 +3460,18 @@ impl Renderer {
         } else {
             &self.previous_lines
         };
+        let composer = self
+            .composer_selection
+            .as_ref()
+            .filter(|_| !self.selection_in_panel && !self.selection_in_transcript);
         source
             .iter()
-            .map(|line| CopyLine {
+            .enumerate()
+            .map(|(row, line)| CopyLine {
                 text: painted_line_text(line),
-                join_next: copy_joins_next(line),
+                // 입력창은 글자 단위로 접혀 접힌 자리에서 빠지는 공백이 없다.
+                join_next: copy_joins_next(line)
+                    .or_else(|| composer?.folds_after(row).then_some(0)),
                 marker_width: 0,
                 prefix_width: UnicodeWidthStr::width(line.prefix.as_str()),
                 content_columns: selectable_content_columns(line),
@@ -5277,7 +5294,7 @@ impl Renderer {
         for line in lines {
             if tagged {
                 let marker_skip = 0;
-                let join_next = usize::from(copy_joins_next(line));
+                let join_next = usize::from(copy_joins_next(line).is_some());
                 let prefix_width = UnicodeWidthStr::width(line.prefix.as_str());
                 queue!(
                     self.out,
@@ -5939,7 +5956,7 @@ fn paint_line_into_frame(
         bold_hover,
     );
     for (index, span) in line.tail.iter().enumerate() {
-        if span.tone == Tone::CopyJoin {
+        if matches!(span.tone, Tone::CopyJoin(_)) {
             continue;
         }
         let span_start = column;
@@ -6890,6 +6907,10 @@ fn compose_screen(
 }
 
 const RESPONSE_BULLET_PREFIX: &str = "• ";
+/// 인용 줄 앞에 붙는 막대.
+const QUOTE_PREFIX: &str = "  │ ";
+/// 답변이 인용으로 시작하면 응답 점 바로 뒤에 두는 막대.
+const QUOTE_BAR: &str = "│ ";
 /// 긴 답변 끝의 결론 줄 앞에 붙는 막대.
 const CONCLUSION_PREFIX: &str = "  ▌ ";
 /// 결론 줄은 Builder만 쓰므로 막대와 제목도 Builder 색이다.
@@ -7176,7 +7197,8 @@ enum Tone {
     PlanShimmer(Rgb, u8),
     /// The oldest row still visible while progress messages fold upward.
     ResponseTransition(Rgb, u8),
-    CopyJoin,
+    /// 화면 폭 때문에 접힌 줄 끝의 빈 표시. 복사할 때 되살릴, 접힌 자리에서 빠진 공백의 수를 담는다.
+    CopyJoin(u16),
 }
 
 /// What a left click on a painted row means. The overlay row index is the
@@ -8240,7 +8262,7 @@ fn painted_line_text(line: &PaintLine) -> String {
         .chain(
             line.tail
                 .iter()
-                .filter(|span| span.tone != Tone::CopyJoin)
+                .filter(|span| !matches!(span.tone, Tone::CopyJoin(_)))
                 .map(|span| span.text.as_str()),
         )
         .collect()
@@ -8292,9 +8314,13 @@ fn selectable_content_columns(line: &PaintLine) -> Option<Range<usize>> {
         let start = UnicodeWidthStr::width(line.prefix.as_str());
         return Some(start..content.end.max(start));
     }
-    // 결론 막대는 장식이라 복사하지 않는다.
-    if line.prefix == CONCLUSION_PREFIX && line.prefix_tone == CONCLUSION_TONE {
-        let start = UnicodeWidthStr::width(CONCLUSION_PREFIX);
+    // 결론과 인용 막대는 장식이라 복사하지 않는다. 두 막대와 응답 점 뒤의 막대는 폭이 같다.
+    if matches!(
+        (line.prefix.as_str(), line.prefix_tone),
+        (CONCLUSION_PREFIX, CONCLUSION_TONE) | (QUOTE_PREFIX, Tone::Muted)
+    ) || (line.prefix == RESPONSE_BULLET_PREFIX && line.text == QUOTE_BAR && line.tone == Tone::Muted)
+    {
+        let start = UnicodeWidthStr::width(QUOTE_PREFIX);
         return Some(start..content.end.max(start));
     }
     let columns = composer_content_columns(line).or_else(|| {
@@ -8534,11 +8560,33 @@ fn stable_streaming_markdown_body(body: &str) -> String {
     let marker = body[line_start..content_end].trim_start();
     let unfinished_at_physical_end = content_end == body.len()
         && (unfinished_marker_only(marker.trim_end()) || unfinished_conclusion_label(marker));
-    if unfinished_at_physical_end || marker.starts_with("```") {
+    if unfinished_at_physical_end || next_code_fence(0, marker).is_some() {
         body[..line_start].to_owned()
     } else {
         body.to_owned()
     }
+}
+
+/// 이 줄이 코드 블록을 열거나 닫으면 그 뒤의 상태를 돌려준다. 상태는 열린 울타리의 백틱 수이고
+/// 0이면 코드 밖이다. 더 짧은 울타리나 언어 이름이 붙은 울타리는 바깥 블록을 닫지 못하는 내용이다.
+fn next_code_fence(open: usize, line: &str) -> Option<usize> {
+    let line = line.trim();
+    let info = line.trim_start_matches('`');
+    let ticks = line.len() - info.len();
+    if ticks < 3 || info.contains('`') {
+        None
+    } else if open == 0 {
+        Some(ticks)
+    } else {
+        (ticks >= open && info.is_empty()).then_some(0)
+    }
+}
+
+/// 인용 안에서 열린 코드 블록의 상태. 인용이 끝나면 그 안의 코드 블록도 끝난다.
+fn next_quote_fence(open: usize, line: &str) -> usize {
+    line.trim_start()
+        .strip_prefix('>')
+        .map_or(0, |quote| next_code_fence(open, quote).unwrap_or(open))
 }
 
 /// 결론 줄의 머리말(`> **Point:**`) 뒤의 글. 일반 마크다운 화면(휴대폰, `/copy`)에서도
@@ -13077,7 +13125,7 @@ fn block_lines_with_mode_at(
         return lines;
     }
 
-    let mut code = false;
+    let mut fence = 0;
     let mut code_language = String::new();
     let body = if conversational {
         without_stray_leading_spaces(without_leading_english_filler(&block.body))
@@ -13108,22 +13156,29 @@ fn block_lines_with_mode_at(
     let is_streaming_line = |index: usize| {
         streaming && conversational && index + 1 == raw_lines.len() && !body.ends_with(['\r', '\n'])
     };
+    let mut list_indents = Vec::new();
+    let mut quote_fence = 0;
     let mut line_index = 0;
     while let Some(raw_line) = raw_lines.get(line_index).copied() {
         let streaming_line = is_streaming_line(line_index);
         let trimmed = raw_line.trim_start();
-        if let Some(language) = trimmed.strip_prefix("```") {
-            if code {
-                code_language.clear();
-            } else {
-                code_language = language.trim().to_ascii_lowercase();
-            }
-            code = !code;
+        if let Some(next) = next_code_fence(fence, trimmed) {
+            // 닫는 울타리에는 언어 이름이 없어 이전 언어도 함께 지워진다.
+            code_language = trimmed.trim_start_matches('`').trim().to_ascii_lowercase();
+            fence = next;
             line_index += 1;
             continue;
         }
+        let quote_code = quote_fence > 0;
+        quote_fence = if fence == 0 { next_quote_fence(quote_fence, raw_line) } else { 0 };
+        let list_depth = if fence == 0 {
+            // 좁은 화면에서 들여쓰기가 글 자리를 다 차지하지 않게 한다.
+            markdown_list_depth(&mut list_indents, raw_line).min(usize::from(conversational_width) / 6)
+        } else {
+            0
+        };
 
-        if code {
+        if fence > 0 {
             let (prefix, prefix_tone) =
                 body_prefix(&mut first_content, marker, tone, "  ", Tone::Muted);
             let path = raw_line.trim();
@@ -13163,8 +13218,8 @@ fn block_lines_with_mode_at(
                 expand_circled && code_language == "text" && allows_decimal_expansion(raw_line),
             ));
         } else if let Some(separator) = raw_lines.get(line_index + 1)
-            && let Some(header) = markdown_table_cells(raw_line)
-            && let Some(alignments) = markdown_table_alignments(separator, header.len())
+            && let Some(alignments) = markdown_table_alignments(separator)
+            && let Some(header) = markdown_table_row(raw_line, alignments.len())
         {
             let table_start = line_index;
             let table_first = first_content;
@@ -13172,11 +13227,8 @@ fn block_lines_with_mode_at(
             line_index += 2;
             while let Some(row) = raw_lines
                 .get(line_index)
-                .and_then(|line| markdown_table_cells(line))
+                .and_then(|line| markdown_table_row(line, alignments.len()))
             {
-                if row.len() != rows[0].len() {
-                    break;
-                }
                 rows.push(row);
                 line_index += 1;
             }
@@ -13189,6 +13241,7 @@ fn block_lines_with_mode_at(
                 &alignments,
                 content_tone,
                 conversational_width,
+                is_streaming_line(line_index - 1),
                 expand_circled,
             ) {
                 // One extra row on each side so a table stands apart from the surrounding text.
@@ -13215,13 +13268,13 @@ fn block_lines_with_mode_at(
                 expand_circled,
             ));
             line_index = table_start;
-        } else if trimmed.starts_with('#') {
+        } else if let Some(heading) = markdown_heading(trimmed) {
             let (prefix, prefix_tone) =
                 body_prefix(&mut first_content, marker, tone, "  ", Tone::Muted);
             lines.extend(markdown_line(
                 &prefix,
                 prefix_tone,
-                trimmed.trim_start_matches('#').trim_start(),
+                heading,
                 Tone::MarkdownHeading,
                 true,
                 conversational_width,
@@ -13232,15 +13285,20 @@ fn block_lines_with_mode_at(
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
         {
-            let continuation_prefix = if conversational { "  " } else { "  - " };
+            // 최상위 항목은 응답 점과 여백으로 구분되고, 하위 항목은 들여쓰기와 표식으로 상위 항목과 구분한다.
+            let continuation_prefix = if conversational && list_depth == 0 {
+                "  ".to_owned()
+            } else {
+                format!("  {}- ", "  ".repeat(list_depth))
+            };
             let (prefix, prefix_tone) = body_prefix(
                 &mut first_content,
                 marker,
                 tone,
-                continuation_prefix,
+                &continuation_prefix,
                 Tone::Plain,
             );
-            lines.extend(markdown_line(
+            let mut rows = markdown_line(
                 &prefix,
                 prefix_tone,
                 item,
@@ -13249,7 +13307,12 @@ fn block_lines_with_mode_at(
                 conversational_width,
                 streaming_line,
                 expand_circled,
-            ));
+            );
+            if list_depth > 0 {
+                // 들여쓰기와 표식을 글로 두어 복사해도 상하 관계가 남게 한다.
+                move_prefix_into_text(&mut rows[0], "  ", &prefix[2..], content_tone);
+            }
+            lines.extend(rows);
         } else if let Some(text) = conclusion_quote(trimmed).filter(|_| conversational) {
             // 말풍선 배치에는 응답 점이 없으므로 첫 줄에도 막대를 그린다.
             first_content &= !chat_layout;
@@ -13290,32 +13353,54 @@ fn block_lines_with_mode_at(
                 text = next.trim();
                 line_index += 1;
             }
-        } else if let Some(quote) = trimmed.strip_prefix("> ") {
-            let (prefix, prefix_tone) =
-                body_prefix(&mut first_content, marker, tone, "  │ ", Tone::Muted);
-            lines.extend(wrapped_line_with_continuation(
-                &prefix,
-                &" ".repeat(UnicodeWidthStr::width(prefix.as_str())),
-                prefix_tone,
-                quote,
-                Tone::Muted,
-                false,
-                conversational_width,
-                expand_circled,
-            ));
+        } else if let Some(quote) = trimmed
+            .strip_prefix("> ")
+            // 문단 사이의 빈 인용 줄은 공백 없이 온다. `>= 5` 같은 글은 인용이 아니다.
+            .or_else(|| (trimmed == ">").then_some(""))
+        {
+            let bullet = std::mem::take(&mut first_content) && !chat_layout;
+            let mut rows = if quote_code || quote_fence > 0 {
+                // 인용한 코드의 기호는 서식이 아니라 내용이다.
+                wrapped_line(QUOTE_PREFIX, Tone::Muted, quote, Tone::Muted, false, conversational_width)
+            } else {
+                markdown_line(
+                    QUOTE_PREFIX,
+                    Tone::Muted,
+                    quote,
+                    Tone::Muted,
+                    false,
+                    conversational_width,
+                    streaming_line,
+                    // 터미널이 직접 링크로 잇는 주소의 글자는 바꾸지 않는다.
+                    expand_circled && !quote.contains("://"),
+                )
+            };
+            for row in &mut rows {
+                row.prefix = QUOTE_PREFIX.to_owned();
+            }
+            if bullet {
+                rows[0].prefix_tone = tone;
+                move_prefix_into_text(&mut rows[0], marker, QUOTE_BAR, Tone::Muted);
+            }
+            lines.extend(rows);
         } else {
+            let indent = "  ".repeat(list_depth + 1);
             let (prefix, prefix_tone) =
-                body_prefix(&mut first_content, marker, tone, "  ", Tone::Muted);
-            lines.extend(markdown_line(
+                body_prefix(&mut first_content, marker, tone, &indent, Tone::Muted);
+            let mut rows = markdown_line(
                 &prefix,
                 prefix_tone,
-                raw_line,
+                if list_depth > 0 { trimmed } else { raw_line },
                 content_tone,
                 false,
                 conversational_width,
                 streaming_line,
                 expand_circled,
-            ));
+            );
+            if list_depth > 0 {
+                move_prefix_into_text(&mut rows[0], "  ", &prefix[2..], content_tone);
+            }
+            lines.extend(rows);
         }
         line_index += 1;
     }
@@ -13328,15 +13413,82 @@ fn block_lines_with_mode_at(
     }
 }
 
-fn markdown_table_cells(line: &str) -> Option<Vec<String>> {
+/// `#1234`나 `#include`처럼 공백 없이 이어지는 글은 제목이 아니다.
+fn markdown_heading(line: &str) -> Option<&str> {
+    let text = line.trim_start_matches('#');
+    ((1..=6).contains(&(line.len() - text.len()))
+        && (text.is_empty() || text.starts_with([' ', '\t'])))
+    .then(|| text.trim_start())
+}
+
+/// 목록 항목이면 상위 항목의 수를, 아니면 0을 돌려준다. `indents`에는 지금 이어지는
+/// 상위 항목들의 들여쓰기가 쌓이며, 들여쓰지 않은 다른 글이 오면 목록이 끝난다.
+fn markdown_list_depth(indents: &mut Vec<usize>, line: &str) -> usize {
+    let item = line.trim_start();
+    if item.is_empty() {
+        return 0;
+    }
+    let indent = line[..line.len() - item.len()]
+        .chars()
+        .map(|ch| if ch == '\t' { TAB_STOP } else { 1 })
+        .sum::<usize>();
+    let number_end = item.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    let ordered = number_end.len() < item.len()
+        && (number_end.starts_with(". ") || number_end.starts_with(") "));
+    if !ordered && !item.starts_with("- ") && !item.starts_with("* ") {
+        if indent == 0 {
+            indents.clear();
+        }
+        return 0;
+    }
+    while indents.last().is_some_and(|parent| parent + 2 > indent) {
+        indents.pop();
+    }
+    indents.push(indent);
+    indents.len() - 1
+}
+
+/// 칸 수가 `columns`인 표의 행. 서로 다른 칸의 백틱이 우연히 짝을 이루면 칸이 합쳐지므로,
+/// 칸 수가 맞지 않을 때는 코드를 살피지 않고 다시 나눈다.
+fn markdown_table_row(line: &str, columns: usize) -> Option<Vec<String>> {
+    [true, false]
+        .into_iter()
+        .filter_map(|keep_code| markdown_table_cells(line, keep_code))
+        .find(|cells| cells.len() == columns)
+}
+
+fn markdown_table_cells(line: &str, keep_code: bool) -> Option<Vec<String>> {
     let line = line.trim();
     if !line.contains('|') {
         return None;
     }
     let line = line.strip_prefix('|').unwrap_or(line);
-    let line = line.strip_suffix('|').unwrap_or(line);
-    let cells = line
-        .split('|')
+    // 코드 안의 세로줄과 `\|`는 칸을 나누지 않는 글자다.
+    let mut cells = vec![String::new()];
+    let mut index = 0;
+    while let Some(ch) = line[index..].chars().next() {
+        let rest = &line[index..];
+        let cell = cells.last_mut().expect("at least one cell");
+        index += if rest.starts_with("\\|") {
+            cell.push('|');
+            2
+        } else if ch == '|' {
+            cells.push(String::new());
+            1
+        } else if let Some((_, consumed)) = inline_code(rest).filter(|_| keep_code) {
+            cell.push_str(&rest[..consumed].replace("\\|", "|"));
+            consumed
+        } else {
+            cell.push(ch);
+            ch.len_utf8()
+        };
+    }
+    // 줄 끝의 세로줄은 표의 테두리다.
+    if cells.len() > 1 && cells.last().is_some_and(String::is_empty) {
+        cells.pop();
+    }
+    let cells = cells
+        .into_iter()
         .map(|cell| cell.trim().to_owned())
         .collect::<Vec<_>>();
     // 비교표 머리칸처럼 일부 칸이 빈 행도 표로 본다.
@@ -13350,15 +13502,13 @@ enum TableAlignment {
     Right,
 }
 
-fn markdown_table_alignments(line: &str, columns: usize) -> Option<Vec<TableAlignment>> {
-    let cells = markdown_table_cells(line)?;
-    (cells.len() == columns).then_some(())?;
-    cells
+fn markdown_table_alignments(line: &str) -> Option<Vec<TableAlignment>> {
+    markdown_table_cells(line, false)?
         .into_iter()
         .map(|cell| {
             let rule = cell.trim();
             let body = rule.trim_matches(':');
-            (body.len() >= 3 && body.bytes().all(|byte| byte == b'-')).then(|| {
+            (!body.is_empty() && body.bytes().all(|byte| byte == b'-')).then(|| {
                 match (rule.starts_with(':'), rule.ends_with(':')) {
                     (true, true) => TableAlignment::Center,
                     (false, true) => TableAlignment::Right,
@@ -13376,6 +13526,7 @@ fn markdown_table_lines(
     alignments: &[TableAlignment],
     tone: Tone,
     width: u16,
+    streaming: bool,
     expand_circled: bool,
 ) -> Option<Vec<PaintLine>> {
     let columns = rows.first()?.len();
@@ -13390,20 +13541,26 @@ fn markdown_table_lines(
         return None;
     }
 
+    let cell_lines = |cell: &str, row_index: usize, width: usize| {
+        markdown_line(
+            "",
+            Tone::Plain,
+            cell,
+            if row_index == 0 { Tone::MarkdownHeading } else { tone },
+            false,
+            // `markdown_line`은 터미널의 마지막 칸을 비워 두므로 한 칸을 더한다.
+            u16::try_from(width + 1).unwrap_or(u16::MAX),
+            streaming && row_index + 1 == rows.len(),
+            // 터미널이 직접 링크로 잇는 주소의 글자는 바꾸지 않는다.
+            expand_circled && !cell.contains("://"),
+        )
+    };
     let mut widths = (0..columns)
         .map(|column| {
             rows.iter()
-                .map(|row| {
-                    let cell = row[column].as_str();
-                    let extra = if expand_circled && allows_decimal_expansion(cell) {
-                        cell.chars()
-                            .filter(|&ch| circled_decimal(ch, true).is_some())
-                            .count()
-                    } else {
-                        0
-                    };
-                    UnicodeWidthStr::width(cell) + extra
-                })
+                .enumerate()
+                .flat_map(|(row_index, row)| cell_lines(&row[column], row_index, usize::from(u16::MAX)))
+                .map(|line| painted_line_width(&line))
                 .max()
                 .unwrap_or(0)
                 .max(MIN_CELL_WIDTH)
@@ -13422,42 +13579,69 @@ fn markdown_table_lines(
     let mut output = Vec::new();
     let continuation_prefix = " ".repeat(UnicodeWidthStr::width(prefix));
     for (row_index, row) in rows.iter().enumerate() {
-        let cell_lines = row
+        let cells = row
             .iter()
             .zip(&widths)
-            .map(|(cell, width)| table_cell_lines(cell, *width, expand_circled))
+            .map(|(cell, width)| cell_lines(cell, row_index, *width))
             .collect::<Vec<_>>();
-        let height = cell_lines.iter().map(Vec::len).max().unwrap_or(1);
+        let height = cells.iter().map(Vec::len).max().unwrap_or(1);
         for cell_line in 0..height {
-            let cells = cell_lines
-                .iter()
-                .zip(&widths)
-                .zip(alignments)
-                .map(|((lines, width), alignment)| {
-                    align_table_cell(
-                        lines.get(cell_line).map(String::as_str).unwrap_or(""),
-                        *width,
-                        *alignment,
-                    )
-                })
-                .collect::<Vec<_>>();
             let row_prefix = if output.is_empty() {
                 prefix
             } else {
                 &continuation_prefix
             };
-            output.push(table_content_line(
-                row_prefix,
+            let blank = |width: usize| PaintSpan {
+                text: " ".repeat(width),
+                tone,
+                bold: false,
+            };
+            let mut column = UnicodeWidthStr::width(prefix);
+            let mut spans = Vec::new();
+            let mut regions = Vec::new();
+            for ((lines, width), alignment) in cells.iter().zip(&widths).zip(alignments) {
+                if !spans.is_empty() {
+                    spans.push(blank(COLUMN_GAP));
+                    column += COLUMN_GAP;
+                }
+                let line = lines.get(cell_line);
+                let padding = width.saturating_sub(line.map_or(0, painted_line_width));
+                let left = match alignment {
+                    TableAlignment::Left => 0,
+                    TableAlignment::Center => padding / 2,
+                    TableAlignment::Right => padding,
+                };
+                if left > 0 {
+                    spans.push(blank(left));
+                }
+                if let Some(line) = line {
+                    spans.push(PaintSpan {
+                        text: line.text.clone(),
+                        tone: line.tone,
+                        bold: line.bold,
+                    });
+                    // 칸 안에서 접힌 줄은 옆 칸과 섞이므로 복사할 때 이어 붙이지 않는다.
+                    spans.extend(line.tail.iter().filter(|span| !matches!(span.tone, Tone::CopyJoin(_))).cloned());
+                    if let Some(PickRegions(cell_regions)) = &line.pick {
+                        regions.extend(cell_regions.iter().map(|(start, end, pick)| {
+                            (column + left + start, column + left + end, pick.clone())
+                        }));
+                    }
+                }
+                spans.push(blank(padding - left));
+                column += width;
+            }
+            let first = spans.remove(0);
+            output.push(PaintLine {
+                prefix: row_prefix.to_owned(),
                 prefix_tone,
-                &cells,
-                if row_index == 0 {
-                    Tone::MarkdownHeading
-                } else {
-                    tone
-                },
-                false,
-                COLUMN_GAP,
-            ));
+                text: first.text,
+                tone: first.tone,
+                bold: first.bold,
+                tool_heading: None,
+                pick: (!regions.is_empty()).then_some(PickRegions(regions)),
+                tail: spans,
+            });
         }
         output.push(table_rule_line(
             &continuation_prefix,
@@ -13469,70 +13653,32 @@ fn markdown_table_lines(
     Some(output)
 }
 
-fn table_content_line(
-    prefix: &str,
-    prefix_tone: Tone,
-    cells: &[String],
-    tone: Tone,
-    bold: bool,
-    column_gap: usize,
-) -> PaintLine {
-    let mut cells = cells.iter();
-    let first = cells.next().cloned().unwrap_or_default();
-    let mut tail = Vec::new();
-    for cell in cells {
-        tail.push(PaintSpan {
-            text: " ".repeat(column_gap),
-            tone,
-            bold: false,
-        });
-        tail.push(PaintSpan {
-            text: cell.clone(),
-            tone,
-            bold,
-        });
-    }
-    PaintLine {
-        prefix: prefix.to_owned(),
-        prefix_tone,
-        text: first,
-        tone,
-        bold,
-        tool_heading: None,
-        pick: None,
-        tail,
-    }
-}
-
 fn table_rule_line(
     prefix: &str,
     prefix_tone: Tone,
     widths: &[usize],
     column_gap: usize,
 ) -> PaintLine {
-    let cells = widths
-        .iter()
-        .map(|width| "─".repeat(*width))
-        .collect::<Vec<_>>();
-    table_content_line(prefix, prefix_tone, &cells, Tone::Muted, false, column_gap)
-}
-
-fn table_cell_lines(cell: &str, width: usize, expand_circled: bool) -> Vec<String> {
-    wrap_ascii_space(cell, width, expand_circled && allows_decimal_expansion(cell))
-        .into_iter()
-        .map(|line| line.into_owned())
-        .collect()
-}
-
-fn align_table_cell(cell: &str, width: usize, alignment: TableAlignment) -> String {
-    let content_width = UnicodeWidthStr::width(cell);
-    let padding = width.saturating_sub(content_width);
-    let (left, right) = match alignment {
-        TableAlignment::Left => (0, padding),
-        TableAlignment::Center => (padding / 2, padding.saturating_sub(padding / 2)),
-        TableAlignment::Right => (padding, 0),
-    };
-    format!("{}{}{}", " ".repeat(left), cell, " ".repeat(right))
+    let mut spans = Vec::new();
+    for width in widths {
+        for text in [" ".repeat(column_gap), "─".repeat(*width)] {
+            spans.push(PaintSpan {
+                text,
+                tone: Tone::Muted,
+                bold: false,
+            });
+        }
+    }
+    PaintLine {
+        prefix: prefix.to_owned(),
+        prefix_tone,
+        text: spans[1].text.clone(),
+        tone: Tone::Muted,
+        bold: false,
+        tool_heading: None,
+        pick: None,
+        tail: spans.split_off(2),
+    }
 }
 
 fn assistant_chat_bubble_lines(mut lines: Vec<PaintLine>) -> Vec<PaintLine> {
@@ -13948,6 +14094,17 @@ fn body_prefix(
     }
 }
 
+/// 앞머리를 `prefix`와 글 `text`로 나눈다. 둘을 합친 폭이 원래 앞머리와 같아야 링크 위치가 유지된다.
+fn move_prefix_into_text(line: &mut PaintLine, prefix: &str, text: &str, tone: Tone) {
+    line.prefix = prefix.to_owned();
+    let first = PaintSpan {
+        text: std::mem::replace(&mut line.text, text.to_owned()),
+        tone: std::mem::replace(&mut line.tone, tone),
+        bold: std::mem::replace(&mut line.bold, false),
+    };
+    line.tail.insert(0, first);
+}
+
 fn markdown_line(
     prefix: &str,
     prefix_tone: Tone,
@@ -13975,14 +14132,27 @@ fn markdown_line(
     let mut spans = Vec::new();
     let mut links = Vec::new();
     let mut index = 0;
-    let mut strong = bold;
+    let mut strong_end = None;
     while index < text.len() {
         let rest = &text[index..];
         if rest.starts_with("**") {
-            strong = !strong;
+            strong_end = match strong_end {
+                Some(_) => None,
+                None => {
+                    let end = strong_close(text, index, streaming);
+                    if end.is_none() {
+                        let stars = rest.len() - rest.trim_start_matches('*').len();
+                        push_highlight_span(&mut spans, &rest[..stars], tone, bold);
+                        index += stars;
+                        continue;
+                    }
+                    end
+                }
+            };
             index += 2;
             continue;
         }
+        let strong = bold || strong_end.is_some();
         if rest.starts_with('`') {
             if let Some((code, consumed)) = inline_code(rest) {
                 // 백틱으로 감싼 Windows 절대 경로는 파일 링크처럼 눌러 연다.
@@ -14000,7 +14170,7 @@ fn markdown_line(
             expand_circled = false;
             break;
         }
-        if let Some((label, target, consumed)) = inline_link(rest, streaming) {
+        if let Some((label, target, consumed)) = inline_link(text, index, streaming) {
             let link_tone = if streaming || target.is_some() {
                 Tone::MarkdownLink
             } else {
@@ -14044,6 +14214,53 @@ fn markdown_line(
     lines
 }
 
+/// `start`의 `**`가 굵은 글씨를 열면 닫는 `**`의 위치를 돌려준다. 거듭제곱(`2**10`)이나
+/// 경로(`src/**/*.rs`)의 `**`를 지우면 값이 달라지므로, 짝이 없거나 그런 모양이면 글자로 둔다.
+/// 조사가 바로 붙는 한글(`**"이름"**은`)이 있어 CommonMark의 문장부호 규칙은 따르지 않는다.
+fn strong_close(text: &str, start: usize, streaming: bool) -> Option<usize> {
+    let operator = |before: Option<char>, after: Option<char>| {
+        before.is_some_and(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | ')' | ']'))
+            && after.is_some_and(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '(' | '[' | '-' | '='))
+    };
+    let before = text[..start].chars().next_back();
+    let content = &text[start + 2..];
+    let Some(first) = content.chars().next() else {
+        return streaming.then_some(text.len());
+    };
+    if first.is_whitespace()
+        || content.starts_with("**")
+        || (before == Some('/') && matches!(first, '/' | ',' | '.' | ')' | '"' | '\'' | '}'))
+    {
+        return None;
+    }
+    let mut end = 0;
+    loop {
+        let rest = &content[end..];
+        if rest.starts_with("**") {
+            break;
+        }
+        end += if let Some((_, consumed)) = inline_code(rest) {
+            consumed
+        } else if let Some((_, Some(_), consumed)) = inline_link(content, end, false) {
+            consumed
+        } else if let Some(ch) = rest.chars().next().filter(|&ch| ch != '`') {
+            ch.len_utf8()
+        } else {
+            // 닫는 표시가 아직 오지 않은 스트리밍 줄은 줄 끝까지 굵게 보인다. 글자가 이어지면
+            // 영문에 붙은 굵은 글씨(`API**key**`)일 수 있어, 닫힐 때 줄이 줄지 않게 미리 숨긴다.
+            let power = operator(before, Some(first)) && !first.is_alphabetic();
+            return (streaming && !power).then_some(text.len());
+        };
+    }
+    let inner = &content[..end];
+    let after = content[end + 2..].chars().next();
+    let path = inner.starts_with('/') && (inner.ends_with('/') || after == Some('/'));
+    let formula = operator(before, Some(first)) && operator(inner.chars().next_back(), after);
+    // 공백이나 여는 괄호 뒤의 `**`는 닫는 표시가 아니다(`f(**a, **b)`).
+    let closes = !inner.ends_with(|ch: char| ch.is_whitespace() || matches!(ch, '(' | '[' | '{'));
+    (closes && !path && !formula).then_some(start + 2 + end)
+}
+
 fn inline_code(rest: &str) -> Option<(&str, usize)> {
     rest.strip_prefix('`')?;
     let ticks = rest.bytes().take_while(|&byte| byte == b'`').count();
@@ -14064,14 +14281,12 @@ pub(crate) fn hidden_streaming_link_range(body: &str, pending: &str) -> Option<R
     }
     let text = format!("{line}{pending_line}");
     if !text.contains("](")
-        || text.trim_start().starts_with('>')
-        || markdown_table_cells(&text).is_some()
         || body[..line_start]
             .lines()
-            .filter(|line| line.trim_start().starts_with("```"))
-            .count()
-            % 2
+            .fold(0, |fence, line| next_code_fence(fence, line).unwrap_or(fence))
             != 0
+        || (text.trim_start().starts_with('>')
+            && body[..line_start].lines().fold(0, next_quote_fence) != 0)
     {
         return None;
     }
@@ -14082,7 +14297,7 @@ pub(crate) fn hidden_streaming_link_range(body: &str, pending: &str) -> Option<R
             index += inline_code(rest)?.1;
             continue;
         }
-        if let Some((_, _, consumed)) = inline_link(rest, true) {
+        if let Some((_, _, consumed)) = inline_link(&text, index, true) {
             if let Some(close) = rest.find("](")
                 && close > if rest.starts_with("![") { 2 } else { 1 }
                 && index + consumed > line.len()
@@ -14123,9 +14338,10 @@ fn bare_url(rest: &str) -> Option<&str> {
 /// label so a model's file links stop leaking raw markdown into the transcript.
 /// A `:line` (or `:line:column`) tail on the target is worth reading, so it gets
 /// grafted onto the label; the rest of the path is noise the label already says.
-/// Returns the text to paint plus how many bytes of `rest` it consumed.
+/// Returns the text to paint plus how many bytes from `start` it consumed.
 /// Streaming tails expose only the label and have no click target until closed.
-fn inline_link(rest: &str, streaming: bool) -> Option<(String, Option<String>, usize)> {
+fn inline_link(text: &str, start: usize, streaming: bool) -> Option<(String, Option<String>, usize)> {
+    let rest = &text[start..];
     let image = rest.starts_with("![");
     let body = if image { &rest[1..] } else { rest };
     let after_bracket = body.strip_prefix('[')?;
@@ -14166,6 +14382,14 @@ fn inline_link(rest: &str, streaming: bool) -> Option<(String, Option<String>, u
         ));
     };
     let raw_target = &after_paren[..end];
+    // `arr[0](x)` 같은 코드는 링크가 아니다. 주소의 흔적이 없고 식별자에 바로 붙었으면 원문을 둔다.
+    if !image
+        && text[..start].ends_with(|ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | ')' | ']'))
+        && label.is_ascii()
+        && !raw_target.contains(['/', '\\', ':', '#'])
+    {
+        return None;
+    }
     let target = markdown_link_target_body(raw_target);
     let consumed = usize::from(image) + 1 + close + 2 + end + 1;
 
@@ -14302,6 +14526,7 @@ fn styled_lines(
         expand_circled && available >= 2 && !matches!(tone, Tone::InlineCode | Tone::MarkdownLink)
     };
     let mut rows: Vec<Vec<PaintSpan>> = vec![Vec::new()];
+    let mut dropped_spaces = Vec::new();
     let mut used = 0;
     let mut tokens: Vec<(bool, Vec<PaintSpan>, usize)> = Vec::new();
 
@@ -14339,6 +14564,7 @@ fn styled_lines(
         }
 
         if used > 0 && used + pending_space_width + token_width > available {
+            dropped_spaces.push(pending_space.iter().map(|span: &PaintSpan| span.text.chars().count()).sum());
             rows.push(Vec::new());
             used = 0;
             pending_space.clear();
@@ -14355,6 +14581,7 @@ fn styled_lines(
                 let text = display_unit(unit, show_decimal(span.tone));
                 let physical_width = wrap_width(text, if text == unit { width } else { text.len() });
                 if used + physical_width > available && used > 0 {
+                    dropped_spaces.push(0);
                     rows.push(Vec::new());
                     used = 0;
                 }
@@ -14377,17 +14604,12 @@ fn styled_lines(
         });
     }
 
-    let row_count = rows.len();
     rows.into_iter()
         .enumerate()
         .map(|(index, mut row)| {
             let first = row.remove(0);
-            if index + 1 < row_count {
-                row.push(PaintSpan {
-                    text: String::new(),
-                    tone: Tone::CopyJoin,
-                    bold: false,
-                });
+            if let Some(&spaces) = dropped_spaces.get(index) {
+                row.push(copy_join_span(spaces));
             }
             PaintLine {
                 prefix: if index == 0 {
@@ -14786,7 +15008,7 @@ fn wrapped_line_with_continuation(
     wrapped
         .into_iter()
         .enumerate()
-        .map(|(index, part)| PaintLine {
+        .map(|(index, (part, dropped_spaces))| PaintLine {
             prefix: if index == 0 {
                 prefix.to_owned()
             } else {
@@ -14799,11 +15021,7 @@ fn wrapped_line_with_continuation(
             tool_heading: None,
             pick: None,
             tail: if index + 1 < part_count {
-                vec![PaintSpan {
-                    text: String::new(),
-                    tone: Tone::CopyJoin,
-                    bold: false,
-                }]
+                vec![copy_join_span(dropped_spaces)]
             } else {
                 Vec::new()
             },
@@ -14811,8 +15029,20 @@ fn wrapped_line_with_continuation(
         .collect()
 }
 
-fn copy_joins_next(line: &PaintLine) -> bool {
-    line.tail.iter().any(|span| span.tone == Tone::CopyJoin)
+/// 다음 줄이 이 줄에서 접힌 것이면, 이을 때 되살릴 공백의 수.
+fn copy_joins_next(line: &PaintLine) -> Option<usize> {
+    line.tail.iter().find_map(|span| match span.tone {
+        Tone::CopyJoin(spaces) => Some(usize::from(spaces)),
+        _ => None,
+    })
+}
+
+fn copy_join_span(spaces: usize) -> PaintSpan {
+    PaintSpan {
+        text: String::new(),
+        tone: Tone::CopyJoin(u16::try_from(spaces).unwrap_or(u16::MAX)),
+        bold: false,
+    }
 }
 
 #[cfg(test)]
@@ -16023,7 +16253,7 @@ fn print_line_with_selection_bounded(
     )?;
     queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;
     for span in &line.tail {
-        if span.tone == Tone::CopyJoin {
+        if matches!(span.tone, Tone::CopyJoin(_)) {
             continue;
         }
         // A tail span inherits the row's band, so a wrapped diff row stays tinted
@@ -16364,7 +16594,7 @@ fn tone_rgb(tone: Tone) -> Option<Rgb> {
         Tone::Shimmer(base, level) => blend(base, palette.foreground, level),
         Tone::PlanShimmer(effort, level) => blend(palette.foreground, effort, level),
         Tone::ResponseTransition(base, level) => blend(palette.background, base, level),
-        Tone::CopyJoin => return None,
+        Tone::CopyJoin(_) => return None,
     })
 }
 
@@ -17227,7 +17457,7 @@ mod tests {
     fn word_selection_uses_word_boundaries_and_content_columns() {
         let line = CopyLine {
             text: "│ hello_world!".to_owned(),
-            join_next: false,
+            join_next: None,
             marker_width: 0,
             prefix_width: 0,
             content_columns: Some(2..14),
@@ -18360,6 +18590,23 @@ mod tests {
             renderer.finish_selection(16, 1),
             SelectionResult::Copy("copy".to_owned())
         );
+    }
+
+    #[test]
+    fn copying_a_folded_prompt_keeps_only_its_own_line_breaks() {
+        let text = "입력창에 길게 쓴 글도  접히면 hello wide world 그대로\n\n둘째 줄도 길어지면 접힙니다";
+        let mut editor = Editor::default();
+        editor.set_text(text);
+        for width in 18..70 {
+            let (rows, _, _, layout) = input_lines(&editor, &[], width, "", "placeholder", None, None);
+            let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
+            renderer.previous_lines = rows;
+            renderer.composer_selection = Some(ComposerSelection { first_row: 1, layout });
+            // 입력창에 다 보이지 않는 좁은 폭은 보이는 만큼만 복사된다.
+            assert!(renderer.select_composer_all());
+            let copied = renderer.selected_text().expect("선택한 글");
+            assert!(text.contains(&copied) && (width < 40 || copied == text), "width={width}: {copied:?}");
+        }
     }
 
     /// The transcript and the docked panel are two separate columns of text, so
@@ -19798,8 +20045,8 @@ mod tests {
         );
 
         assert!(lines.len() > 1);
-        assert!(lines[..lines.len() - 1].iter().all(copy_joins_next));
-        assert!(!copy_joins_next(lines.last().expect("last row")));
+        assert!(lines[..lines.len() - 1].iter().all(|line| copy_joins_next(line) == Some(1)));
+        assert_eq!(copy_joins_next(lines.last().expect("last row")), None);
     }
 
     #[test]
@@ -19866,6 +20113,7 @@ mod tests {
             &[TableAlignment::Left, TableAlignment::Left],
             Tone::Plain,
             11,
+            false,
             true,
         )
         .expect("table fits two columns");
@@ -20203,7 +20451,7 @@ mod tests {
         ];
         let alignments = vec![TableAlignment::Left, TableAlignment::Center];
 
-        let lines = markdown_table_lines("  ", Tone::Muted, &rows, &alignments, Tone::Plain, 80, false)
+        let lines = markdown_table_lines("  ", Tone::Muted, &rows, &alignments, Tone::Plain, 80, false, false)
             .expect("table fits the available width");
 
         assert_eq!(lines[0].prefix, "  ");
@@ -20255,7 +20503,7 @@ mod tests {
         ];
         let alignments = vec![TableAlignment::Left, TableAlignment::Right];
 
-        let lines = markdown_table_lines("", Tone::Plain, &rows, &alignments, Tone::Plain, 30, false)
+        let lines = markdown_table_lines("", Tone::Plain, &rows, &alignments, Tone::Plain, 30, false, false)
             .expect("table fits the available width");
 
         assert!(lines.len() > 3);
@@ -20411,6 +20659,275 @@ mod tests {
                 assert!(lines.iter().all(|line| line.prefix != CONCLUSION_PREFIX), "{source}");
             }
         }
+        set_chat_layout(true);
+    }
+
+    #[test]
+    fn a_quote_keeps_one_bar_through_blank_and_folded_rows() {
+        let source = "앞\n> **배경:** `코드`와 [문서](https://example.com)를 함께 고친 긴 설명입니다.\n>\n> - 둘째\n>= 5";
+        for chat in [false, true] {
+            set_chat_layout(chat);
+            let lines = block_lines_with_expansion(&Block::new(BlockKind::Assistant, "Claude", source), 30, false);
+            let quote = lines.iter().filter(|line| line.prefix == QUOTE_PREFIX).collect::<Vec<_>>();
+            assert!(quote.len() >= 4, "접힌 줄과 빈 줄에도 막대가 이어져야 한다");
+            assert!(quote.iter().all(|line| line.prefix_tone == Tone::Muted));
+            assert!(quote.iter().all(|line| !painted(line).contains(['*', '>', '`', '['])));
+            assert!(quote.iter().all(|line| selectable_content_columns(line).map(|columns| columns.start) == Some(4)));
+            assert!(quote[0].bold || quote[0].tail.iter().any(|span| span.bold));
+            assert!(quote.iter().any(|line| painted(line).trim_end() == "  │"), "빈 인용 줄");
+            assert!(lines.iter().any(|line| painted(line).contains(">= 5")), "비교식은 인용이 아니다");
+        }
+        set_chat_layout(true);
+    }
+
+    /// 말풍선이 아닌 배치에서 답변이 보이는 줄들.
+    fn answer_rows(source: &str) -> Vec<String> {
+        set_chat_layout(false);
+        let rows = block_lines_with_expansion(&Block::new(BlockKind::Assistant, "Claude", source), 60, false)
+            .iter()
+            .map(|line| painted(line).trim_end().to_owned())
+            .collect::<Vec<_>>();
+        set_chat_layout(true);
+        rows[..rows.len() - 1].to_vec()
+    }
+
+    #[test]
+    fn nested_list_items_are_indented_below_their_parent() {
+        assert_eq!(
+            answer_rows("- 상위\n  - **하위**\n\n    - 손자\n  - 둘째\n- 다음\n1. 번호\n   2. 하위 번호\n\t- 탭"),
+            ["• 상위", "    - 하위", "", "      - 손자", "    - 둘째", "  다음", "  1. 번호", "    2. 하위 번호", "      - 탭"],
+        );
+        // 상위 항목이 없거나 목록이 끝난 뒤의 들여쓰기는 깊이가 아니다.
+        assert_eq!(answer_rows("앞\n  - 하나\n  - 둘"), ["• 앞", "  하나", "  둘"]);
+        assert_eq!(answer_rows("- 하나\n문단\n  - 둘"), ["• 하나", "  문단", "  둘"]);
+        // 접힌 줄은 항목의 글머리에 맞추고, 좁은 화면에서도 글 자리가 남는다.
+        let source = format!("- 상위\n  - {}", "긴 설명 ".repeat(12));
+        let folded = &answer_rows(&source)[2];
+        assert_eq!(folded.len() - folded.trim_start().len(), 6, "{folded}");
+        let deep = (0..20).map(|depth| format!("{}- 항목", "  ".repeat(depth))).collect::<Vec<_>>().join("\n");
+        let lines = block_lines_with_expansion(&Block::new(BlockKind::Assistant, "Claude", deep), 24, false);
+        assert_eq!(lines.iter().filter(|line| painted(line).contains("항목")).count(), 20);
+    }
+
+    #[test]
+    fn a_heading_needs_a_space_after_its_marks() {
+        assert_eq!(
+            answer_rows("앞\n#1234 일감\n#include <a.h>\n####### 일곱\n## 제목 **강조**\n###### 여섯"),
+            ["• 앞", "  #1234 일감", "  #include <a.h>", "  ####### 일곱", "  제목 강조", "  여섯"],
+        );
+        assert_eq!(markdown_heading("# "), Some(""));
+        assert_eq!(markdown_heading("#"), Some(""));
+        let heading = markdown_line("", Tone::Plain, "제목 **강조**", Tone::MarkdownHeading, true, 60, false, false);
+        assert!(heading[0].bold && heading[0].tail.is_empty(), "제목 속 강조도 굵게 남는다");
+    }
+
+    #[test]
+    fn only_paired_strong_marks_are_hidden() {
+        let shown = |source: &str, streaming: bool| {
+            let line = &markdown_line("", Tone::Plain, source, Tone::Plain, false, 200, streaming, false)[0];
+            let spans = std::iter::once((line.text.as_str(), line.bold))
+                .chain(line.tail.iter().map(|span| (span.text.as_str(), span.bold)))
+                .collect::<Vec<_>>();
+            let join = |strong: bool| spans.iter().filter(|span| !strong || span.1).map(|span| span.0).collect::<String>();
+            (join(false), join(true))
+        };
+        for (source, text, strong) in [
+            ("앞 **굵게** 뒤 **둘째**", "앞 굵게 뒤 둘째", "굵게둘째"),
+            ("**\"이름\"**은 **배경:**진료 (**Builder**) API**키**를", "\"이름\"은 배경:진료 (Builder) API키를", "\"이름\"배경:Builder키"),
+            ("**`a**b`** 와 **[문서](https://a.com/x)**", "a**b 와 문서", "문서"),
+            ("**src/** 폴더, 신/**구**, **/model** 명령", "src/ 폴더, 신/구, /model 명령", "src/구/model"),
+            ("x**2 + **중요**", "x**2 + 중요", "중요"),
+            ("*굵지 않음* ***둘 다***", "*굵지 않음* *둘 다*", "*둘 다"),
+        ] {
+            assert_eq!(shown(source, false), (text.to_owned(), strong.to_owned()), "{source}");
+        }
+        for source in [
+            "2**10 = 1024",
+            "x**2 + y**2 = z**2",
+            "a ** b ** c",
+            "a**=2; b**=3",
+            "src/**/*.rs 와 src/**/a/**/b.rs",
+            "**/*.rs, **/*.ts",
+            "**/node_modules/** 제외",
+            "a/**, b/**",
+            "f(*args, **kwargs) dict(**a, **b)",
+            "/** 주석 **/",
+            "**닫지 않음",
+            "******",
+        ] {
+            assert_eq!(shown(source, false), (source.to_owned(), String::new()), "{source}");
+        }
+        // 닫는 표시를 기다리는 동안에는 여는 표시를 숨기고, 값으로 보이면 그대로 둔다.
+        assert_eq!(shown("앞 **굵", true), ("앞 굵".to_owned(), "굵".to_owned()));
+        assert_eq!(shown("앞 **", true).0, "앞");
+        assert_eq!(shown("2**1", true).0, "2**1");
+        assert_eq!(shown("API**ke", true), ("APIke".to_owned(), "ke".to_owned()));
+    }
+
+    #[test]
+    fn table_cells_keep_pipes_inside_code_and_escapes() {
+        let cells = |line| markdown_table_cells(line, true).unwrap_or_default();
+        assert_eq!(cells("| `x | y` | 1 |"), ["`x | y`", "1"]);
+        assert_eq!(cells(r"| a \| b | `c \| d` |"), ["a | b", "`c | d`"]);
+        assert_eq!(cells(r"a | b \|"), ["a", "b |"]);
+        assert_eq!(cells("| | 값 | |"), ["", "값", ""]);
+        assert_eq!(cells("| ` | 1 |"), ["`", "1"]);
+        assert!(markdown_table_cells("앞 `a | b` 뒤", true).is_none());
+        assert!(markdown_table_cells("|", true).is_none());
+        // 다른 칸의 백틱끼리 짝을 이뤄 칸 수가 달라지면 세로줄대로 나눈다.
+        assert_eq!(markdown_table_row("| ` | 백틱 (`) |", 2), Some(vec!["`".to_owned(), "백틱 (`)".to_owned()]));
+        assert_eq!(markdown_table_row("| `x | y` | 1 |", 2), Some(vec!["`x | y`".to_owned(), "1".to_owned()]));
+        assert_eq!(markdown_table_row("| 1 |  | 2 |", 2), None);
+        let rows = answer_rows("| 명령 | 뜻 |\n|---|---|\n| `a | b` | 연결 |\n| c | 끝 |");
+        assert!(rows.iter().all(|row| !row.contains("| 연결") && !row.contains("| c")), "{rows:?}");
+    }
+
+    #[test]
+    fn table_cells_draw_strong_code_and_links() {
+        set_chat_layout(false);
+        let link = Pick::OpenLink("https://a.com/x".to_owned());
+        let source = "앞\n\n| **항목** | 값 |\n|:-:|--:|\n| `a | b` | [문서](https://a.com/x) |\n| 2**10 | **굵게** 뒤 |";
+        let lines = block_lines_with_expansion(&Block::new(BlockKind::Assistant, "Claude", source), 60, false);
+        let row = |needle: &str| lines.iter().find(|line| painted(line).contains(needle)).expect(needle);
+        let spans = |line: &PaintLine| {
+            std::iter::once((line.text.clone(), line.tone, line.bold))
+                .chain(line.tail.iter().map(|span| (span.text.clone(), span.tone, span.bold)))
+                .filter(|(text, _, _)| !text.trim().is_empty())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spans(row("항목")), [("항목".into(), Tone::MarkdownHeading, true), ("값".into(), Tone::MarkdownHeading, false)]);
+        assert_eq!(spans(row("문서")), [("a | b".into(), Tone::InlineCode, false), ("문서".into(), Tone::MarkdownLink, false)]);
+        assert_eq!(spans(row("2**10")), [("2**10".into(), Tone::Plain, false), ("굵게".into(), Tone::Plain, true), (" 뒤".into(), Tone::Plain, false)]);
+        // 기호를 뺀 글 너비로 칸을 맞춰 줄마다 폭이 같다.
+        let widths = [row("항목"), row("문서"), row("2**10")].map(painted_line_width);
+        assert_eq!(widths, [2 + 5 + 2 + 7; 3]);
+        let Some(PickRegions(regions)) = &row("문서").pick else { panic!("표 안 링크도 눌러 연다") };
+        assert_eq!((regions[0].0, regions.last().map(|region| region.1)), (12, Some(16)));
+        assert!(regions.iter().all(|region| region.2 == link));
+
+        // 좁은 칸에서 접힌 링크도 줄마다 같은 주소를 연다.
+        let source = "| 이름 | 링크 |\n|---|---|\n| 긴 설명이 이어지는 칸 | [아주 긴 문서 이름입니다](https://a.com/x) |";
+        let lines = block_lines_with_expansion(&Block::new(BlockKind::Assistant, "Claude", source), 28, false);
+        let linked = lines.iter().filter_map(|line| line.pick.as_ref().map(|pick| (line, pick))).collect::<Vec<_>>();
+        assert!(linked.len() > 1);
+        assert!(linked.iter().all(|(line, pick)| pick.0.iter().all(|region| region.2 == link && region.1 <= painted_line_width(line))));
+        assert!(lines.iter().all(|line| copy_joins_next(line).is_none() && painted_line_width(line) < 28));
+
+        // `|`로 시작하지 않는 행은 완성 전에도 보이므로, 주소가 오는 동안 이름만 그린다.
+        let block = Block::new(BlockKind::Assistant, "Claude", "가 | 나\n---|---\n1 | [문서](https://a.co");
+        let (live, _) = render_streamed_transcript_lines(
+            &[LiveBlockView { block: &block, revision: 0 }],
+            60,
+            &HashSet::new(),
+            ShellDisplayMode::default(),
+            DiffDisplayMode::default(),
+        );
+        assert!(live.iter().any(|line| painted(line).trim_end().ends_with("문서")));
+        set_chat_layout(true);
+    }
+
+    #[test]
+    fn a_code_block_closes_only_on_its_own_fence() {
+        assert_eq!(
+            answer_rows("앞\n````md\n```js\na**b**\n```\n# 글\n````\n뒤 **굵게**\n```npm i```\n끝"),
+            ["• 앞", "  ```js", "  a**b**", "  ```", "  # 글", "  뒤 굵게", "  npm i", "  끝"],
+        );
+        assert_eq!(next_code_fence(0, "  ```rust"), Some(3));
+        assert_eq!(next_code_fence(3, "````"), Some(0));
+        assert_eq!(next_code_fence(3, "```js"), None);
+        assert!(hidden_streaming_link_range("````md\n```\n[문서](", "https://a.com) 뒤").is_none());
+        assert!(hidden_streaming_link_range("```npm i```\n[문서](", "https://a.com) 뒤").is_some());
+    }
+
+    #[test]
+    fn an_indexed_call_is_not_a_link() {
+        for source in ["arr[0](x) 호출", "handlers[name](this.value)", "f(a)[i + 1](b)"] {
+            assert_eq!(answer_rows(source), [format!("• {source}")]);
+        }
+        for (source, text) in [
+            ("API[문서](api.md)", "• API문서"),
+            ("see[1](https://a.com)", "• see1"),
+            ("README[a](src/a.rs)", "• READMEa"),
+            ("[0](x)", "• 0"),
+        ] {
+            assert_eq!(answer_rows(source), [text]);
+        }
+    }
+
+    #[test]
+    fn a_quote_that_opens_the_answer_keeps_its_bar_and_code() {
+        let source = "> 원문의 첫 줄이 [문서](https://a.com/x)를 담고 길어서 접힙니다\n> ```python\n> s = \"**굵게**\" + `x` + [a](b)\n> ```\n> **끝**\n\n**뒤**";
+        for chat in [false, true] {
+            set_chat_layout(chat);
+            let lines = block_lines_with_expansion(&Block::new(BlockKind::Assistant, "Claude", source), 44, false);
+            let rows = lines.iter().map(|line| painted(line).trim_end().to_owned()).filter(|row| !row.contains(['▄', '▀'])).collect::<Vec<_>>();
+            assert!(rows[0].starts_with(if chat { "  │ 원문" } else { "• │ 원문" }), "{rows:?}");
+            let end = rows.iter().position(|row| row == "  │ 끝").expect("인용 끝");
+            assert!(end >= 5 && rows[1..end].iter().all(|row| row.starts_with(QUOTE_PREFIX)), "{rows:?}");
+            assert!(rows.contains(&"  │ s = \"**굵게**\" + `x` + [a](b)".to_owned()), "인용한 코드는 원문대로: {rows:?}");
+            assert!(rows.contains(&"  뒤".to_owned()));
+            for line in lines.iter().filter(|line| painted(line).contains('│')) {
+                assert_eq!(selectable_content_columns(line).map(|columns| columns.start), Some(4));
+            }
+            let (row, PickRegions(regions)) = lines.iter().find_map(|line| line.pick.as_ref().map(|pick| (line, pick))).expect("링크");
+            let text = painted(row);
+            assert_eq!(UnicodeWidthStr::width(&text[..text.find("문서").expect("링크 이름")]), regions[0].0);
+        }
+        set_chat_layout(true);
+        assert!(hidden_streaming_link_range("> ```md\n> [문서](", "https://a.com) 뒤").is_none());
+        assert!(hidden_streaming_link_range("> ```md\n> ```\n> [문서](", "https://a.com) 뒤").is_some());
+    }
+
+    /// 화면에 그린 줄을 처음부터 끝까지 선택해 복사한 글. 선택되지 않는 말풍선의 위아래 줄은 뺀다.
+    fn copied_text(mut lines: Vec<PaintLine>) -> String {
+        lines.retain(|line| {
+            !matches!(line.tone, Tone::AssistantBubbleHalf | Tone::UserPromptPadding | Tone::UserPromptHalf)
+        });
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Inline);
+        renderer.previous_lines = lines;
+        let lines = renderer.copy_lines();
+        let end = CellPosition { row: lines.len() - 1, column: u16::MAX };
+        extract_text(&lines, CellRange { start: CellPosition { row: 0, column: 0 }, end })
+    }
+
+    #[test]
+    fn copying_folded_rows_restores_the_spaces_at_each_fold() {
+        for chat in [false, true] {
+            set_chat_layout(chat);
+            for source in [
+                "길어서 좁은 화면에서 여러 번 접히는 평범한 문장입니다",
+                "hello wide world, two  spaces and   three spaces fold again",
+                "앞 **굵은 글씨가 길게** 이어지고 `코드 안의 공백`과 [긴 문서 이름](https://a.com/x)이 접힙니다",
+                "공백없이아주길게이어져서단어중간에서접히는글자들입니다정말로",
+                "**공백없이아주길게이어져서단어중간에서접히는글자들입니다정말로** 끝",
+                "> 인용도 길어지면 접히고 **굵은 글씨도** 그대로 이어서 복사됩니다",
+                "- 상위 항목\n  - 하위 항목이 길어서 여러 번 접히고 `cargo test` 같은 코드도 있습니다",
+                "```text\nlet value = some_function(argument, other)   // 긴 코드 줄\n```",
+            ] {
+                let copied = |width| copied_text(block_lines_with_expansion(&Block::new(BlockKind::Assistant, "Claude", source), width, false));
+                for width in 24..60 {
+                    assert_eq!(copied(width), copied(400), "width={width}");
+                }
+            }
+            let prompt = Block::new(BlockKind::User, "Codex", "프롬프트도 길어지면 접히고 two  spaces 그대로 이어서 복사됩니다");
+            for width in 24..60 {
+                assert!(copied_text(user_prompt_lines(&prompt, width)).contains(&prompt.body), "width={width}");
+            }
+        }
+        set_chat_layout(true);
+    }
+
+    #[test]
+    fn copying_a_nested_list_keeps_its_depth() {
+        set_chat_layout(false);
+        let source = "- 상위\n  - **하위**\n    - [손자](https://a.com/x)\n1. 번호\n   1. 하위 번호";
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Inline);
+        renderer.previous_lines = block_lines_with_expansion(&Block::new(BlockKind::Assistant, "Claude", source), 60, false);
+        let copied = extract_text(
+            &renderer.copy_lines(),
+            CellRange { start: CellPosition { row: 0, column: 2 }, end: CellPosition { row: 4, column: 59 } },
+        );
+        assert_eq!(copied, "상위\n  - 하위\n    - 손자\n1. 번호\n  1. 하위 번호");
         set_chat_layout(true);
     }
 
@@ -20802,13 +21319,11 @@ mod tests {
     }
 
     #[test]
-    fn hidden_link_ranges_preserve_code_quotes_tables_and_visible_addresses() {
+    fn hidden_link_ranges_preserve_code_and_visible_addresses() {
         for body in [
             "`[문서](",
             "``예 `코드` [문서](",
             "```text\n[문서](",
-            "> [문서](",
-            "| 항목 | [문서](",
             "[](",
             "주소: https://example.com/",
         ] {
@@ -20820,6 +21335,8 @@ mod tests {
         for body in [
             "[문서](",
             "첫 줄\n[문서](",
+            "> [문서](",
+            "| 항목 | [문서](",
             "```text\n코드\n```\n[문서](",
             "`예제` [문서](",
             "[완료](https://example.com/ready) [문서](",

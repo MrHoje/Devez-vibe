@@ -4256,8 +4256,8 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
             bridge
                 .matches("throw new Error(`Claude 세션을 찾을 수 없습니다: ${id}`)")
                 .count(),
-            3,
-            "프롬프트·이어 말하기·재개가 내는 문구"
+            4,
+            "프롬프트·이어 말하기·재개, 접수 전 끊김이 내는 문구"
         );
 
         assert!(is_missing_claude_session(&anyhow::anyhow!(

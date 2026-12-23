@@ -2789,6 +2789,11 @@ function retryableClaudeExit(error) {
 // 호스트가 20초 정적 뒤 묻기 시작하므로 마지막 진행에서 100초 뒤에 끊는다.
 const CLI_PROBE_TIMEOUT_MS = 80_000;
 const CLI_INTERRUPT_TIMEOUT_MS = 5_000;
+// 턴이 없는 동안 브리지가 직접 묻는 간격. 호스트가 조용한 턴을 묻는 간격과 같다.
+const CLI_WATCH_MS = 20_000;
+// 사용자 입력 없이 이어지는 유휴 중 재개의 상한. 다시 띄운 작업이 CLI를 매번 쓰러뜨리면 끝없이 돈다.
+const IDLE_RESTART_LIMIT = 3;
+const idleRestarts = new Map();
 
 // 시한 안에 성공으로 답했는지. 거절도 false다: 프로세스가 이미 끝나 쓰기가 막힌 경우다.
 async function cliAnswers(request, ms) {
@@ -2811,19 +2816,47 @@ function dropUnresponsiveCli(session, query, fromProbe = false) {
   if (child && child.exitCode === null && child.signalCode === null) {
     try { stopped = child.kill("SIGKILL"); } catch { stopped = false; }
   }
-  finishTurn(session, {
+  const failure = {
     message: stopped ? "Claude CLI가 응답하지 않아 연결을 끊었습니다. 다음 입력에서 세션을 다시 엽니다."
       : "응답하지 않는 Claude CLI를 종료하지 못해 자동 재개를 중지했습니다.",
     claudeExit: !stopped ? "stop_failed" : fromProbe && !session.turn?.interruptRequested ? "unresponsive" : "interrupted",
-  });
+  };
+  if (fromProbe && stopped && !session.turn && session.promptStarting) {
+    session.promptUnsent = true;
+    notify("warning", { threadId: session.id, message: "Claude CLI가 응답하지 않아 세션을 다시 열고 입력을 보냅니다." });
+  }
+  finishTurn(session, fromProbe ? openLostRun(session, failure) : failure);
   closeLiveSession(session);
+}
+
+// 답변이 끝난 뒤에도 CLI가 더 낼 결과가 남았는지: 백그라운드 작업이나 그 결과로 시작한 실행.
+function hasIdleWork(session) {
+  return Boolean(session.subagents?.size || session.runtimeActive);
+}
+
+// 그 상태에서 CLI를 잃으면 닫을 턴이 없어 호스트가 오지 않을 결과를 계속 기다린다. 턴을 열어
+// 실패로 닫게 해 턴 중에 잃었을 때와 같은 자동 재개를 거치게 한다. 접수 중인 입력은 따로 다시 보낸다.
+// 사용자가 멈춘 작업은 재개가 되살리지 않도록 알리기만 한다.
+function openLostRun(session, failure) {
+  if (session.turn || session.promptStarting || !hasIdleWork(session)) return failure;
+  beginTurn(session);
+  const restarts = (idleRestarts.get(session.id) || 0) + 1;
+  idleRestarts.set(session.id, restarts);
+  const held = session.userStopped || restarts > IDLE_RESTART_LIMIT;
+  return held && retryableClaudeExit(failure) ? { ...failure, claudeExit: "other" } : failure;
+}
+
+// 턴이 열려 있으면 호스트가 묻는다. 답변이 끝난 뒤에는 묻는 쪽이 없고, 입력을 보낸 호스트는
+// 그 접수 응답만 기다리므로 브리지가 직접 확인한다.
+function probeIdleCli(session) {
+  if (!session.turn && (session.promptStarting || hasIdleWork(session))) return probeCli(session);
 }
 
 // 호스트가 조용한 턴을 물어 올 때 CLI가 살아 있는지도 확인한다.
 function probeCli(session) {
   const query = session.query;
   const turn = session.turn;
-  if (!turn || !query || session.cliProbe || session.usageLimitWait) return;
+  if (!query || session.cliProbe || session.usageLimitWait) return;
   const status = Promise.resolve().then(() => query.mcpServerStatus());
   session.cliProbe = cliAnswers(status, CLI_PROBE_TIMEOUT_MS).then((alive) => {
     session.cliProbe = null;
@@ -2969,10 +3002,11 @@ async function createSession(params, resumeId) {
   session.query = agentQuery;
   session.apiKey = servedApiKey;
   sessions.set(id, session);
+  session.cliWatch = setInterval(() => probeIdleCli(session), CLI_WATCH_MS).unref();
   const consumer = consume(session)
     .catch((error) => {
       if (session.closed) return;
-      const failure = claudeExitError(session, error);
+      const failure = openLostRun(session, claudeExitError(session, error));
       notify("error", {
         threadId: session.id,
         provider: "Claude",
@@ -3074,6 +3108,7 @@ async function withSessionQuery(session, action) {
 function closeLiveSession(session) {
   if (session.closed) return;
   session.closed = true;
+  clearInterval(session.cliWatch);
   releaseComputer(session);
   clearUsageLimitWait(session);
   watchSubagent(session, null);
@@ -3202,8 +3237,11 @@ function isProgressUpdateModel(model) {
 // whole block is never part of the sentence.
 const PROGRESS_WRAPPER = /^\s*<([a-z][\w-]*)>\s*((?:(?!<\/\1>)[\s\S])*?)\s*<\/\1>(\s*)$/i;
 
+// normalizeProgressText keeps a long English line because it may be the answer
+// itself. A progress note never is, so in a Korean turn it goes at any length.
 function progressUpdateText(turn, text) {
-  return normalizeProgressText(turn, String(text || "").replace(PROGRESS_WRAPPER, "$2$3"), true);
+  const value = String(text || "").replace(PROGRESS_WRAPPER, "$2$3");
+  return turn?.koreanRequest && !/[\uac00-\ud7a3]/.test(value) ? "" : value;
 }
 
 function emitProgressUpdate(session, text) {
@@ -3611,6 +3649,8 @@ function updatePlanFromToolUse(session, name, toolUseId, input) {
     return;
   } else if (name === "TaskUpdate") {
     session.planCreatePending = false;
+    // 한 응답에 완료와 시작이 함께 올 수 있어, 결과를 기다리지 않고 적용 직전에 되살린다.
+    recoverLostTaskPlan(session, String(input.taskId));
     applyTaskUpdate(session.tasks, input, turnId, () => emitPlan(session), Date.now());
   }
   if (name === "TaskUpdate") emitPlan(session);
@@ -3633,6 +3673,30 @@ function flushPendingPlan(session) {
   if (!session.planCreatePending) return;
   session.planCreatePending = false;
   emitPlan(session);
+}
+
+// CLI가 작업마다 남기는 파일. 비정상 종료로 전사에서 빠진 TaskCreate도 여기에는 있다.
+function storedTaskPlan(sessionId) {
+  const dir = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "tasks", sessionId);
+  try {
+    return latestTaskPlan(new Map(readdirSync(dir)
+      .filter((file) => /^\d+\.json$/.test(file))
+      .sort((a, b) => parseInt(a, 10) - parseInt(b, 10))
+      .map((file) => JSON.parse(readFileSync(join(dir, file), "utf8")))
+      .map((task) => [String(task.id), task])));
+  } catch {
+    return new Map();
+  }
+}
+
+function recoverLostTaskPlan(session, taskId) {
+  if (session.tasks.has(taskId)) return;
+  // 아직 결과가 오지 않은 TaskCreate가 있으면 곧 번호를 받으므로 그 자리를 지우지 않는다.
+  if ([...session.tools.values()].some((tool) => tool.name === "TaskCreate")) return;
+  const stored = storedTaskPlan(session.id);
+  // 지난 계획의 작업을 뒤늦게 정리하는 갱신은 지금 보이는 계획을 건드리지 않는다.
+  if (!stored.has(taskId)) return;
+  updatePlanFromToolResult(session, { name: "TaskList" }, { tool_use_result: { tasks: [...stored.values()] } });
 }
 
 function updatePlanFromToolResult(session, pending, message) {
@@ -4891,6 +4955,7 @@ function finishTurn(session, error, durationMs) {
   releaseComputer(session);
   session.computerStandardModel = false;
   notify("turn/completed", { threadId: session.id, turn });
+  session.userStopped = Boolean(session.turn.interruptRequested);
   session.turn = null;
   session.streamBlocks.clear();
 }
@@ -5139,7 +5204,10 @@ function promptMustWait(session) {
 
 // A prompt that fails to start must not strand the ones queued behind it.
 function startQueuedSafely(session, params) {
+  const { id } = session;
   return runPrompt(session, params).catch((error) => {
+    // 멈춘 CLI에 막혀 전달되지 않은 입력이다. 호스트는 이 문구를 받으면 세션을 다시 열어 그대로 보낸다.
+    if (session.promptUnsent) throw new Error(`Claude 세션을 찾을 수 없습니다: ${id}`);
     drainPendingPrompt(session);
     throw error;
   });
@@ -5236,6 +5304,7 @@ async function steerPrompt(params) {
 
 async function runPrompt(session, params) {
   session.promptStarting = (session.promptStarting || 0) + 1;
+  if (!params.crashRestart) idleRestarts.delete(session.id);
   try {
     const id = session.id;
     // The session already runs this model when it started on it (a fork inherits
@@ -8015,14 +8084,17 @@ async function runSelfTest() {
     throw new Error(`Claude injected prompt history self-test failed: ${JSON.stringify(injected)}`);
   }
   // 서버가 남긴 진행 문구 래퍼 태그와, 한 기록에 합쳐진 추가 입력마다 붙은 핸드오프는 화면에 남기지 않는다.
-  const withHandoff = (text) => `${HANDOFF_HEADER}2${HANDOFF_SEPARATOR}규칙${HANDOFF_FOOTER}${text}`;
+  const longEnglishNotice = "Still checking the build output. ".repeat(6).trim();
+  const withHandoff =(text) => `${HANDOFF_HEADER}2${HANDOFF_SEPARATOR}규칙${HANDOFF_FOOTER}${text}`;
   const leaked = historyTurns([
     { ...user("merged", ""), message: { role: "user", content: [{ type: "text", text: withHandoff("첫 입력") }, { type: "text", text: withHandoff("둘째 입력") }] } },
+    { type: "assistant", uuid: "english-narration", message: { role: "assistant", model: "claude-opus-5-5", content: [{ type: "thinking", thinking: longEnglishNotice }] } },
     { type: "assistant", uuid: "narration", message: { role: "assistant", model: "claude-opus-5-5", content: [{ type: "thinking", thinking: "<rewritten_narration>\n다시 빌드하겠습니다.\n</rewritten_narration>\n\n" }] } },
     assistant("merged-a", "claude-opus-5-5", "끝"),
   ]);
   if (leaked.length !== 1 || leaked[0].items[0].content[0].text !== "첫 입력\n둘째 입력"
     || leaked[0].items[1]?.text !== "다시 빌드하겠습니다.\n\n"
+    || progressUpdateText({ koreanRequest: false }, longEnglishNotice) !== longEnglishNotice
     || progressUpdateText(null, "<b>a</b> 그리고 <b>b</b>") !== "<b>a</b> 그리고 <b>b</b>"
     || progressUpdateText(null, "`<div>`를 고칩니다.") !== "`<div>`를 고칩니다.") {
     throw new Error(`Claude leaked tag history self-test failed: ${JSON.stringify(leaked)}`);
@@ -8262,6 +8334,44 @@ async function runSelfTest() {
     message: { content: [{ type: "tool_result", is_error: true, content: "Error: invalid input" }] },
   });
   if (failedCreate.tasks.size !== 0) throw new Error("Claude failed TaskCreate left a placeholder step");
+  // 비정상 종료로 TaskCreate가 전사에서 빠진 세션: 저장된 작업 파일로 현재 계획을 되살린다.
+  const lostConfigDir = join(tmpdir(), `devez-lost-task-self-test-${randomUUID()}`);
+  const lostDir = join(lostConfigDir, "tasks", "lost-plan");
+  const lostSession = { id: "lost-plan", turn: { id: "lost-turn" }, tasks: new Map(), tools: new Map() };
+  const lostEvents = [];
+  const lostWrite = process.stdout.write;
+  const lostPreviousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  await mkdir(lostDir, { recursive: true });
+  process.env.CLAUDE_CONFIG_DIR = lostConfigDir;
+  process.stdout.write = (chunk) => { lostEvents.push(JSON.parse(String(chunk))); return true; };
+  try {
+    for (const [id, subject, status] of [
+      ["8", "1. 이전 작업", "completed"], ["9", "1. 조사", "in_progress"],
+      ["10", "2. 수정", "pending"], ["11", "3. 검증", "pending"],
+    ]) await writeFile(join(lostDir, `${id}.json`), JSON.stringify({ id, subject, status }));
+    const update = (taskId, status) => {
+      updatePlanFromToolUse(lostSession, "TaskUpdate", "lost-update", { taskId, status });
+      return lostEvents.at(-1)?.params?.plan?.map((step) => step.status).join(",");
+    };
+    lostSession.tools.set("creating", { name: "TaskCreate" });
+    const creating = update("9", "completed");
+    lostSession.tools.clear();
+    const plans = [
+      creating, update("99", "in_progress"), update("9", "completed"),
+      update("10", "in_progress"), update("8", "completed"),
+    ];
+    if (!isDeepStrictEqual(plans, [
+      undefined, undefined, "completed,pending,pending",
+      "completed,inProgress,pending", "completed,inProgress,pending",
+    ])) {
+      throw new Error(`Claude lost task plan self-test failed: ${JSON.stringify(plans)}`);
+    }
+  } finally {
+    process.stdout.write = lostWrite;
+    if (lostPreviousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = lostPreviousConfigDir;
+    await rm(lostConfigDir, { recursive: true, force: true });
+  }
   const reopenedPlan = [...reopenedTasks.entries()].map(([key, task]) => `${key}:${task.status}`).join(",");
   if (reopenedPlan !== "1:completed,2:completed,4:completed,3:in_progress") {
     throw new Error(`Claude reopened task order self-test failed: ${reopenedPlan}`);
@@ -8884,6 +8994,58 @@ async function runSelfTest() {
       changed.turn = { id: "new" };
       await probe;
       if (changed.closed || changed.turn?.id !== "new") throw new Error("An old probe ended a new turn");
+      // 답변이 끝난 뒤 멈춘 CLI: 낼 결과가 남았으면 실패한 턴으로 알리고, 없으면 그대로 둔다.
+      const idleSession = (work) => {
+        const session = {
+          ...steerSession, id: "dead-cli-idle", turn: null, pendingPrompts: [], subagents: new Map(),
+          query: { mcpServerStatus: gone, close() {} }, ...work,
+        };
+        sessions.set(session.id, session);
+        deadNotices.length = 0;
+        return session;
+      };
+      const idleOutcome = () => deadNotices
+        .filter((notice) => /^turn\/(?:started|completed)$/.test(notice.method))
+        .map((notice) => notice.params.turn.error?.claudeExit || notice.method).join();
+      const shell = { id: "task:b", taskId: "b", name: "Bash", background: true, startedAt: Date.now() };
+      const outcomes = [];
+      for (const work of [
+        {}, { runtimeActive: true },
+        ...Array.from({ length: IDLE_RESTART_LIMIT }, () => ({ subagents: new Map([[shell.id, shell]]) })),
+      ]) {
+        const session = idleSession(work);
+        await probeIdleCli(session);
+        outcomes.push(`${Boolean(session.closed)}:${idleOutcome()}`);
+      }
+      idleRestarts.clear();
+      const interrupted = idleSession({ subagents: new Map([[shell.id, shell]]) });
+      beginTurn(interrupted);
+      interrupted.turn.interruptRequested = true;
+      finishTurn(interrupted, null);
+      deadNotices.length = 0;
+      await probeIdleCli(interrupted);
+      outcomes.push(`interrupted:${idleOutcome()}`);
+      const restarted = "true:turn/started,unresponsive";
+      if (!isDeepStrictEqual(outcomes, [
+        "false:", restarted, ...Array(IDLE_RESTART_LIMIT - 1).fill(restarted), "true:turn/started,other",
+        "interrupted:turn/started,other",
+      ])) throw new Error(`Claude idle CLI self-test failed: ${JSON.stringify(outcomes)}`);
+      // 설정 요청에 답이 없어 접수하지 못한 입력은 호스트가 다시 보낼 수 있게 세션 없음으로 돌려준다.
+      let refuse;
+      const unsent = idleSession({
+        effort: "low", subagents: new Map([[shell.id, shell]]),
+        query: {
+          mcpServerStatus: gone,
+          applyFlagSettings: () => new Promise((_, reject) => { refuse = reject; }),
+          close() { refuse(new Error("Query closed before response received")); },
+        },
+      });
+      const reply = startPrompt({ sessionId: unsent.id, input: [{ type: "text", text: "이어서" }] })
+        .then(() => "sent", (error) => error.message);
+      await probeIdleCli(unsent);
+      if (await reply !== `Claude 세션을 찾을 수 없습니다: ${unsent.id}` || idleOutcome() || idleRestarts.has(unsent.id)) {
+        throw new Error(`Claude unsent prompt self-test failed: ${await reply} ${idleOutcome()}`);
+      }
       const stuck = {
         ...steerSession, id: "failed-stop", turn: { id: "stuck" }, query: { close() {} },
         cliChild: { exitCode: null, signalCode: null, kill: () => false },
@@ -10401,6 +10563,10 @@ async function runSelfTest() {
     openingSession.streamBlocks.clear();
     for (const event of [
       { type: "message_start", message: { model: "claude-opus-5-5" } },
+      // 한국어 요청에서는 긴 영어 진행 알림도 숨긴다.
+      { type: "content_block_start", index: 0, content_block: { type: "thinking" } },
+      { type: "content_block_delta", index: 0, delta: { thinking: longEnglishNotice } },
+      { type: "content_block_stop", index: 0 },
       { type: "content_block_start", index: 0, content_block: { type: "thinking" } },
       { type: "content_block_delta", index: 0, delta: { thinking: "노트 초안 6항목을 정리했습니다." } },
       { type: "content_block_stop", index: 0 },

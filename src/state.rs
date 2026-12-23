@@ -11364,8 +11364,12 @@ impl AppState {
             return;
         }
         // Anything this thread says counts as the turn still being alive, so the
-        // stall probe only fires on a wait that has genuinely gone silent.
-        self.turn_progress_at = Some(Instant::now());
+        // stall probe only fires on a wait that has genuinely gone silent. The
+        // row list is the exception: the Claude bridge repeats it on its own
+        // timer, so it keeps coming while the CLI behind it is hung.
+        if method != "turn/subagents/updated" {
+            self.turn_progress_at = Some(Instant::now());
+        }
         // A finishing notice arrives while the last words of the answer are still
         // waiting their turn on screen. Handling it now would flush them all at
         // once, which lands as a block of text appearing at full strength — the
@@ -35582,6 +35586,23 @@ mod tests {
         state.handle_notification("item/started", &json!({}));
         state.stall_probe_at = None;
         assert_eq!(state.take_stall_probe(), None);
+    }
+
+    /// 백그라운드 작업이 남은 채 CLI가 멈춘 세션이 53분 동안 `Working`으로 보였다.
+    #[test]
+    fn repeated_background_rows_do_not_hide_a_quiet_turn() {
+        let mut state = test_state();
+        state.set_turn_started("turn-1".to_owned());
+        state.turn_progress_at = Some(Instant::now() - TURN_STALL_SILENCE);
+        let rows = json!({ "subagents": [{ "id": "task:b1", "name": "Bash", "backgroundTask": true }] });
+
+        state.handle_notification("turn/subagents/updated", &rows);
+        assert_eq!(state.take_stall_probe().as_deref(), Some("turn-1"));
+
+        // 확인이 도는 사이에 목록이 또 와도 그 답을 버리지 않는다.
+        let sent = Instant::now();
+        state.handle_notification("turn/subagents/updated", &rows);
+        assert!(state.stall_probe_current(sent));
     }
 
     #[test]

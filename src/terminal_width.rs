@@ -559,11 +559,12 @@ pub(crate) fn display_unit(unit: &str, expand_circled: bool) -> &str {
 /// `textwrap` hardcodes the modern `unicode-width` crate. Build the same
 /// ASCII-space/first-fit wrapping with fragments whose widths come from the
 /// active terminal profile, including break-words behavior for long paths.
+/// 접은 줄과, 그 줄 끝에서 화면에는 그리지 않고 버린 공백의 수.
 pub(crate) fn wrap_ascii_space(
     text: &str,
     line_width: usize,
     expand_circled: bool,
-) -> Vec<Cow<'_, str>> {
+) -> Vec<(Cow<'_, str>, usize)> {
     let line_width = line_width.max(1);
     let expand_circled = expand_circled && line_width >= 2;
     let mut fragments = Vec::new();
@@ -604,7 +605,8 @@ pub(crate) fn wrap_ascii_space(
                     output.push_str(fragment.whitespace);
                 }
             }
-            Cow::Owned(output)
+            let dropped = line.last().map_or(0, |fragment| fragment.whitespace.len());
+            (Cow::Owned(output), dropped)
         })
         .collect()
 }
@@ -655,6 +657,21 @@ fn push_fragment_parts<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wrap_ascii_space(text: &str, line_width: usize, expand_circled: bool) -> Vec<Cow<'_, str>> {
+        super::wrap_ascii_space(text, line_width, expand_circled)
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect()
+    }
+
+    #[test]
+    fn wrapping_reports_the_spaces_dropped_at_each_fold() {
+        assert_eq!(
+            super::wrap_ascii_space("ab  cd efghij", 4, false),
+            [("ab".into(), 2), ("cd".into(), 1), ("efgh".into(), 0), ("ij".into(), 0)],
+        );
+    }
 
     #[test]
     fn embedded_graphemes_use_xterm_cells_and_keep_physical_width_separate() {

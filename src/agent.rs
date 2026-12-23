@@ -473,7 +473,7 @@ mod tests {
         })).unwrap()).unwrap();
     }
 
-    /// Builder keeps its cap, the exemptions, and its scope and risk rules.
+    /// Builder keeps its cap, the exemptions, the answer order, and its scope and risk rules.
     #[test]
     fn builder_caps_answers_except_explicit_detailed_analysis() {
         let builder = AgentMode::Standard.render_turn_block();
@@ -489,11 +489,11 @@ mod tests {
         }
         for requirement in [
             "within 200 characters, not counting spaces, tabs, and line breaks",
-            "Choice and approval explanations, code blocks, and answers to an explicit request for detailed analysis are exempt",
-            "keep the key evidence, user impact, required action, and any unverified scope or risk",
-            "answer only what was asked",
+            "Choice and approval explanations, code blocks, and answers to an explicit request for detailed analysis are exempt; a comparison or explanation is not",
+            "answer only what was asked, in this order: the user-facing result, cause, or choice; its key evidence or reason; any required action",
+            "anything skipped, unchecked, or risky in one line; and after a change, the closing done sentence",
+            "Do not mention check counts, file lists, or record keeping",
             "find every place the change must reach",
-            "Report anything skipped, unchecked, or risky in one line",
         ] {
             assert!(builder.contains(requirement), "missing Builder rule: {requirement}");
         }

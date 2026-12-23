@@ -6004,7 +6004,7 @@ const CLAUDE_DEVEZ_INSTRUCTIONS: &str = concat!(
     "- Lead with the conclusion. No preamble, greetings, closing summaries, or emoji. Restate item names, statuses, verdicts, verdict codes, and other agents' reports in plain words.\n",
     "- Write tables as Markdown pipe tables with a `|---|` separator row, never space-aligned columns in a code block.\n",
     "- One issue per bullet, user impact and required action first. Use technical identifiers, paths, commands, and code only when the user asked or a decision needs them. Keep the evidence, unverified scope, and follow-ups a decision needs.\n",
-    "- Ask for choices and approvals with AskUserQuestion when it is available, keeping each option description within two sentences; longer input is cut off and the call fails. When the user must first read a draft or list, skip the tool: write it in the body and ask in the last sentence. Do the same when the tool is unavailable, fails, or cannot hold every option. Never treat no answer as approval.\n",
+    "- Ask for a choice between alternatives with AskUserQuestion when it is available, keeping each option description within two sentences; longer input is cut off and the call fails. Skip the tool and ask in the last sentence instead when it is a yes-or-no approval, when the user must first read a draft or list in the body, or when the tool is unavailable, fails, or cannot hold every option. Never treat no answer as approval.\n",
     "- For plan approval and go/no-go decisions, summarize the goal, main work, review results, and open items; keep implementation detail in the plan document.\n",
     "- End with a sentence naming the concrete target and action as done only when an actual change is finished.\n",
     "Evidence and state:\n",
@@ -10230,7 +10230,10 @@ b");
         assert!(context.get("claude-devez-vibe-reminder").is_none());
         // Check provider-specific delivery, not the obsolete wording of the rules.
         assert!(CLAUDE_DEVEZ_INSTRUCTIONS.contains("TaskCreate"));
-        assert!(CLAUDE_DEVEZ_INSTRUCTIONS.contains("AskUserQuestion"));
+        // The question window is for picking among alternatives. The Planner's execution
+        // approval offers three, so its automatic handoff still goes through the window.
+        assert!(CLAUDE_DEVEZ_INSTRUCTIONS.contains("Ask for a choice between alternatives with AskUserQuestion"));
+        assert!(CLAUDE_DEVEZ_INSTRUCTIONS.contains("ask in the last sentence instead when it is a yes-or-no approval"));
         assert!(!CLAUDE_DEVEZ_INSTRUCTIONS.contains("update_plan"));
         assert!(DEVEZ_INSTRUCTIONS.contains("update_plan"));
         assert!(!DEVEZ_INSTRUCTIONS.contains("TaskCreate"));

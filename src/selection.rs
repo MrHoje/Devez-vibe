@@ -140,7 +140,8 @@ impl Selection {
 
 pub(crate) struct CopyLine {
     pub text: String,
-    pub join_next: bool,
+    /// 화면 폭 때문에 접힌 줄이면 접힌 자리에서 빠진 공백의 수. 원래 끝난 줄이면 `None`.
+    pub join_next: Option<usize>,
     pub marker_width: usize,
     pub prefix_width: usize,
     pub content_columns: Option<Range<usize>>,
@@ -156,10 +157,12 @@ pub(crate) fn extract_text(lines: &[CopyLine], range: CellRange) -> String {
         };
         let width = UnicodeWidthStr::width(line.text.as_str());
 
-        if let Some(previous) = previous_row
-            && !lines[previous].join_next
-        {
-            output.push('\n');
+        if let Some(previous) = previous_row {
+            match lines[previous].join_next {
+                Some(spaces) if !output.is_empty() => output.extend(std::iter::repeat_n(' ', spaces)),
+                Some(_) => {}
+                None => output.push('\n'),
+            }
         }
 
         if let Some(mut columns) = range.columns_for_row(row, width) {
@@ -171,7 +174,7 @@ pub(crate) fn extract_text(lines: &[CopyLine], range: CellRange) -> String {
                 previous_row = Some(row);
                 continue;
             }
-            let continuation_width = if row > 0 && lines[row - 1].join_next {
+            let continuation_width = if row > 0 && lines[row - 1].join_next.is_some() {
                 line.prefix_width
             } else {
                 0
@@ -418,7 +421,7 @@ mod tests {
     fn line(text: &str) -> CopyLine {
         CopyLine {
             text: text.to_owned(),
-            join_next: false,
+            join_next: None,
             marker_width: 0,
             prefix_width: 0,
             content_columns: None,
@@ -501,15 +504,15 @@ mod tests {
     fn extract_joins_visual_wraps_and_removes_continuation_padding() {
         let lines = vec![
             CopyLine {
-                text: "● hello ".to_owned(),
-                join_next: true,
+                text: "● hello".to_owned(),
+                join_next: Some(1),
                 marker_width: 2,
                 prefix_width: 2,
                 content_columns: None,
             },
             CopyLine {
                 text: "  world".to_owned(),
-                join_next: false,
+                join_next: None,
                 marker_width: 0,
                 prefix_width: 2,
                 content_columns: None,
@@ -527,6 +530,8 @@ mod tests {
             ),
             "hello world\nnext"
         );
+        // 접힌 줄 끝의 여백에서 시작한 선택에는 앞 공백을 붙이지 않는다.
+        assert_eq!(extract_text(&lines, CellRange { start: point(7, 0), end: point(6, 1) }), "world");
     }
 
     #[test]
@@ -549,7 +554,7 @@ mod tests {
     fn extract_removes_only_a_fully_selected_decorative_marker() {
         let lines = vec![CopyLine {
             text: "● hello".to_owned(),
-            join_next: false,
+            join_next: None,
             marker_width: 2,
             prefix_width: 2,
             content_columns: None,
