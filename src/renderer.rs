@@ -9265,8 +9265,10 @@ fn update_lines(block: &Block, width: u16) -> Vec<PaintLine> {
         PaintLine::blank(),
     ];
     // A long note folds under its own first word rather than ending in "...".
+    // 글이 오른쪽 테두리에 붙지 않게 Updated Plan의 단계 글처럼 끝 두 칸을 비운다.
+    let note_width = width.saturating_sub(2);
     for note in block.body.lines().filter(|line| !line.trim().is_empty()) {
-        lines.extend(wrapped_line("  •  ", Tone::Muted, note, Tone::Muted, false, width));
+        lines.extend(wrapped_line("  •  ", Tone::Muted, note, Tone::Muted, false, note_width));
     }
     lines.push(PaintLine::blank());
     lines.push(PaintLine {
@@ -28888,7 +28890,7 @@ mod tests {
             }
             assert_eq!(news.len(), crate::update::RELEASE_NOTES.len());
             for (rows, note) in news.iter().zip(crate::update::RELEASE_NOTES) {
-                assert!(rows.iter().all(|line| painted_width(line) <= panel_span(width)));
+                assert!(rows.iter().all(|line| painted_width(line) <= panel_span(width) - 2));
                 let shown: String = rows
                     .iter()
                     .flat_map(|line| line.text.chars())
@@ -28896,7 +28898,7 @@ mod tests {
                     .collect();
                 let written: String = note.chars().filter(|ch| !ch.is_whitespace()).collect();
                 assert_eq!(shown, written, "width {width}: a note lost text");
-                if UnicodeWidthStr::width(*note) > panel_span(width).saturating_sub(5) {
+                if UnicodeWidthStr::width(*note) > panel_span(width).saturating_sub(7) {
                     assert!(rows.len() > 1, "width {width}: a long note did not fold");
                 }
             }
@@ -28927,6 +28929,16 @@ mod tests {
                 "width {width}: a row overflows the terminal"
             );
         }
+    }
+
+    #[test]
+    fn whats_new_notes_leave_two_blank_columns_on_the_right() {
+        let body = format!("{}\n{}", "a".repeat(62), "a".repeat(63));
+        let lines = update_lines(&Block::new(BlockKind::Update, "What's New", body), 70);
+
+        assert_eq!(painted_width(&lines[0]), 69);
+        // 62칸 글은 한 줄에 들어가고, 한 칸 더 긴 글은 다음 줄로 넘어간다.
+        assert_eq!(lines[2..5].iter().map(painted_width).collect::<Vec<_>>(), vec![67, 67, 6]);
     }
 
     #[test]
