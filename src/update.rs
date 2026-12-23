@@ -23,12 +23,14 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "`/provider antigravity`로 Google Antigravity를 쓸 수 있습니다. `agy` CLI에 로그인해 두면 그 계정으로 연결되고, 파일 수정과 명령 실행 전에 승인을 묻습니다.",
+    "provider를 바꾸는 동안 `/exit`를 입력하면 연결이 끝날 때까지 기다리지 않고 바로 종료되도록 개선했습니다.",
+    "Antigravity 모델에 색을 넣었습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Use Google Antigravity with `/provider antigravity`. Once the `agy` CLI is signed in, it connects with that account and asks before editing files or running commands.",
+    "Typing `/exit` while the provider is changing now quits right away instead of waiting for the connection to finish.",
+    "Antigravity models now have their own colors.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
