@@ -5981,12 +5981,6 @@ fn paint_line_into_frame(
             bold_hover,
         );
     }
-    if is_conclusion_text(line) {
-        // 글 속의 코드와 링크도 제 색을 둔 채 함께 기울인다.
-        for column in text_start..column.min(frame.width) {
-            frame.cell_mut(column, row).style.italic = true;
-        }
-    }
 }
 
 fn honor_force_color() {
@@ -6921,11 +6915,8 @@ const QUOTE_BAR: &str = "│ ";
 const CONCLUSION_PREFIX: &str = "  ▌ ";
 /// 결론 줄은 Builder만 쓰므로 막대와 제목도 Builder 색이다.
 const CONCLUSION_TONE: Tone = Tone::AgentStandard;
-
-/// 결론 제목 아래의 글. 막대와 색이 같은 제목 줄은 빼고 이 글만 기울인다.
-fn is_conclusion_text(line: &PaintLine) -> bool {
-    line.prefix == CONCLUSION_PREFIX && line.prefix_tone == CONCLUSION_TONE && line.tone != CONCLUSION_TONE
-}
+/// 제목의 옅은 배경에 섞는 Builder 색의 양(0~255).
+const CONCLUSION_BADGE_BLEND: u8 = 46;
 
 fn visible_response_bullet_row(
     wrapped: &[PaintLine],
@@ -7115,6 +7106,8 @@ enum Tone {
     History,
     /// 질문 기록의 질문 본문: 기본 텍스트 색 그대로 기울임을 덧입힌다. 굵기는 줄에서 켠다.
     QuestionText,
+    /// 결론 제목: 옅은 Builder 색 배경 위의 Builder 색 글자.
+    ConclusionTitle,
     #[allow(dead_code)]
     Success,
     Warning,
@@ -8324,6 +8317,11 @@ fn selectable_content_columns(line: &PaintLine) -> Option<Range<usize>> {
     if line.tone == Tone::UserPrompt {
         let start = UnicodeWidthStr::width(line.prefix.as_str());
         return Some(start..content.end.max(start));
+    }
+    // 제목 양옆의 여백은 배경을 칠할 자리일 뿐이라 글자만 복사한다.
+    if line.tone == Tone::ConclusionTitle {
+        let start = UnicodeWidthStr::width(line.prefix.as_str()) + 1;
+        return Some(start..start + UnicodeWidthStr::width(CONCLUSION_TITLE));
     }
     // 결론과 인용 막대는 장식이라 복사하지 않는다. 두 막대와 응답 점 뒤의 막대는 폭이 같다.
     if matches!(
@@ -13329,17 +13327,25 @@ fn block_lines_with_mode_at(
             first_content &= !chat_layout;
             let (prefix, prefix_tone) =
                 body_prefix(&mut first_content, marker, tone, CONCLUSION_PREFIX, CONCLUSION_TONE);
-            lines.extend(wrapped_line(
-                &prefix,
+            lines.push(PaintLine {
+                prefix,
                 prefix_tone,
-                CONCLUSION_TITLE,
-                CONCLUSION_TONE,
-                true,
-                conversational_width,
-            ));
+                tone: Tone::ConclusionTitle,
+                bold: true,
+                ..PaintLine::plain(format!(" {CONCLUSION_TITLE} "))
+            });
             let mut text = text;
+            let mut gap = true;
             loop {
                 if !text.is_empty() {
+                    if std::mem::take(&mut gap) {
+                        // 제목과 글 사이의 빈 줄에도 막대를 잇는다.
+                        lines.push(PaintLine {
+                            prefix: CONCLUSION_PREFIX.to_owned(),
+                            prefix_tone: CONCLUSION_TONE,
+                            ..PaintLine::blank()
+                        });
+                    }
                     let mut rows = markdown_line(
                         CONCLUSION_PREFIX,
                         CONCLUSION_TONE,
@@ -16191,6 +16197,11 @@ fn word_background(tone: Tone) -> Option<Rgb> {
         Tone::DiffAddedWord => palette.diff_add_word_bg,
         Tone::DiffRemovedWord => palette.diff_remove_word_bg,
         Tone::SelectedInput => theme::selection_bg(),
+        Tone::ConclusionTitle => {
+            // 말풍선 위에서도 묻히지 않도록 그 줄의 실제 바탕색에 섞는다.
+            let base = if chat_layout() { assistant_bubble_background() } else { palette.background };
+            blend(base, palette.agent_builder, CONCLUSION_BADGE_BLEND)
+        }
         // The status-line model reading stays flat at rest; only the hover pass
         // paints a band behind it.
         _ => return None,
@@ -16250,10 +16261,6 @@ fn print_line_with_selection_bounded(
         prefix_background,
     )?;
     }
-    let italic = is_conclusion_text(line);
-    if italic {
-        queue!(out, SetAttribute(Attribute::Italic))?;
-    }
     print_hovered_chunks(
         out,
         &line.text,
@@ -16273,9 +16280,6 @@ fn print_line_with_selection_bounded(
         }
         // A tail span inherits the row's band, so a wrapped diff row stays tinted
         // to the right edge and its word tints keep landing on the right words.
-        if italic {
-            queue!(out, SetAttribute(Attribute::Italic))?;
-        }
         print_hovered_chunks(
             out,
             &span.text,
@@ -16570,7 +16574,7 @@ fn tone_rgb(tone: Tone) -> Option<Rgb> {
         // Each role owns a colour per theme (Builder sky blue, Planner green),
         // so every role keeps its weight on a light background as well as on
         // a dark one.
-        Tone::AgentStandard => palette.agent_builder,
+        Tone::AgentStandard | Tone::ConclusionTitle => palette.agent_builder,
         Tone::AgentPlanner => palette.agent_planner,
         Tone::AgentGoalRunner => palette.agent_goal_runner,
         Tone::AgentReviewer => palette.agent_reviewer,
@@ -20653,10 +20657,10 @@ mod tests {
             set_chat_layout(chat);
             let only = Block::new(BlockKind::Assistant, "Claude", "> **Point:** 내용");
             let only = block_lines_with_expansion(&only, 30, false);
-            let title = only.iter().find(|line| line.text == CONCLUSION_TITLE).expect("결론 제목");
+            let title = only.iter().find(|line| line.tone == Tone::ConclusionTitle).expect("결론 제목");
             assert_eq!(title.prefix, if chat { CONCLUSION_PREFIX } else { RESPONSE_BULLET_PREFIX });
             for source in [
-                "자세한 설명\n\n> **Point:** `save()`의 **빈 이름** 검사 누락이고 저장 경로를 함께 고쳤습니다.",
+                "자세한 설명\n\n> **Point:** 원인은 **빈 이름** 검사 누락이고 저장 경로를 함께 고쳤습니다.",
                 "자세한 설명\n\n> **결론:** 원인은 **빈 이름** 검사 누락이고 저장 경로를 함께 고쳤습니다.",
                 "자세한 설명\n\n> **결론**\n>\n> 원인은 **빈 이름** 검사 누락이고 저장 경로를 함께 고쳤습니다.",
             ] {
@@ -20665,20 +20669,15 @@ mod tests {
                     .iter()
                     .filter(|line| line.prefix == CONCLUSION_PREFIX)
                     .collect::<Vec<_>>();
-                assert!(bar.len() >= 3, "접힌 줄에도 막대가 이어져야 한다: {source}");
-                assert_eq!((bar[0].text.as_str(), bar[0].tone, bar[0].bold), ("Point", Tone::AgentStandard, true));
+                assert!(bar.len() >= 4, "접힌 줄에도 막대가 이어져야 한다: {source}");
+                assert_eq!((bar[0].text.as_str(), bar[0].tone, bar[0].bold), (" Point ", Tone::ConclusionTitle, true));
+                assert!(word_background(bar[0].tone).is_some_and(|background| Some(background) != bubble_background(bar[0])));
+                assert_eq!(tone_rgb(bar[0].tone), tone_rgb(Tone::AgentStandard));
+                assert_eq!(selectable_content_columns(bar[0]), Some(5..10), "제목 여백은 복사하지 않는다");
+                let blank = |line: &PaintLine| painted(line).trim_matches([' ', '▌']).is_empty();
+                assert!(blank(bar[1]) && !bar[2..].iter().any(|line| blank(line)), "제목 바로 아래 한 줄만 띄운다: {source}");
                 assert!(bar.iter().all(|line| line.prefix_tone == Tone::AgentStandard));
                 assert!(bar[1..].iter().all(|line| line.tone != Tone::Muted));
-                for (index, line) in bar.iter().enumerate() {
-                    let mut frame = CellFrame::new(40, 1);
-                    paint_line_into_frame(&mut frame, 0, line, None, None, None);
-                    let end = painted_line_width(line);
-                    assert!(!frame.cell(2, 0).style.italic, "막대는 기울이지 않는다");
-                    assert!((4..end).all(|column| frame.cell(column, 0).style.italic == (index > 0)), "제목 아래 글만 기울인다");
-                    let mut inline = Vec::new();
-                    print_line(&mut inline, line).expect("line prints");
-                    assert_eq!(String::from_utf8(inline).unwrap().contains("\x1b[3m"), index > 0);
-                }
                 assert!(lines.iter().all(|line| !painted(line).contains(['*', '>'])));
                 assert_eq!(selectable_content_columns(bar[1]).map(|columns| columns.start), Some(4));
             }

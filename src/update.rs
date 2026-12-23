@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Builder의 긴 답변 끝에 나오는 `Point` 아래 글을 기울임 글자로 표시합니다.",
+    "Builder의 긴 답변 끝에 나오는 `Point` 제목에 옅은 배경을 넣고 아래 글과 한 줄 띄웠으며, 글의 기울임은 뺐습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "The text under `Point` at the end of Builder's long answers is now shown in italics.",
+    "The `Point` title at the end of Builder's long answers now has a light background and a blank line below it, and its text is no longer in italics.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
