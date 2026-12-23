@@ -23,12 +23,14 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Builder의 긴 답변 끝에 나오는 `Point` 제목의 배경과 그 아래 빈 줄을 없앴습니다.",
+    "답변 속 인용문의 왼쪽 세로선을 `Point`와 같은 굵기로 표시합니다.",
+    "Builder의 긴 답변 끝에 나오는 `Point`를 약 500자가 아니라 약 400자를 넘는 답변부터 붙입니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "The `Point` title at the end of Builder's long answers no longer has a background or a blank line below it.",
+    "The vertical bar beside quotes in answers is now as thick as the `Point` bar.",
+    "Builder now adds the closing `Point` to answers longer than about 400 characters, instead of about 500.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
