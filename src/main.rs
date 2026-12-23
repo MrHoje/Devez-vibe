@@ -585,8 +585,24 @@ async fn run_after_startup(
         draw(state, renderer)?;
         send_queued_prompt(server, state, renderer, text).await?;
     }
-    event_loop(server, state, renderer, update_rx).await
+    match event_loop(server, state, renderer, update_rx).await {
+        Err(error) if error.is::<QuitWhileConnecting>() => Ok(()),
+        result => result,
+    }
 }
+
+/// `/exit` while a provider was still connecting. It travels as an error only to
+/// unwind the switch around the wait; [`run_after_startup`] ends it as a clean exit.
+#[derive(Debug)]
+struct QuitWhileConnecting;
+
+impl std::fmt::Display for QuitWhileConnecting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("quit while connecting to a provider")
+    }
+}
+
+impl std::error::Error for QuitWhileConnecting {}
 
 /// Keeps the activity row alive while a request needed to begin a turn is waiting
 /// for its acknowledgement, and takes the Esc pressed during that wait. The
@@ -873,6 +889,14 @@ async fn await_thread<T>(
                         flush_composer_paste_now(state, &mut composer_paste);
                         Action::Tick(state.note_interrupt_while_sending())
                     }
+                    // provider를 고른 클릭의 뗌이다. 보류하면 뒤이은 입력까지 모두 붙잡힌다.
+                    Some(Ok(Event::Mouse(mouse)))
+                        if matches!(wait, ThreadWait::Provider)
+                            && matches!(mouse.kind, MouseEventKind::Up(_))
+                            && held.as_ref().is_some_and(Vec::is_empty) =>
+                    {
+                        Action::Tick(false)
+                    }
                     Some(event)
                         if held.as_ref().is_some_and(|held| {
                             !held.is_empty()
@@ -904,14 +928,18 @@ async fn await_thread<T>(
                         // Tab picks the role the turn opens with, and a slash or shell
                         // command needs the session, so those wait for it. Any other
                         // Enter acts now — a line break, a queued prompt, or a steer
-                        // that goes out once its turn has an id.
+                        // that goes out once its turn has an id. Quitting does not
+                        // wait for the provider still connecting.
                         let sends = !key
                             .modifiers
                             .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT);
+                        let quits = sends && key.code == KeyCode::Enter
+                            && matches!(wait, ThreadWait::Provider) && state.enter_quits();
                         if !passes {
                             action
-                        } else if key.code == KeyCode::Tab || matches!(wait, ThreadWait::Provider)
-                            || sends && !state.enter_steers()
+                        } else if !quits
+                            && (key.code == KeyCode::Tab || matches!(wait, ThreadWait::Provider)
+                                || sends && !state.enter_steers())
                         {
                             if let Some(held) = held.as_mut() {
                                 if host_enter {
@@ -5077,7 +5105,7 @@ async fn await_provider<T>(
 ) -> Result<T> {
     match await_thread(ThreadWait::Provider, state, renderer, async { Ok(request.await) }, None).await? {
         Startup::Ready { thread_response, .. } => Ok(thread_response),
-        Startup::Quit => bail!(tr("터미널 입력이 닫혔습니다.", "Terminal input closed.")),
+        Startup::Quit => Err(QuitWhileConnecting.into()),
     }
 }
 

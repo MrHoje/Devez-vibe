@@ -7890,6 +7890,21 @@ impl AppState {
                 && self.slash_skill_prompt(&text).is_none())
     }
 
+    /// Whether `Enter` now runs `/exit` or `/quit`, counting the completion it would
+    /// pick. Quitting needs nothing from the provider a wait is connecting to.
+    pub fn enter_quits(&self) -> bool {
+        if self.shell_mode || self.has_pending_interaction() {
+            return false;
+        }
+        let choices = self.matching_slash_commands().len() + self.matching_slash_skills().len();
+        let text = if choices > 0 {
+            self.slash_choice(self.command_selection.min(choices - 1), false).unwrap_or_default()
+        } else {
+            self.editor.text()
+        };
+        matches!(text.trim(), "/exit" | "/quit")
+    }
+
     /// Whether Esc now takes back the prompt in flight, as `handle_key` reads it —
     /// rather than leaving a side thread, an empty shell-mode composer or an open
     /// dialog first.
@@ -25330,6 +25345,30 @@ mod tests {
         );
         assert_eq!(placeholder_count(&state), 2);
         assert_eq!(state.take_discarded_prompt_ids().len(), 2);
+    }
+
+    #[test]
+    fn enter_quits_only_when_it_would_run_an_exit_command() {
+        for (text, quits) in [
+            ("/exit", true),
+            ("/quit", true),
+            // 자동 완성이 /exit를 고르는 상태의 Enter도 종료다.
+            ("/exi", true),
+            ("/status", false),
+            ("exit", false),
+            ("/exit\n이어서", false),
+            ("", false),
+        ] {
+            let mut state = test_state();
+            state.editor.insert_str(text);
+            assert_eq!(state.enter_quits(), quits, "{text:?}");
+            let action = state.handle_key(KeyEvent::from(KeyCode::Enter));
+            assert_eq!(matches!(action, Action::Quit), quits, "{text:?}");
+        }
+        let mut state = test_state();
+        state.editor.insert_str("/exit");
+        state.shell_mode = true;
+        assert!(!state.enter_quits());
     }
 
     #[test]

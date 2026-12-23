@@ -7135,6 +7135,8 @@ enum Tone {
     ModelOpus,
     ModelFable,
     ModelOpenCode,
+    ModelHelium,
+    ModelHydrogen,
     /// `/skin`'s typed colour, on every model-tinted reading.
     Skin(Rgb),
     StatusModel56,
@@ -16403,7 +16405,13 @@ fn model_tone(model: &str) -> Option<Tone> {
         return None;
     }
     let model = model.to_ascii_lowercase();
-    if model.contains("haiku") {
+    // Antigravity comes first: a model `agy` adds later keeps its indigo even
+    // when the name belongs to another vendor's family.
+    if model.contains("hydrogen") {
+        Some(Tone::ModelHydrogen)
+    } else if model.starts_with("antigravity:") || model.contains("gemini") {
+        Some(Tone::ModelHelium)
+    } else if model.contains("haiku") {
         Some(Tone::ModelHaiku)
     } else if model.contains("sonnet") {
         Some(Tone::ModelSonnet)
@@ -16461,6 +16469,7 @@ fn status_model_tone(model: &str) -> Option<Tone> {
         Tone::ModelSonnet => Some(Tone::StatusModelSonnet),
         Tone::ModelOpus => Some(Tone::StatusModelOpus),
         Tone::ModelFable => Some(Tone::StatusModelFable),
+        tone @ (Tone::ModelHelium | Tone::ModelHydrogen) => Some(tone),
         _ => None,
     }
 }
@@ -16536,6 +16545,8 @@ fn tone_rgb(tone: Tone) -> Option<Rgb> {
         Tone::ModelOpus => palette.status.model_opus,
         Tone::ModelFable => palette.status.model_fable,
         Tone::ModelOpenCode => palette.model_opencode,
+        Tone::ModelHelium => palette.model_helium,
+        Tone::ModelHydrogen => palette.model_hydrogen,
         Tone::Skin(rgb) => rgb,
         Tone::StatusModelSol => palette.model_sol,
         Tone::StatusModelLuna => palette.model_luna,
@@ -32263,6 +32274,37 @@ mod tests {
                 assert_eq!(tone_rgb(status_tone), Some(color));
             }
         }
+    }
+
+    #[test]
+    fn antigravity_models_wear_their_own_colours_everywhere() {
+        for (model, tone) in [
+            ("antigravity:gemini-helium", Tone::ModelHelium),
+            ("Gemini Helium", Tone::ModelHelium),
+            ("antigravity:gemini-4-hydrogen", Tone::ModelHydrogen),
+            ("Gemini Hydrogen", Tone::ModelHydrogen),
+            // A model `agy` starts listing later falls back to the indigo.
+            ("Gemini Lithium", Tone::ModelHelium),
+            ("antigravity:claude-opus-5", Tone::ModelHelium),
+        ] {
+            assert_eq!(super::model_tone(model), Some(tone), "{model}");
+            assert_eq!(chrome_model_tone(model), Some(tone), "{model}");
+            assert_eq!(status_model_tone(model), Some(tone), "{model}");
+            assert_eq!(picker_model_tone(model), tone, "{model}");
+        }
+        // OpenCode's own Gemini rows keep the OpenCode treatment.
+        assert_eq!(super::model_tone("opencode:google/gemini-3-pro"), None);
+        assert_eq!(
+            chrome_model_tone("opencode:google/gemini-3-pro"),
+            Some(Tone::ModelOpenCode)
+        );
+        for theme in ThemeKind::ALL {
+            theme::set_current(theme);
+            let palette = theme::palette_of(theme);
+            assert_eq!(tone_rgb(Tone::ModelHelium), Some(palette.model_helium));
+            assert_eq!(tone_rgb(Tone::ModelHydrogen), Some(palette.model_hydrogen));
+        }
+        theme::set_current(ThemeKind::Dark);
     }
 
     #[test]

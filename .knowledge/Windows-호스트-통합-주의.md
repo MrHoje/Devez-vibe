@@ -173,7 +173,8 @@ Sixel 모서리 관련 `#[ignore]` 시험(`live_native_terminal_metrics`, `live_
 - 띄울 때 `APPDATA`를 임시 폴더로 바꾸면 설정·`prompt-history.jsonl`이 사용자 것과 분리되고, Claude 구독 로그인과 Codex 로그인은 그대로 쓴다. 입력 가능 시점은 화면에 `Tab: Cycle`이 보일 때다.
 - 키는 VT로 보낸다: Esc `\x1b`, ↑ `\x1b[A`, Ctrl+R `\x12`, Alt+Enter `\x1b\r`, Shift+Tab `\x1b[Z`, 마우스 왼쪽 클릭 `\x1b[<0;열;행M` 뒤 `\x1b[<0;열;행m`(1부터). SGR 마우스 클릭은 dvz의 링크 클릭까지 전달된다. 한글 IME 자모가 붙은 Ctrl 조합은 보낼 수 없다.
 - ConPTY로 보낸 Ctrl+C는 누름 뒤 놓기 이벤트도 온다. 대기 중 키를 따로 처리하는 곳에서 놓기를 미뤄 두면 뒤늦게 기본 처리(종료 안내 등)가 켜진다.
-- 글자를 보낸 직후 0.15초 안에 Enter를 보내면 제출되지 않고 줄바꿈으로 들어간 사례가 있었다(원인 미확인). 입력과 Enter 사이에 0.5초 이상 둔다.
+- **출력에 나온 `ESC[6n`(커서 위치 물음)에 `ESC[행;열R`로 반드시 답한다.** 답하지 않으면 conhost가 물을 때마다 0.5초씩 콘솔 전체를 붙잡아, 그리기와 키 읽기가 함께 멈춘다. 그 사이 보낸 글자와 Enter가 한꺼번에 도착해 붙여넣기로 분류되고 Enter가 줄바꿈이 된다. 2026-12-23에 이 현상을 제품 결함으로 오인했다. 행과 열은 `pyte` 커서 값에 1을 더해 쓴다. 실제 터미널은 바로 답하므로 이 멈춤이 없다.
+- 글자는 한 번에 쓰지 말고 0.05초 이상 간격으로 한 자씩 보낸다. 한 번에 쓰면 붙여넣기로 분류돼, 바로 뒤의 Enter가 줄바꿈으로 들어간다.
 - 사용자가 띄운 dvz(`%LOCALAPPDATA%\DevezVibe\versions\...\dvz.exe`)가 함께 돌고 있을 수 있으니 프로세스 정리는 경로로 구분한다.
 - DevezCode 세션 안에서 시험 dvz를 띄우면 `DEVEZCODE_ROOM_ID`·`DEVEZCODE_TRACKING_AGENT`·`DEVEZCODE_BRIDGE_*`·`DEVEZ_VIBE_SCREEN_LOG`가 상속돼 지금 쓰는 방의 상태 파일과 브리지에 기록할 수 있다. 상속 대신 최소 환경 블록을 넘긴다.
 - 콘솔 프로그램이 `CreatePseudoConsole` 자식을 직접 띄울 때 `STARTF_USESTDHANDLES`와 빈 표준 핸들을 주지 않으면, 부모의 표준 출력이 리다이렉트된 경우 자식이 그 핸들을 물려받아 화면이 의사 콘솔이 아니라 부모 출력으로 샌다. 그 상태의 종료 시간 측정은 무효다. GUI인 DevezCode는 해당하지 않는다.

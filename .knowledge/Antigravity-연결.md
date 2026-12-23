@@ -18,6 +18,8 @@ Google Antigravity를 구독 로그인으로 쓰는 네 번째 provider다. 수�
 
 ## 모델
 
+- 2026-12-23 시험 계정(무료 요금제)에 `agy models`가 주는 모델은 Gemini Helium과 Gemini Hydrogen 두 가지이며, 각각 `low`·`medium`·`high`·`xhigh`를 고를 수 있다. 목록은 `agy`가 알려 주는 대로 쓰고 Devez Vibe가 빼거나 더하지 않는다. 유료 요금제의 목록은 확인하지 못했다.
+- 색은 사용자가 고른 시안 B(`docs/안티그래비티-모델-색-시안.html`)를 따른다. Gemini Helium은 인디고, Gemini Hydrogen은 핑크이며 이름에 `Gemini`가 든 새 모델은 인디고로 보인다. 상태 줄과 `/model` 목록은 표시 이름으로 색을 정하므로, `agy`가 `Gemini`가 없는 이름을 주면 입력창 테두리만 인디고가 된다. 그런 모델이 나오면 색 기준을 다시 정한다.
 - `/provider antigravity`의 첫 모델은 `gemini-helium`이고 기본 추론 수준은 목록의 가장 낮은 값(`low`)이다. 다른 provider처럼 `high`로 올리지 않는다.
 - 대화를 다시 열면 `agy`는 쓰던 값이 아니라 기본값 `high`를 알려 준다. 그대로 받으면 비싸지므로 가장 낮은 수준에서 다시 시작한다(`session_effort`). 직전에 고른 모델과 추론 수준은 이어지지 않는다.
 - 추론 수준의 설정 이름은 OpenCode의 `effort`가 아니라 `thought_level`이다.
