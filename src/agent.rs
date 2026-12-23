@@ -493,6 +493,8 @@ mod tests {
             "answer only what was asked, in this order: the user-facing result, cause, or choice; its key evidence or reason; any required action",
             "anything skipped, unchecked, or risky in one line; and after a change, the closing done sentence",
             "Do not mention check counts, file lists, or record keeping",
+            "not counting code blocks, judge whether the reader needs its verdict or next action restated",
+            "give the full answer only after the result arrives",
             "find every place the change must reach",
         ] {
             assert!(builder.contains(requirement), "missing Builder rule: {requirement}");
