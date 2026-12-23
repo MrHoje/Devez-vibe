@@ -23,20 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "백그라운드 작업이 남은 채 Claude Code가 멈추거나 비정상 종료되면 약 100초 안에 감지해 작업을 자동으로 이어가고, 재개 뒤 Updated Plan의 진행 단계도 계속 갱신합니다.",
-    "답변의 하위 목록, 표, 인용문, 굵은 글씨가 깨지거나 기호 그대로 보이던 문제를 고치고, 표 안의 링크도 눌러 열 수 있게 했습니다.",
-    "접힌 줄을 복사하면 띄어쓰기가 빠지고, 입력창의 긴 글을 복사하면 줄바꿈이 끼어들던 문제를 고쳤습니다.",
-    "Builder가 결과부터 더 짧게 답하도록 다듬고, 긴 답변 끝의 결론 막대를 `Point` 제목과 Builder 색으로 바꿨습니다.",
-    "Claude가 예, 아니오 승인은 본문으로 묻고 선택지가 여럿일 때만 질문 창을 띄우며, 한국어 요청에서는 긴 영어 진행 설명을 숨깁니다.",
+    "Builder의 긴 답변 끝에 나오는 `Point` 아래 글을 기울임 글자로 표시합니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "If Claude Code hangs or crashes with background work still running, it is detected within about 100 seconds and the work continues on its own, and Updated Plan keeps advancing after the restart.",
-    "Nested lists, tables, quotes, and bold text in answers no longer break or show raw symbols, and links inside tables can be clicked.",
-    "Copying wrapped lines keeps their spaces, and copying long composer text no longer adds line breaks.",
-    "Builder leads with the result in shorter answers, and the bar that ends its long answers now has the title `Point` and the Builder color.",
-    "Claude asks for yes-or-no approval in its answer and opens the question window only to choose between options, and hides long English progress notes when you write in Korean.",
+    "The text under `Point` at the end of Builder's long answers is now shown in italics.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

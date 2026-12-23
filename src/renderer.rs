@@ -5981,6 +5981,12 @@ fn paint_line_into_frame(
             bold_hover,
         );
     }
+    if is_conclusion_text(line) {
+        // 글 속의 코드와 링크도 제 색을 둔 채 함께 기울인다.
+        for column in text_start..column.min(frame.width) {
+            frame.cell_mut(column, row).style.italic = true;
+        }
+    }
 }
 
 fn honor_force_color() {
@@ -6915,6 +6921,11 @@ const QUOTE_BAR: &str = "│ ";
 const CONCLUSION_PREFIX: &str = "  ▌ ";
 /// 결론 줄은 Builder만 쓰므로 막대와 제목도 Builder 색이다.
 const CONCLUSION_TONE: Tone = Tone::AgentStandard;
+
+/// 결론 제목 아래의 글. 막대와 색이 같은 제목 줄은 빼고 이 글만 기울인다.
+fn is_conclusion_text(line: &PaintLine) -> bool {
+    line.prefix == CONCLUSION_PREFIX && line.prefix_tone == CONCLUSION_TONE && line.tone != CONCLUSION_TONE
+}
 
 fn visible_response_bullet_row(
     wrapped: &[PaintLine],
@@ -16239,6 +16250,10 @@ fn print_line_with_selection_bounded(
         prefix_background,
     )?;
     }
+    let italic = is_conclusion_text(line);
+    if italic {
+        queue!(out, SetAttribute(Attribute::Italic))?;
+    }
     print_hovered_chunks(
         out,
         &line.text,
@@ -16258,6 +16273,9 @@ fn print_line_with_selection_bounded(
         }
         // A tail span inherits the row's band, so a wrapped diff row stays tinted
         // to the right edge and its word tints keep landing on the right words.
+        if italic {
+            queue!(out, SetAttribute(Attribute::Italic))?;
+        }
         print_hovered_chunks(
             out,
             &span.text,
@@ -20638,7 +20656,7 @@ mod tests {
             let title = only.iter().find(|line| line.text == CONCLUSION_TITLE).expect("결론 제목");
             assert_eq!(title.prefix, if chat { CONCLUSION_PREFIX } else { RESPONSE_BULLET_PREFIX });
             for source in [
-                "자세한 설명\n\n> **Point:** 원인은 **빈 이름** 검사 누락이고 저장 경로를 함께 고쳤습니다.",
+                "자세한 설명\n\n> **Point:** `save()`의 **빈 이름** 검사 누락이고 저장 경로를 함께 고쳤습니다.",
                 "자세한 설명\n\n> **결론:** 원인은 **빈 이름** 검사 누락이고 저장 경로를 함께 고쳤습니다.",
                 "자세한 설명\n\n> **결론**\n>\n> 원인은 **빈 이름** 검사 누락이고 저장 경로를 함께 고쳤습니다.",
             ] {
@@ -20651,6 +20669,16 @@ mod tests {
                 assert_eq!((bar[0].text.as_str(), bar[0].tone, bar[0].bold), ("Point", Tone::AgentStandard, true));
                 assert!(bar.iter().all(|line| line.prefix_tone == Tone::AgentStandard));
                 assert!(bar[1..].iter().all(|line| line.tone != Tone::Muted));
+                for (index, line) in bar.iter().enumerate() {
+                    let mut frame = CellFrame::new(40, 1);
+                    paint_line_into_frame(&mut frame, 0, line, None, None, None);
+                    let end = painted_line_width(line);
+                    assert!(!frame.cell(2, 0).style.italic, "막대는 기울이지 않는다");
+                    assert!((4..end).all(|column| frame.cell(column, 0).style.italic == (index > 0)), "제목 아래 글만 기울인다");
+                    let mut inline = Vec::new();
+                    print_line(&mut inline, line).expect("line prints");
+                    assert_eq!(String::from_utf8(inline).unwrap().contains("\x1b[3m"), index > 0);
+                }
                 assert!(lines.iter().all(|line| !painted(line).contains(['*', '>'])));
                 assert_eq!(selectable_content_columns(bar[1]).map(|columns| columns.start), Some(4));
             }
