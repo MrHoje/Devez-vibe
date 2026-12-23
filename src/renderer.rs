@@ -6892,6 +6892,8 @@ fn compose_screen(
 const RESPONSE_BULLET_PREFIX: &str = "• ";
 /// 긴 답변 끝의 결론 줄 앞에 붙는 막대.
 const CONCLUSION_PREFIX: &str = "  ▌ ";
+/// 결론 줄은 Builder만 쓰므로 막대와 제목도 Builder 색이다.
+const CONCLUSION_TONE: Tone = Tone::AgentStandard;
 
 fn visible_response_bullet_row(
     wrapped: &[PaintLine],
@@ -8291,7 +8293,7 @@ fn selectable_content_columns(line: &PaintLine) -> Option<Range<usize>> {
         return Some(start..content.end.max(start));
     }
     // 결론 막대는 장식이라 복사하지 않는다.
-    if line.prefix == CONCLUSION_PREFIX && line.prefix_tone == Tone::Accent {
+    if line.prefix == CONCLUSION_PREFIX && line.prefix_tone == CONCLUSION_TONE {
         let start = UnicodeWidthStr::width(CONCLUSION_PREFIX);
         return Some(start..content.end.max(start));
     }
@@ -8539,9 +8541,9 @@ fn stable_streaming_markdown_body(body: &str) -> String {
     }
 }
 
-/// 결론 줄의 머리말(`> **결론:**`)과 그 뒤의 글. 일반 마크다운 화면(휴대폰, `/copy`)에서도
+/// 결론 줄의 머리말(`> **Point:**`) 뒤의 글. 일반 마크다운 화면(휴대폰, `/copy`)에서도
 /// 굵은 머리말의 인용으로 읽히는 문법이고, `prompts/agents/builder.md`가 이 형식을 쓰게 한다.
-fn conclusion_quote(line: &str) -> Option<(&'static str, &str)> {
+fn conclusion_quote(line: &str) -> Option<&str> {
     let quote = line.strip_prefix('>')?.trim_start().strip_prefix("**")?;
     CONCLUSION_LABELS.into_iter().find_map(|label| {
         let rest = quote.strip_prefix(label)?;
@@ -8549,11 +8551,14 @@ fn conclusion_quote(line: &str) -> Option<(&'static str, &str)> {
             .strip_prefix(":**")
             .or_else(|| rest.strip_prefix("**:"))
             .or_else(|| (rest.trim_end() == "**").then_some(""))?;
-        Some((label, text.trim()))
+        Some(text.trim())
     })
 }
 
-const CONCLUSION_LABELS: [&str; 2] = ["결론", "Conclusion"];
+/// 답변 언어와 관계없이 막대에 보이는 제목.
+const CONCLUSION_TITLE: &str = "Point";
+/// 뒤의 둘은 1.11.104가 쓰던 머리말로, 그때 저장된 대화를 다시 열 때 필요하다.
+const CONCLUSION_LABELS: [&str; 3] = [CONCLUSION_TITLE, "결론", "Conclusion"];
 
 /// 머리말이 다 오기 전의 줄은 일반 인용으로 보였다가 막대로 바뀌므로 그동안 그리지 않는다.
 fn unfinished_conclusion_label(marker: &str) -> bool {
@@ -13245,16 +13250,16 @@ fn block_lines_with_mode_at(
                 streaming_line,
                 expand_circled,
             ));
-        } else if let Some((label, text)) = conclusion_quote(trimmed).filter(|_| conversational) {
+        } else if let Some(text) = conclusion_quote(trimmed).filter(|_| conversational) {
             // 말풍선 배치에는 응답 점이 없으므로 첫 줄에도 막대를 그린다.
             first_content &= !chat_layout;
             let (prefix, prefix_tone) =
-                body_prefix(&mut first_content, marker, tone, CONCLUSION_PREFIX, Tone::Accent);
+                body_prefix(&mut first_content, marker, tone, CONCLUSION_PREFIX, CONCLUSION_TONE);
             lines.extend(wrapped_line(
                 &prefix,
                 prefix_tone,
-                label,
-                Tone::Accent,
+                CONCLUSION_TITLE,
+                CONCLUSION_TONE,
                 true,
                 conversational_width,
             ));
@@ -13263,7 +13268,7 @@ fn block_lines_with_mode_at(
                 if !text.is_empty() {
                     let mut rows = markdown_line(
                         CONCLUSION_PREFIX,
-                        Tone::Accent,
+                        CONCLUSION_TONE,
                         text,
                         content_tone,
                         false,
@@ -20376,15 +20381,16 @@ mod tests {
     }
 
     #[test]
-    fn a_conclusion_quote_is_drawn_as_an_accent_bar() {
+    fn a_conclusion_quote_is_drawn_as_a_builder_colored_bar() {
         // `block_lines`는 말풍선 배치로 되돌리므로 두 배치를 보려면 직접 부른다.
         for chat in [false, true] {
             set_chat_layout(chat);
-            let only = Block::new(BlockKind::Assistant, "Claude", "> **결론:** 내용");
+            let only = Block::new(BlockKind::Assistant, "Claude", "> **Point:** 내용");
             let only = block_lines_with_expansion(&only, 30, false);
-            let title = only.iter().find(|line| line.text == "결론").expect("결론 제목");
+            let title = only.iter().find(|line| line.text == CONCLUSION_TITLE).expect("결론 제목");
             assert_eq!(title.prefix, if chat { CONCLUSION_PREFIX } else { RESPONSE_BULLET_PREFIX });
             for source in [
+                "자세한 설명\n\n> **Point:** 원인은 **빈 이름** 검사 누락이고 저장 경로를 함께 고쳤습니다.",
                 "자세한 설명\n\n> **결론:** 원인은 **빈 이름** 검사 누락이고 저장 경로를 함께 고쳤습니다.",
                 "자세한 설명\n\n> **결론**\n>\n> 원인은 **빈 이름** 검사 누락이고 저장 경로를 함께 고쳤습니다.",
             ] {
@@ -20394,8 +20400,8 @@ mod tests {
                     .filter(|line| line.prefix == CONCLUSION_PREFIX)
                     .collect::<Vec<_>>();
                 assert!(bar.len() >= 3, "접힌 줄에도 막대가 이어져야 한다: {source}");
-                assert_eq!((bar[0].text.as_str(), bar[0].tone, bar[0].bold), ("결론", Tone::Accent, true));
-                assert!(bar.iter().all(|line| line.prefix_tone == Tone::Accent));
+                assert_eq!((bar[0].text.as_str(), bar[0].tone, bar[0].bold), ("Point", Tone::AgentStandard, true));
+                assert!(bar.iter().all(|line| line.prefix_tone == Tone::AgentStandard));
                 assert!(bar[1..].iter().all(|line| line.tone != Tone::Muted));
                 assert!(lines.iter().all(|line| !painted(line).contains(['*', '>'])));
                 assert_eq!(selectable_content_columns(bar[1]).map(|columns| columns.start), Some(4));
@@ -20410,10 +20416,10 @@ mod tests {
 
     #[test]
     fn a_streaming_conclusion_waits_for_its_whole_label() {
-        for label in ["> **결", "> **결론", "> **결론:", "> **결론:*", "> **Conclu"] {
+        for label in ["> **Poi", "> **Point", "> **Point:*", "> **결", "> **결론", "> **결론:", "> **결론:*", "> **Conclu"] {
             assert_eq!(stable_streaming_markdown_body(&format!("설명\n\n{label}")), "설명\n\n", "{label}");
         }
-        for shown in ["> **결론:**", "> **결론:** 원인", "> **결과", "> 인용"] {
+        for shown in ["> **Point:** 원인", "> **Pointer", "> **결론:**", "> **결론:** 원인", "> **결과", "> 인용"] {
             let body = format!("설명\n\n{shown}");
             assert_eq!(stable_streaming_markdown_body(&body), body);
         }
