@@ -172,6 +172,7 @@ impl Route {
 pub(crate) struct SessionPage {
     primary: Value,
     open_code: Option<Value>,
+    antigravity: Option<Value>,
     claude: Option<Value>,
     limit: usize,
 }
@@ -916,9 +917,11 @@ impl BackendServer {
         let cwd = request_cwd(&params);
         let open_code = self.open_code.as_ref().filter(|_| include("opencode"))
             .map(|server| server.list_sessions(cwd.as_deref()));
+        let antigravity = self.antigravity.as_ref().filter(|_| include("antigravity"))
+            .map(|server| server.list_sessions(cwd.as_deref()));
         let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
         async move {
-            let (primary, open_code, claude) = tokio::join!(
+            let (primary, open_code, antigravity, claude) = tokio::join!(
                 async {
                     match codex {
                         Some(client) => client.request("thread/list", params).await,
@@ -927,6 +930,12 @@ impl BackendServer {
                 },
                 async {
                     match open_code {
+                        Some(request) => Some(request.await),
+                        None => None,
+                    }
+                },
+                async {
+                    match antigravity {
                         Some(request) => Some(request.await),
                         None => None,
                     }
@@ -944,12 +953,12 @@ impl BackendServer {
                 Some(Ok(value)) => Ok(Some(value)),
                 _ => Ok(None),
             };
-            Ok(SessionPage { primary: primary?, open_code: optional(open_code)?, claude: optional(claude)?, limit })
+            Ok(SessionPage { primary: primary?, open_code: optional(open_code)?, antigravity: optional(antigravity)?, claude: optional(claude)?, limit })
         }
     }
 
     pub fn finish_session_list(&self, page: SessionPage) -> Value {
-        let SessionPage { mut primary, open_code, claude, limit } = page;
+        let SessionPage { mut primary, open_code, antigravity, claude, limit } = page;
         if !primary.is_object() { primary = empty_list_response(); }
         let take_rows = |value: &mut Value| value.get_mut("data").map(Value::take).unwrap_or_default();
         let mut sessions = Vec::new();
@@ -957,13 +966,19 @@ impl BackendServer {
         for (kind, mut data) in [
             (RuntimeKind::Codex, take_rows(&mut primary)),
             (RuntimeKind::OpenCode, open_code.map(|mut value| take_rows(&mut value)).unwrap_or_default()),
+            (RuntimeKind::Antigravity, antigravity.map(|mut value| take_rows(&mut value)).unwrap_or_default()),
             (RuntimeKind::Claude, claude.map(|mut value| take_rows(&mut value)).unwrap_or_default()),
         ] {
             let Some(items) = data.as_array_mut() else { continue };
             for mut session in items.drain(..) {
                 if let Some(id) = session["id"].as_str() {
                     let backing = if kind == RuntimeKind::Claude { raw_thread_id(id) } else { id };
-                    let visible = self.visible_id(backing, id);
+                    let fallback = if kind == RuntimeKind::Antigravity {
+                        format!("{ANTIGRAVITY_THREAD}{id}")
+                    } else {
+                        id.to_owned()
+                    };
+                    let visible = self.visible_id(backing, &fallback);
                     discovered |= self.register_discovered_route(
                         &visible, kind, backing, session_cwd(&session, &self.cwd),
                     );
@@ -1940,7 +1955,7 @@ impl BackendServer {
             RuntimeKind::Codex => codex_id = Some(backing.to_owned()),
             RuntimeKind::OpenCode => open_code_id = Some(backing.to_owned()),
             RuntimeKind::Claude => claude_id = Some(backing.to_owned()),
-            // Antigravity 대화는 목록에서 찾지 않는다.
+            // `agy_` 접두사만으로 다시 열 수 있어 기록하지 않는다.
             RuntimeKind::Antigravity => return false,
         }
         self.update_route(visible, active, codex_id, open_code_id, claude_id, cwd);
@@ -3155,12 +3170,11 @@ fn apply_codex_tool_policy(params: &mut Value) {
 }
 
 fn combined_turn_instructions(params: &Value, runtime: RuntimeKind) -> Option<String> {
-    // Claude holds the full rules as its system prompt and Codex as its thread
-    // instructions, so neither turn restates them. An ACP runtime has no standing
-    // instruction slot of its own, so unlike the other two it must carry the
-    // shared rules with the turn or they never reach it.
-    let rules = runtime
-        .is_acp()
+    // Claude and Antigravity hold the full rules as their system prompt and Codex as
+    // its thread instructions, so none of those turns restates them. OpenCode has no
+    // standing instruction slot, so it must carry the shared rules with the turn or
+    // they never reach it.
+    let rules = (runtime == RuntimeKind::OpenCode)
         .then(|| {
             params
                 .pointer("/additionalContext/devez-vibe-rules/value")
@@ -4828,6 +4842,29 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         assert_eq!(aliases.get(codex).map(String::as_str), Some(visible));
         assert_eq!(aliases.get(claude).map(String::as_str), Some(visible));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn listed_antigravity_conversations_reopen_from_their_row() {
+        let server = backend_with_routes(HashMap::new());
+        server.register_acp_route("claude:cc", RuntimeKind::Antigravity, "moved".to_owned(), PathBuf::from("."));
+        let page = SessionPage {
+            primary: Value::Null, open_code: None, claude: None, limit: 10,
+            antigravity: Some(json!({ "data": [{ "id": "1-2-3-4-5", "updatedAt": 1 }, { "id": "moved", "updatedAt": 2 }] })),
+        };
+        let listed = server.finish_session_list(page);
+        assert_eq!((&listed["data"][0]["id"], &listed["data"][1]["id"]), (&json!("claude:cc"), &json!("agy_1-2-3-4-5")));
+        assert_eq!(server.route_kind("agy_1-2-3-4-5"), RuntimeKind::Antigravity);
+    }
+
+    /// 시스템 지침으로 이미 받은 공통 규칙은 매 턴 되풀이하지 않는다.
+    #[test]
+    fn only_open_code_restates_the_shared_rules_each_turn() {
+        let params = json!({ "additionalContext": {
+            "devez-vibe-rules": { "value": "shared rules" }, "devez-vibe-agent": { "value": "role" }
+        } });
+        assert_eq!(combined_turn_instructions(&params, RuntimeKind::OpenCode).as_deref(), Some("shared rules\n\nrole"));
+        assert_eq!(combined_turn_instructions(&params, RuntimeKind::Antigravity).as_deref(), Some("role"));
     }
 
     #[test]

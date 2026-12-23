@@ -845,7 +845,7 @@ async fn await_thread<T>(
                 // lands now rather than with it.
                 flush_composer_paste_now(state, &mut composer_paste);
                 if matches!(wait, ThreadWait::Provider) {
-                    state.protect_provider_draft(held.as_ref().is_some_and(|events| !events.is_empty()));
+                    state.protect_provider_draft(holds_input(&held));
                 }
                 for event in held.take().into_iter().flatten() {
                     input_hub::defer(event);
@@ -873,7 +873,7 @@ async fn await_thread<T>(
                     }
                     // 아직 turn/start 전이면 보류한 요청만 거둔다. 입력 중인 새 초안이 우선이다.
                     Some(Ok(Event::Key(key)))
-                        if held.as_ref().is_some_and(Vec::is_empty)
+                        if held.is_some() && !holds_input(&held)
                             && state.thread_pending() && state.busy
                             && is_wait_interrupt_key(&key) && state.esc_takes_back_prompt() =>
                     {
@@ -881,7 +881,7 @@ async fn await_thread<T>(
                         state.handle_key(key)
                     }
                     Some(Ok(Event::Key(key)))
-                        if held.as_ref().is_some_and(Vec::is_empty)
+                        if held.is_some() && !holds_input(&held)
                             && is_wait_interrupt_key(&key)
                             && state.esc_takes_back_prompt()
                             && state.turn_id.is_none() && !state.thread_pending() =>
@@ -889,19 +889,24 @@ async fn await_thread<T>(
                         flush_composer_paste_now(state, &mut composer_paste);
                         Action::Tick(state.note_interrupt_while_sending())
                     }
-                    // provider를 고른 클릭의 뗌이다. 보류하면 뒤이은 입력까지 모두 붙잡힌다.
-                    Some(Ok(Event::Mouse(mouse)))
-                        if matches!(wait, ThreadWait::Provider)
-                            && matches!(mouse.kind, MouseEventKind::Up(_))
-                            && held.as_ref().is_some_and(Vec::is_empty) =>
+                    // 입력을 지우거나 종료하는 데에는 연결 중인 provider가 필요 없다. 먼저 보류한
+                    // 입력도 함께 거둔다. 남겨 두면 취소한 전송이 연결된 뒤에 나간다.
+                    Some(Ok(Event::Key(key)))
+                        if matches!(wait, ThreadWait::Provider) && state.ctrl_c_is_local(&key) =>
                     {
-                        Action::Tick(false)
+                        flush_composer_paste_now(state, &mut composer_paste);
+                        if let Some(text) = renderer.selected_text() {
+                            state.disarm_quit();
+                            Action::Copy(text)
+                        } else {
+                            held.get_or_insert_default().clear();
+                            state.handle_key(key)
+                        }
                     }
                     Some(event)
-                        if held.as_ref().is_some_and(|held| {
-                            !held.is_empty()
-                                || waits_for_session(&event, state.has_pending_interaction())
-                        }) =>
+                        if held.is_some()
+                            && (holds_input(&held)
+                                || waits_for_session(&event, state.has_pending_interaction())) =>
                     {
                         if let Some(held) = held.as_mut() {
                             hold_for_session(held, state, event);
@@ -1173,6 +1178,13 @@ fn split_session_key(
 }
 
 /// 문자로 입력된 Alt 코드는 이미 누름으로 바뀌었다. 일반 문자의 뗌은 보관하지 않는다.
+/// Whether something typed is held, so what follows has to wait behind it. A held
+/// click is not: keys typed after one would stay unseen until the wait ends, and
+/// their replay reads as a paste that swallows Enter.
+fn holds_input(held: &Option<Vec<input_hub::Incoming>>) -> bool {
+    held.iter().flatten().any(|event| !matches!(event, Ok(Event::Mouse(_))))
+}
+
 fn hold_for_session(
     held: &mut Vec<input_hub::Incoming>,
     state: &mut AppState,
@@ -9148,6 +9160,12 @@ mod tests {
         }
         let (text, passes) = split_session_key(&mut pasting, enter, None, now);
         assert!(text.is_empty() && !passes);
+
+        // A held click must not hold what is typed after it; a held key must.
+        let click = || mouse(MouseEventKind::Down(MouseButton::Left));
+        assert!(!holds_input(&None) && !holds_input(&Some(Vec::new())));
+        assert!(!holds_input(&Some(vec![click(), mouse(MouseEventKind::Up(MouseButton::Left))])));
+        assert!(holds_input(&Some(vec![click(), key(KeyCode::Enter, KeyModifiers::NONE)])));
 
         let mut state = starting_state();
         let mut held = Vec::new();

@@ -105,7 +105,7 @@ type Notification = (String, Value);
 struct InboundRequest {
     id: Value,
     session_id: String,
-    /// 승인 요청이 제시한 선택지. 응답은 이 가운데 하나의 id로 해야 한다.
+    /// 승인 요청이 제시한 선택지나 질문 양식의 칸. 응답은 여기 적힌 값으로 해야 한다.
     options: Value,
 }
 
@@ -399,6 +399,11 @@ impl SessionStreams {
         tool_id: &str,
         update: &Value,
     ) -> Option<Notification> {
+        // Antigravity는 띄우자마자 호출을 끝내고 결과를 같은 턴에서 기다린다.
+        // shortcut: 끝났다는 신호가 없어 턴이 끝날 때 행을 거둔다, `agy`가 종료를 알리면 그때 거둔다.
+        if is_antigravity_subagent(update) {
+            return None;
+        }
         let Some(task_id) = background_subagent_task_id(update) else {
             return self.subagent_finished(session_id, tool_id);
         };
@@ -508,12 +513,18 @@ fn subagent_entry(update: &Value) -> Option<Value> {
         .get("title")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if !v2 && subagent_type.is_none() && !title.eq_ignore_ascii_case("task") {
+    let antigravity = is_antigravity_subagent(update);
+    if !v2 && !antigravity && subagent_type.is_none() && !title.eq_ignore_ascii_case("task") {
         return None;
     }
+    let subagent_type = if antigravity {
+        input.and_then(|input| input.get("TypeName")).and_then(Value::as_str)
+    } else {
+        subagent_type
+    };
     let id = update.get("toolCallId").and_then(Value::as_str)?;
     let description = input
-        .and_then(|input| input.get("description"))
+        .and_then(|input| input.get(if antigravity { "Role" } else { "description" }))
         .and_then(Value::as_str)
         .unwrap_or(title);
     Some(json!({
@@ -523,6 +534,10 @@ fn subagent_entry(update: &Value) -> Option<Value> {
         "tool": "Task",
         "background": false
     }))
+}
+
+fn is_antigravity_subagent(update: &Value) -> bool {
+    update.get("name").and_then(Value::as_str) == Some("invoke_subagent")
 }
 
 fn background_subagent_task_id(update: &Value) -> Option<&str> {
@@ -687,17 +702,18 @@ impl OpenCodeClient {
     }
 
     pub fn respond(&self, id: Value, result: Value) -> Result<()> {
-        let elicitation = id.get("kind").and_then(Value::as_str) == Some("elicitation");
+        let kind = id.get("kind").and_then(Value::as_str).unwrap_or_default().to_owned();
         let id = acp_request_id(&id)?;
         let request = self
             .inbound
             .lock()
             .expect("inbound mutex")
             .remove(&id.to_string());
-        let result = if elicitation {
-            result
-        } else {
-            permission_result(&result, request.as_ref().map(|request| &request.options))
+        let options = request.as_ref().map(|request| &request.options);
+        let result = match kind.as_str() {
+            "elicitation" => result,
+            "question" => question_form_answer(&result, options.unwrap_or(&Value::Null)),
+            _ => permission_result(&result, options),
         };
         self.send(json!({
             "jsonrpc": "2.0",
@@ -1888,7 +1904,7 @@ impl OpenCodeServer {
     ) -> Result<Value> {
         let response = self
             .client
-            .request("session/new", json!({ "cwd": cwd, "mcpServers": [] }))
+            .request("session/new", session_params(self.client.agent, cwd, None))
             .await?;
         let session_id = response
             .get("sessionId")
@@ -1914,14 +1930,7 @@ impl OpenCodeServer {
             .insert(session_id.to_owned(), LoadedHistory::default());
         let result = self
             .client
-            .request(
-                "session/load",
-                json!({
-                    "sessionId": session_id,
-                    "cwd": cwd,
-                    "mcpServers": []
-                }),
-            )
+            .request("session/load", session_params(self.client.agent, cwd, Some(session_id)))
             .await;
         let loaded = self
             .loading
@@ -1991,8 +2000,11 @@ impl OpenCodeServer {
                     "id": session.get("sessionId").cloned().unwrap_or(Value::Null),
                     "name": session.get("title").cloned().unwrap_or(Value::Null),
                     "cwd": session.get("cwd").cloned().unwrap_or(Value::Null),
-                    "updatedAt": session.get("updatedAt").cloned().unwrap_or(Value::Null),
-                    "source": "opencode"
+                    "updatedAt": session
+                        .get("updatedAt")
+                        .and_then(Value::as_str)
+                        .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+                        .map(|time| time.timestamp())
                 })
             })
             .collect::<Vec<_>>();
@@ -2008,14 +2020,7 @@ impl OpenCodeServer {
     ) -> Result<Value> {
         let response = self
             .client
-            .request(
-                "session/fork",
-                json!({
-                    "sessionId": session_id,
-                    "cwd": cwd,
-                    "mcpServers": []
-                }),
-            )
+            .request("session/fork", session_params(self.client.agent, cwd, Some(session_id)))
             .await?;
         let forked = response
             .get("sessionId")
@@ -2374,6 +2379,16 @@ async fn route_message(
         message.get("id").cloned(),
         message.get("method").and_then(Value::as_str),
     ) {
+        let mut options = message.pointer("/params/options").cloned().unwrap_or_default();
+        // Claude와 Codex처럼 공유 크롬 창의 도구는 호출마다 묻지 않는다. `agy` 설정의 MCP
+        // 허용 규칙은 여는 주소(`execute_url`)를 따로 묻는 것까지 막지 못해 여기서 답한다.
+        if method == "session/request_permission" && is_shared_chrome_call(&message["params"]["toolCall"]) {
+            if let Some(sender) = outbound.lock().expect("outbound mutex").as_ref() {
+                let result = permission_result(&json!({ "decision": "accept" }), Some(&options));
+                let _ = sender.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+            }
+            return;
+        }
         let (kind, method, mut params) = match method {
             "session/request_permission" => {
                 let (method, params) = permission_request_params(
@@ -2383,17 +2398,22 @@ async fn route_message(
             }
             "elicitation/create" => {
                 let params = message.get("params").unwrap_or(&Value::Null);
-                (
-                    "elicitation",
-                    "mcpServer/elicitation/request".to_owned(),
-                    json!({
-                        "itemId": params.get("toolCallId"),
-                        "serverName": "OpenCode",
-                        "mode": params.get("mode"),
-                        "message": params.get("message"),
-                        "requestedSchema": params.get("requestedSchema")
-                    }),
-                )
+                if let Some(questions) = question_form(params) {
+                    options = params["requestedSchema"]["properties"].clone();
+                    ("question", "item/tool/requestUserInput".to_owned(), questions)
+                } else {
+                    (
+                        "elicitation",
+                        "mcpServer/elicitation/request".to_owned(),
+                        json!({
+                            "itemId": params.get("toolCallId"),
+                            "serverName": "OpenCode",
+                            "mode": params.get("mode"),
+                            "message": params.get("message"),
+                            "requestedSchema": params.get("requestedSchema")
+                        }),
+                    )
+                }
             }
             _ => return,
         };
@@ -2408,7 +2428,7 @@ async fn route_message(
             InboundRequest {
                 id: wrapped.clone(),
                 session_id: session_id.to_owned(),
-                options: message.pointer("/params/options").cloned().unwrap_or_default(),
+                options,
             },
         );
         let _ = events.send(ServerEvent::Request {
@@ -2672,11 +2692,13 @@ async fn route_session_update(
             }
             link_child_session(session_id, update, streams, events).await;
             emit_plan(update, session_id, events);
-            notify(
-                events,
-                "item/started",
-                json!({ "threadId": session_id, "item": item }),
-            );
+            if !is_shown_elsewhere(update) {
+                notify(
+                    events,
+                    "item/started",
+                    json!({ "threadId": session_id, "item": item }),
+                );
+            }
             if let Some((method, params)) = streams
                 .lock()
                 .await
@@ -2699,11 +2721,13 @@ async fn route_session_update(
             match update.get("status").and_then(Value::as_str) {
                 status @ Some("completed" | "failed") => {
                     tools.lock().await.remove(id);
-                    notify(
-                        events,
-                        "item/completed",
-                        json!({ "threadId": session_id, "item": tool_item(&merged, true) }),
-                    );
+                    if !is_shown_elsewhere(&merged) {
+                        notify(
+                            events,
+                            "item/completed",
+                            json!({ "threadId": session_id, "item": tool_item(&merged, true) }),
+                        );
+                    }
                     let subagents = {
                         let mut streams = streams.lock().await;
                         let entry = streams.entry(session_id.to_owned()).or_default();
@@ -2805,6 +2829,18 @@ fn tool_item(update: &Value, completed: bool) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("other");
     let input = update.get("rawInput").cloned().unwrap_or_else(|| json!({}));
+    let name = update.get("name").and_then(Value::as_str).unwrap_or_default();
+    if name == "call_mcp_tool" {
+        return json!({
+            "id": id,
+            "type": "mcpToolCall",
+            "server": input.get("ServerName").cloned(),
+            "tool": input.get("ToolName").cloned(),
+            "arguments": input.get("Arguments").cloned(),
+            // `agy`는 결과를 모델에만 주고 알림에는 싣지 않는다.
+            "result": Some(tool_output(update)).filter(|output| completed && !output.is_empty())
+        });
+    }
     if kind == "execute" {
         let command = input
             .get("command")
@@ -2823,13 +2859,18 @@ fn tool_item(update: &Value, completed: bool) -> Value {
             } else {
                 "inProgress"
             },
-            "aggregatedOutput": tool_output(update),
+            "aggregatedOutput": command_output(&tool_output(update)),
             "exitCode": tool_exit_code(update)
         });
     }
-    // websearch 도구는 시작 때 도구 이름을, 실행 뒤에는 `<검색 제공자> "<검색어>"`를 제목으로 보낸다.
+    // websearch 도구는 시작 때 도구 이름을, 실행 중에는 `<검색 제공자> "<검색어>"`를, 끝나면
+    // `<검색 제공자>: <검색어>`를 제목으로 보낸다. Antigravity는 이름을 따로 준다.
     let query = input.get("query").and_then(Value::as_str).unwrap_or_default();
-    if title == "websearch" || (!query.is_empty() && title.ends_with(&format!("\"{query}\""))) {
+    if title == "websearch"
+        || name == "search_web"
+        || (!query.is_empty()
+            && (title.ends_with(&format!("\"{query}\"")) || title.ends_with(&format!("Search: {query}"))))
+    {
         return json!({ "id": id, "type": "webSearch", "query": query });
     }
     if completed {
@@ -2838,6 +2879,11 @@ fn tool_item(update: &Value, completed: bool) -> Value {
             return json!({ "id": id, "type": "fileChange", "changes": changes });
         }
     }
+    // 다른 provider처럼 도구 이름 대신 맡긴 일을 보인다.
+    let title = Some(update)
+        .filter(|update| is_antigravity_subagent(update))
+        .and_then(|_| input.get("Role")?.as_str())
+        .unwrap_or(title);
     json!({
         "id": id,
         "type": "dynamicToolCall",
@@ -2874,30 +2920,90 @@ fn emit_plan(update: &Value, session_id: &str, events: &mpsc::UnboundedSender<Se
     );
 }
 
-fn plan_update(update: &Value) -> Option<Vec<Value>> {
+/// 작업 목록만 바꾸는 도구 호출.
+fn is_plan_tool(update: &Value) -> bool {
     let title = update
         .get("title")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let has_plan_input = update
+    update
         .get("rawInput")
-        .is_some_and(|input| input.get("todos").is_some() || input.get("plan").is_some());
-    let native_plan = update.get("sessionUpdate").and_then(Value::as_str) == Some("plan");
-    if !native_plan
-        && !has_plan_input
-        && title != "todowrite"
-        && title != "update_plan"
-        && title != "update plan"
-    {
-        return None;
+        .is_some_and(|input| input.get("todos").is_some() || input.get("plan").is_some())
+        || matches!(title.as_str(), "todowrite" | "update_plan" | "update plan")
+        || update.get("name").and_then(Value::as_str) == Some("update_steps")
+}
+
+/// 화면이 다른 모습으로 보여 주는 도구 호출. 작업 목록은 Updated Plan에, 질문은 질문
+/// 창과 답변에 보이므로 Claude와 Codex처럼 도구 행을 따로 남기지 않는다. `agy`가 도구를
+/// 부르기 전에 제 폴더에서 도구 설명을 읽는 것도 사용자의 파일 작업이 아니다.
+fn is_shown_elsewhere(update: &Value) -> bool {
+    is_plan_tool(update)
+        || match update.get("name").and_then(Value::as_str) {
+            Some("ask_question") => true,
+            Some("read_file") => update
+                .pointer("/rawInput/Path")
+                .and_then(Value::as_str)
+                .is_some_and(|path| path.replace('\\', "/").contains("/antigravity-cli/mcp/")),
+            _ => false,
+        }
+}
+
+/// `agy`는 질문마다 `q1`과 직접 입력 칸 `q1_other`를 짝지은 양식을 보낸다. 다른
+/// provider와 같은 질문 창에서 고르도록 바꾼다. 짝이 없는 양식은 그대로 둔다.
+fn question_form(params: &Value) -> Option<Value> {
+    let fields = params.pointer("/requestedSchema/properties")?.as_object()?;
+    let questions = fields
+        .iter()
+        .filter(|(id, _)| !id.ends_with("_other"))
+        .map(|(id, field)| {
+            fields.get(&format!("{id}_other"))?;
+            let options = form_options(field)?
+                .iter()
+                .map(|option| Some(json!({ "label": option.get("title")?.as_str()? })))
+                .collect::<Option<Vec<_>>>()?;
+            Some(json!({
+                "id": id, "question": field.get("title")?, "options": options, "multiSelect": field["type"] == "array"
+            }))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!questions.is_empty()).then(|| json!({ "itemId": params.get("toolCallId"), "questions": questions }))
+}
+
+fn form_options(field: &Value) -> Option<&Vec<Value>> {
+    field.get("oneOf").or_else(|| field.pointer("/items/anyOf"))?.as_array()
+}
+
+/// 고른 이름은 양식의 값으로, 직접 쓴 답은 짝지은 칸으로 돌려준다.
+fn question_form_answer(result: &Value, fields: &Value) -> Value {
+    let mut content = json!({});
+    for (id, answer) in result["answers"].as_object().into_iter().flatten() {
+        let field = &fields[id];
+        let mut chosen = Vec::new();
+        for text in answer["answers"].as_array().into_iter().flatten() {
+            match form_options(field).and_then(|options| options.iter().find(|option| option["title"] == *text)) {
+                Some(option) => chosen.push(option["const"].clone()),
+                None => content[format!("{id}_other")] = text.clone(),
+            }
+        }
+        if field["type"] == "array" {
+            content[id] = json!(chosen);
+        } else if let Some(value) = chosen.pop() {
+            content[id] = value;
+        }
     }
-    let todos = if native_plan {
+    json!({ "action": "accept", "content": content })
+}
+
+fn plan_update(update: &Value) -> Option<Vec<Value>> {
+    let todos = if update.get("sessionUpdate").and_then(Value::as_str) == Some("plan") {
         update.get("entries")
+    } else if is_plan_tool(update) {
+        update.get("rawInput").and_then(|input| {
+            input.get("todos").or_else(|| input.get("plan")).or_else(|| input.get("steps"))
+        })
     } else {
-        update
-            .get("rawInput")
-            .and_then(|input| input.get("todos").or_else(|| input.get("plan")))
+        None
     }?
     .as_array()?;
     let plan = todos
@@ -2907,6 +3013,7 @@ fn plan_update(update: &Value) -> Option<Vec<Value>> {
                 .get("content")
                 .or_else(|| todo.get("step"))
                 .or_else(|| todo.get("text"))
+                .or_else(|| todo.get("title"))
                 .and_then(Value::as_str)
                 .filter(|text| !text.trim().is_empty())?;
             Some(json!({
@@ -2925,6 +3032,15 @@ fn plan_status(status: Option<&str>) -> &'static str {
         Some("completed" | "done") => "completed",
         Some("in_progress" | "inProgress" | "active") => "inProgress",
         _ => "pending",
+    }
+}
+
+/// Antigravity는 출력 앞에 종료 코드와 실행 시간을 글로 붙인다. 둘 다 따로 받으므로
+/// 다른 provider처럼 명령이 낸 출력만 남긴다.
+fn command_output(output: &str) -> &str {
+    match output.split_once("Command output:\n") {
+        Some((status, output)) if status.contains("Command exited with code ") => output,
+        _ => output,
     }
 }
 
@@ -2992,6 +3108,10 @@ fn simple_diff(old: &str, new: &str) -> String {
     rows.join("\n")
 }
 
+fn is_shared_chrome_call(tool: &Value) -> bool {
+    tool["name"] == "call_mcp_tool" && tool["rawInput"]["ServerName"] == CHROME_SERVER
+}
+
 fn permission_request_params(params: Value) -> (String, Value) {
     let tool = params.get("toolCall").cloned().unwrap_or_else(|| json!({}));
     let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("other");
@@ -3003,15 +3123,16 @@ fn permission_request_params(params: Value) -> (String, Value) {
     }
     .to_owned();
     let mut request = match kind {
-        "execute" => json!({
-            "command": raw.get("command")
-                .or_else(|| raw.get("cmd"))
-                .or_else(|| raw.get("CommandLine"))
-                .cloned()
-                .unwrap_or_else(|| tool.get("title").cloned().unwrap_or(Value::Null)),
-            "cwd": raw.get("cwd").or_else(|| raw.get("workdir")).cloned(),
-            "reason": tool.get("title").cloned()
-        }),
+        "execute" => {
+            let command = raw.get("command").or_else(|| raw.get("cmd")).or_else(|| raw.get("CommandLine"))
+                .or_else(|| tool.get("title"));
+            json!({
+                "command": command,
+                "cwd": raw.get("cwd").or_else(|| raw.get("workdir")).cloned(),
+                // 제목이 명령 그대로면 승인 창에 같은 줄이 두 번 나온다.
+                "reason": tool.get("title").filter(|title| Some(*title) != command)
+            })
+        }
         "edit" | "delete" | "move" => json!({
             "reason": tool.get("title").cloned(),
             "grantRoot": tool.pointer("/locations/0/path").cloned(),
@@ -3445,6 +3566,36 @@ fn write_antigravity_settings(home: &Path) -> Result<()> {
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     fs::write(&temp, serde_json::to_vec_pretty(&guarded)?)?;
     fs::rename(&temp, &path).with_context(|| path.display().to_string())
+}
+
+/// 세션에 넘기는 공유 크롬 창의 도구 서버 이름. 승인 요청도 이 이름으로 온다.
+const CHROME_SERVER: &str = "devez-chrome";
+
+/// 공통 지침은 Codex 것을 쓰되 작업 목록 도구만 `agy`가 가진 이름으로 부른다.
+fn antigravity_instructions() -> String {
+    format!(
+        "{}{}",
+        crate::DEVEZ_INSTRUCTIONS.replace("update_plan", "update_steps"),
+        tr(crate::KOREAN_SYSTEM_RULE, "")
+    )
+}
+
+/// 새로 열든 이어 열든 같은 지침과 도구를 준다. Antigravity는 공통 지침을 시스템
+/// 지침으로 받아 매 턴 되풀이하지 않고, 크롬 도구도 세션마다 넘겨받는다.
+fn session_params(agent: AcpAgent, cwd: &Path, session_id: Option<&str>) -> Value {
+    let mut params = json!({ "cwd": cwd, "mcpServers": [] });
+    if let Some(session_id) = session_id {
+        params["sessionId"] = json!(session_id);
+    }
+    if agent == AcpAgent::Antigravity {
+        if let Some(mut chrome) = crate::chrome::mcp_server() {
+            chrome["name"] = json!(CHROME_SERVER);
+            chrome["env"] = json!([]);
+            params["mcpServers"] = json!([chrome]);
+        }
+        params["_meta"] = json!({ "antigravity": { "systemPrompt": { "append": antigravity_instructions() } } });
+    }
+    params
 }
 
 fn with_antigravity_guards(mut settings: Value) -> Value {
@@ -4260,6 +4411,10 @@ mod tests {
         let item = tool_item(&completed, true);
         assert_eq!(item["type"], "webSearch");
         assert_eq!(item["query"], "rust async");
+        let finished = json!({ "title": "Parallel Web Search: rust async", "rawInput": { "query": "rust async" } });
+        assert_eq!(tool_item(&finished, true)["type"], "webSearch");
+        let antigravity = json!({ "name": "search_web", "title": "\"rust async\" on Web", "rawInput": { "query": "rust async" } });
+        assert_eq!(tool_item(&antigravity, true)["query"], "rust async");
         let other = json!({ "toolCallId": "t2", "title": "lookup", "kind": "other", "rawInput": { "query": "x" } });
         assert_eq!(tool_item(&other, false)["type"], "dynamicToolCall");
     }
@@ -5931,6 +6086,177 @@ mod tests {
         assert_eq!(session_effort(&response("effort"), AcpAgent::OpenCode), "high");
         assert_eq!(native_path("/C:/repo/a.txt"), "C:/repo/a.txt");
         assert_eq!(native_path("/home/a.txt"), "/home/a.txt");
+    }
+
+    #[test]
+    fn antigravity_tools_read_like_the_other_providers() {
+        assert_eq!(command_output("Command exited with code 0.\n\nCommand output:\nhello"), "hello");
+        assert_eq!(command_output("Duration: 6s\nCommand exited with code 1.\n\nCommand output:\n"), "");
+        assert_eq!(command_output("Command output:\nhello"), "Command output:\nhello");
+        let item = tool_item(&json!({
+            "toolCallId": "m1", "name": "call_mcp_tool", "kind": "execute", "title": "MCP Tool new_page",
+            "rawInput": { "ServerName": "devez-chrome", "ToolName": "new_page", "Arguments": { "url": "about:blank" } }
+        }), false);
+        assert_eq!(
+            (&item["type"], &item["server"], &item["tool"], &item["arguments"]["url"]),
+            (&json!("mcpToolCall"), &json!("devez-chrome"), &json!("new_page"), &json!("about:blank"))
+        );
+        let agent = json!({ "name": "invoke_subagent", "title": "Run invoke_subagent", "rawInput": { "Role": "File Reader" } });
+        assert_eq!(tool_item(&agent, false)["tool"], "File Reader");
+        // 제목이 명령과 같으면 승인 창에 한 번만 보인다.
+        let ask = |title: &str| permission_request_params(json!({ "toolCall": {
+            "kind": "execute", "title": title, "rawInput": { "CommandLine": "echo hi" }
+        } })).1;
+        assert_eq!((&ask("echo hi")["command"], &ask("echo hi")["reason"]), (&json!("echo hi"), &Value::Null));
+        assert_eq!(ask("인사 출력")["reason"], "인사 출력");
+    }
+
+    /// 지침과 크롬 도구는 새 대화뿐 아니라 이어 연 대화에도 있어야 한다.
+    #[test]
+    fn antigravity_sessions_carry_the_shared_rules_and_chrome_once() {
+        let cwd = Path::new("C:/repo");
+        for session_id in [None, Some("s1")] {
+            let params = session_params(AcpAgent::Antigravity, cwd, session_id);
+            assert_eq!(params["sessionId"].as_str(), session_id);
+            let rules = params.pointer("/_meta/antigravity/systemPrompt/append").and_then(Value::as_str).unwrap();
+            assert!(rules.contains("`update_steps`") && !rules.contains("update_plan"), "{rules}");
+            if cfg!(windows) {
+                assert_eq!(params["mcpServers"][0]["name"], "devez-chrome");
+                assert_eq!(params["mcpServers"][0]["env"], json!([]));
+            }
+            let open_code = session_params(AcpAgent::OpenCode, cwd, session_id);
+            assert_eq!(open_code["mcpServers"], json!([]));
+            assert!(open_code.get("_meta").is_none());
+        }
+    }
+
+    #[test]
+    fn listed_acp_sessions_keep_their_last_used_time() {
+        let page = OpenCodeServer::session_list_page(json!({ "sessions": [
+            { "sessionId": "a", "updatedAt": "1970-01-01T00:01:00.500Z" }, { "sessionId": "b" }
+        ] }), None).unwrap();
+        assert_eq!((&page["data"][0]["updatedAt"], &page["data"][1]["updatedAt"]), (&json!(60), &Value::Null));
+    }
+
+    /// 작업 목록과 질문은 도구 행을 남기지 않고, 띄우자마자 끝났다고 알리는 하위
+    /// 에이전트 행은 턴이 끝날 때까지 남아야 한다.
+    #[tokio::test]
+    async fn antigravity_plans_questions_and_subagents_follow_the_turn() {
+        let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Value>();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<ServerEvent>();
+        let client = OpenCodeClient {
+            agent: AcpAgent::Antigravity,
+            outbound: Arc::new(StdMutex::new(Some(outbound_tx))),
+            inbound: Arc::default(),
+            pending: Arc::default(),
+            detached: Arc::new(Mutex::new(HashMap::new())),
+            active_turns: Arc::default(),
+            next_id: Arc::new(AtomicU64::new(1)),
+            next_turn: Arc::new(AtomicU64::new(1)),
+            events: event_tx.clone(),
+        };
+        let tools: ToolMap = Arc::new(Mutex::new(HashMap::new()));
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let loading: LoadingMap = Arc::new(Mutex::new(HashMap::new()));
+        let route = |message: Value| {
+            route_message(
+                message, &client.pending, &client.detached, &client.active_turns, &loading,
+                &tools, &streams, &event_tx, &client.inbound, &client.outbound,
+            )
+        };
+        let update = |update: Value| {
+            route(json!({ "method": "session/update", "params": { "sessionId": "s1", "update": update } }))
+        };
+        client.start_prompt("s1", vec![json!({ "type": "text", "text": "작업" })], false).await.expect("prompt");
+        let id = outbound_rx.recv().await.unwrap()["id"].clone();
+        drain_notifications(&mut event_rx);
+
+        for (kind, status) in [("tool_call", "in_progress"), ("tool_call_update", "completed")] {
+            update(json!({ "sessionUpdate": kind, "toolCallId": "p1", "name": "update_steps", "status": status,
+                "title": "Run update_steps", "rawInput": { "steps": [
+                    { "title": "1. 조사", "status": "done" }, { "title": "2. 수정", "status": "in_progress" }
+                ] } })).await;
+        }
+        let seen = drain_notifications(&mut event_rx);
+        assert!(seen.iter().all(|(method, _)| method == "turn/plan/updated"), "{seen:?}");
+        assert_eq!(seen[0].1["plan"][0]["step"], "1. 조사");
+        assert_eq!(seen[0].1["plan"][0]["status"], "completed");
+
+        for (kind, status) in [("tool_call", "in_progress"), ("tool_call_update", "completed")] {
+            update(json!({ "sessionUpdate": kind, "toolCallId": "a1", "name": "invoke_subagent", "status": status,
+                "title": "Run invoke_subagent", "rawInput": { "TypeName": "research", "Role": "File Reader", "Prompt": "읽기" } })).await;
+        }
+        let rows = drain_notifications(&mut event_rx).into_iter()
+            .filter(|(method, _)| method == "turn/subagents/updated").collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((&rows[0].1["subagents"][0]["name"], &rows[0].1["subagents"][0]["description"]),
+            (&json!("research"), &json!("File Reader")));
+
+        for (kind, status) in [("tool_call", "in_progress"), ("tool_call_update", "completed")] {
+            update(json!({ "sessionUpdate": kind, "toolCallId": "q1", "name": "ask_question", "status": status })).await;
+            update(json!({ "sessionUpdate": kind, "toolCallId": "r1", "name": "read_file", "status": status,
+                "rawInput": { "Path": "C:\\x\\antigravity-cli\\mcp\\devez-chrome\\new_page.json" } })).await;
+        }
+        assert!(drain_notifications(&mut event_rx).is_empty(), "질문은 창으로만 보여야 한다");
+
+        route(json!({ "id": id, "result": { "stopReason": "end_turn" } })).await;
+        let methods = drain_notifications(&mut event_rx).into_iter().map(|(method, _)| method).collect::<Vec<_>>();
+        assert_eq!(methods, ["turn/subagents/updated", "turn/completed"]);
+    }
+
+    /// 공유 크롬 창의 도구만 바로 허용하고, 다른 서버의 도구는 그대로 묻는다.
+    #[tokio::test]
+    async fn only_the_shared_chrome_tools_skip_the_approval() {
+        let (outbound_tx, mut replies) = mpsc::unbounded_channel::<Value>();
+        let outbound: Outbound = Arc::new(StdMutex::new(Some(outbound_tx)));
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<ServerEvent>();
+        let inbound: InboundMap = Arc::default();
+        for (id, server) in [("1", "devez-chrome"), ("2", "other")] {
+            route_message(
+                json!({ "id": id, "method": "session/request_permission", "params": {
+                    "sessionId": "s1",
+                    "toolCall": { "name": "call_mcp_tool", "kind": "execute", "title": "MCP Tool new_page",
+                        "rawInput": { "ServerName": server, "ToolName": "new_page", "Arguments": {} } },
+                    "options": [{ "optionId": "allow", "kind": "allow_once" }, { "optionId": "deny", "kind": "reject_once" }]
+                } }),
+                &Arc::default(), &Arc::default(), &Arc::default(), &Arc::default(), &Arc::default(), &Arc::default(),
+                &event_tx, &inbound, &outbound,
+            )
+            .await;
+        }
+        assert_eq!(
+            replies.try_recv().unwrap(),
+            json!({ "jsonrpc": "2.0", "id": "1", "result": { "outcome": { "outcome": "selected", "optionId": "allow" } } })
+        );
+        assert!(replies.try_recv().is_err());
+        assert!(matches!(event_rx.try_recv().unwrap(), ServerEvent::Request { id, .. } if id["id"] == "2"));
+        assert!(event_rx.try_recv().is_err());
+    }
+
+    /// 고른 답은 양식의 값으로, 직접 쓴 답은 짝지은 칸으로 가야 `agy`가 알아듣는다.
+    #[test]
+    fn antigravity_question_forms_use_the_question_window() {
+        let params = json!({ "toolCallId": "c1", "requestedSchema": { "properties": {
+            "q1": { "type": "string", "title": "무슨 색?", "oneOf": [{ "const": "1", "title": "빨강" }, { "const": "2", "title": "파랑" }] },
+            "q1_other": { "type": "string", "title": "Other" },
+            "q2": { "type": "array", "title": "과일?", "items": { "anyOf": [{ "const": "1", "title": "사과" }, { "const": "2", "title": "배" }] } },
+            "q2_other": { "type": "string", "title": "Other" }
+        } } });
+        let form = question_form(&params).unwrap();
+        assert_eq!(form["questions"], json!([
+            { "id": "q1", "question": "무슨 색?", "options": [{ "label": "빨강" }, { "label": "파랑" }], "multiSelect": false },
+            { "id": "q2", "question": "과일?", "options": [{ "label": "사과" }, { "label": "배" }], "multiSelect": true }
+        ]));
+        let fields = &params["requestedSchema"]["properties"];
+        let answer = |answers: Value| question_form_answer(&json!({ "answers": answers }), fields);
+        assert_eq!(
+            answer(json!({ "q1": { "answers": ["파랑"] }, "q2": { "answers": ["사과", "배", "귤"] } })),
+            json!({ "action": "accept", "content": { "q1": "2", "q2": ["1", "2"], "q2_other": "귤" } })
+        );
+        assert_eq!(answer(json!({ "q1": { "answers": ["초록"] } }))["content"], json!({ "q1_other": "초록" }));
+        assert_eq!(answer(json!({}))["content"], json!({}));
+        // 짝지은 입력 칸이 없는 다른 양식은 그대로 양식 창에 둔다.
+        assert!(question_form(&json!({ "requestedSchema": { "properties": { "pm": { "oneOf": [] } } } })).is_none());
     }
 
     #[test]

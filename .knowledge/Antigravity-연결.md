@@ -24,6 +24,30 @@ Google Antigravity를 구독 로그인으로 쓰는 네 번째 provider다. 수�
 - 대화를 다시 열면 `agy`는 쓰던 값이 아니라 기본값 `high`를 알려 준다. 그대로 받으면 비싸지므로 가장 낮은 수준에서 다시 시작한다(`session_effort`). 직전에 고른 모델과 추론 수준은 이어지지 않는다.
 - 추론 수준의 설정 이름은 OpenCode의 `effort`가 아니라 `thought_level`이다.
 
+## 다른 provider와 맞춘 화면
+
+`agy`는 ACP 표준에 없는 `name`으로 도구를 알려 준다. 화면은 이 이름으로 Claude·Codex와 같은 모습을 만든다(`src/open_code.rs`).
+
+| `agy` 도구 | 화면 |
+|---|---|
+| `update_steps` (`rawInput.steps`의 `title`·`status`) | Updated Plan. 도구 행은 숨긴다. OpenCode의 `todowrite`도 같다 |
+| `ask_question` | 질문 창. 도구 행은 숨긴다 |
+| `invoke_subagent` (`TypeName`·`Role`) | 하위 에이전트 행. 띄우자마자 완료로 오고 끝났다는 신호가 없어 턴이 끝날 때 거둔다 |
+| `search_web` | 웹 검색 행. OpenCode는 끝나면 제목이 `… Web Search: 검색어`로 바뀌므로 함께 인식한다 |
+| `call_mcp_tool` (`ServerName`·`ToolName`·`Arguments`) | MCP 행. 결과 본문은 `agy`가 보내지 않는다 |
+| `read_file` 중 `antigravity-cli/mcp/` 아래 | 숨긴다. MCP 도구를 부르기 전에 도구 설명을 읽는 내부 동작이다 |
+
+- 명령 출력에는 `Command exited with code …`와 `Command output:` 머리말이 붙어 온다. 뒤의 실제 출력만 보인다.
+- **질문은 앱과 같은 `clientCapabilities`로 시험한다.** `elicitation.form`을 알리면 `q1`과 직접 입력 칸 `q1_other`를 짝지은 양식(`elicitation/create`)으로 묻고 답을 기다린다. 알리지 않으면 질문을 글로 보내고 턴을 끝낸다. 처음에 이 기능 없이 시험해 필요 없는 우회 처리를 만들었다가 지웠다.
+- 질문 중 `Esc`는 `session/cancel`로 턴을 끝낸다. 거절(`decline`)이나 빈 답도 턴이 정상으로 이어진다.
+
+## 지침과 크롬 도구
+
+- 공통 지침은 `session/new`·`session/load`·`session/fork`의 `_meta.antigravity.systemPrompt.append`로 한 번만 준다. 다시 열 때 새 값으로 바뀐다. 역할, 지식, 응답 언어는 매 턴 보낸다. 작업 목록 도구 이름은 `update_plan` 대신 `update_steps`로 바꿔 넣는다.
+- 공유 크롬 창은 `mcpServers`에 `devez-chrome`으로 넘긴다. OpenCode는 사용자가 자기 설정으로 MCP를 관리하므로 넘기지 않는다.
+- `devez-chrome` 호출의 승인 요청은 Claude·Codex처럼 앱이 바로 허용한다. `agy` 설정의 `permissions.allow: ["mcp(서버/*)"]`는 `data:` 같은 주소를 여는 `execute_url` 확인까지는 막지 못해 쓰지 않는다. `mcp(서버)`나 `mcp(서버:*)` 표기는 듣지 않는다.
+- `agy`는 작업 폴더의 `AGENTS.md`는 읽고 `CLAUDE.md`는 읽지 않는다.
+
 ## 이전 버전과 함께 쓰는 파일
 
 `session-routes.json`과 `provider.toml`은 실행 중인 이전 버전도 읽는다. 이전 버전은 모르는 런타임 이름이 하나라도 있으면 `session-routes.json` 전체를 읽지 못하고, `antigravity:` 모델을 Codex 모델로 해석한다. 그래서 다음을 지킨다.
@@ -37,9 +61,9 @@ Google Antigravity를 구독 로그인으로 쓰는 네 번째 provider다. 수�
 
 ## 현재 제한
 
-- `/resume` 목록에 나오지 않는다. `/status`에 보이는 대화 id로 `dvz -r agy_…`를 실행해야 다시 열린다.
+- `/resume` 목록은 Antigravity가 켜져 있을 때만 나온다. 꺼진 상태에서는 `/status`에 보이던 대화 id로 `dvz -r agy_…`를 실행한다.
 - 다른 provider로 시작해 Antigravity로 옮긴 대화는 다시 열면 원래 provider로 이어진다.
-- 사용량 표시, MCP·플러그인·스킬 관리, 이름 바꾸기, 진행 중 추가 지시는 지원하지 않는다.
+- 사용량 표시, 사용자 MCP 서버·플러그인·스킬 관리, 이름 바꾸기, 진행 중 추가 지시는 지원하지 않는다.
 - Pro·Ultra 구독의 한도 차감은 확인하지 못했다. 시험 계정은 무료 요금제였다.
 
 ## 다시 확인하는 방법
@@ -47,3 +71,5 @@ Google Antigravity를 구독 로그인으로 쓰는 네 번째 provider다. 수�
 실제 화면은 [Windows 호스트 통합 주의사항](Windows-호스트-통합-주의.md)의 ConPTY 절차로 확인한다. 작업 트리에서는 `DEVEZ_VIBE_CLAUDE_BRIDGE`로 원래 저장소의 브리지를 가리켜야 Claude 연결 오류가 화면을 덮지 않는다.
 
 `cargo test live_antigravity -- --ignored --nocapture`가 가장 저렴한 조합으로 승인 거절·허용, 재개 뒤 문맥 유지를 실제로 확인한다. 질문 세 번만큼 한도를 쓴다.
+
+무료 요금제의 한도는 작다. 2026-12-23에 짧은 호출을 수십 번 하자 `Individual quota reached … Resets in 163h` 오류가 났고, 몇 분 뒤 짧은 질문에는 다시 답했다. 화면만 확인할 때는 앱과 `agy` 사이의 원본을 한 번 기록해 두고 재생하면 한도를 쓰지 않는다.

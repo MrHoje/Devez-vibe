@@ -12904,7 +12904,7 @@ fn block_group_lines_at(
 /// leak is repaired where it is shown. Only a bare connective directly in front
 /// of Hangul is cut; a backtick-quoted mention or an all-English sentence is left
 /// alone, since cutting those would change what the answer says.
-fn without_leading_english_filler(body: &str) -> &str {
+fn without_leading_english_filler(body: &str, streaming: bool) -> &str {
     const FILLERS: [&str; 16] = [
         "Now", "Next", "First", "Then", "Also", "So", "Finally", "Actually", "Okay", "OK",
         "Alright", "Fine", "Good", "Let me", "I'll", "Alt",
@@ -12919,9 +12919,10 @@ fn without_leading_english_filler(body: &str) -> &str {
             .unwrap_or(rest);
         // A streamed answer arrives a few characters at a time, so the opener
         // lands before the Hangul that proves it is one. Holding the row empty
-        // for those few frames is what keeps the word off the screen entirely.
+        // for those few frames is what keeps the word off the screen entirely. Once
+        // the answer has ended, a lone `OK` is the answer itself.
         if rest.is_empty() || rest == " " {
-            return "";
+            return if streaming { "" } else { body };
         }
         let Some(rest) = rest.strip_prefix(' ') else {
             continue;
@@ -13132,7 +13133,7 @@ fn block_lines_with_mode_at(
     let mut fence = 0;
     let mut code_language = String::new();
     let body = if conversational {
-        without_stray_leading_spaces(without_leading_english_filler(&block.body))
+        without_stray_leading_spaces(without_leading_english_filler(&block.body, streaming))
     } else {
         &block.body
     };
@@ -19017,20 +19018,22 @@ mod tests {
     #[test]
     fn an_english_opener_in_front_of_hangul_is_cut_from_the_answer() {
         assert_eq!(
-            without_leading_english_filler("Now 브리지에 상태 조회를 추가합니다."),
+            without_leading_english_filler("Now 브리지에 상태 조회를 추가합니다.", true),
             "브리지에 상태 조회를 추가합니다."
         );
         assert_eq!(
-            without_leading_english_filler("Alright, 토글 함수를 넣습니다."),
+            without_leading_english_filler("Alright, 토글 함수를 넣습니다.", true),
             "토글 함수를 넣습니다."
         );
         assert_eq!(
-            without_leading_english_filler("Let me 확인하겠습니다."),
+            without_leading_english_filler("Let me 확인하겠습니다.", true),
             "확인하겠습니다."
         );
         // Mid-stream, before the Hangul that follows has arrived.
-        assert_eq!(without_leading_english_filler("Now"), "");
-        assert_eq!(without_leading_english_filler("Now "), "");
+        assert_eq!(without_leading_english_filler("Now", true), "");
+        assert_eq!(without_leading_english_filler("Now ", true), "");
+        // A finished answer of that one word is the whole answer.
+        assert_eq!(without_leading_english_filler("OK", false), "OK");
     }
 
     /// Cutting these would change what the answer says, so they stay whole.
@@ -19038,21 +19041,21 @@ mod tests {
     fn an_answer_that_needs_its_english_opener_keeps_it() {
         // A quoted mention of the banned word is the subject, not a label.
         assert_eq!(
-            without_leading_english_filler("`Now`을 금지했습니다."),
+            without_leading_english_filler("`Now`을 금지했습니다.", true),
             "`Now`을 금지했습니다."
         );
         // An all-English sentence is a different violation; a cut leaves nonsense.
         assert_eq!(
-            without_leading_english_filler("Now the tile view logic."),
+            without_leading_english_filler("Now the tile view logic.", true),
             "Now the tile view logic."
         );
         // A word that merely starts with a filler is not a filler.
         assert_eq!(
-            without_leading_english_filler("Firstly 확인합니다."),
+            without_leading_english_filler("Firstly 확인합니다.", true),
             "Firstly 확인합니다."
         );
         assert_eq!(
-            without_leading_english_filler("파일을 고쳤습니다."),
+            without_leading_english_filler("파일을 고쳤습니다.", true),
             "파일을 고쳤습니다."
         );
     }

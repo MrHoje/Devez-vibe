@@ -7905,6 +7905,19 @@ impl AppState {
         matches!(text.trim(), "/exit" | "/quit")
     }
 
+    /// Whether `key` is a Ctrl+C that only clears the composer or quits. Stopping a
+    /// turn, leaving a side thread and closing a dialog belong to the session, and
+    /// an Enter the phone sent is not this keyboard's to cancel.
+    pub fn ctrl_c_is_local(&self, key: &KeyEvent) -> bool {
+        key.code == KeyCode::Char('c')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.kind != KeyEventKind::Release
+            && !self.busy
+            && !self.host_enter_pending
+            && self.side_parent.is_none()
+            && !self.has_pending_interaction()
+    }
+
     /// Whether Esc now takes back the prompt in flight, as `handle_key` reads it —
     /// rather than leaving a side thread, an empty shell-mode composer or an open
     /// dialog first.
@@ -25345,6 +25358,34 @@ mod tests {
         );
         assert_eq!(placeholder_count(&state), 2);
         assert_eq!(state.take_discarded_prompt_ids().len(), 2);
+    }
+
+    #[test]
+    fn ctrl_c_is_local_only_while_it_clears_or_quits() {
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let mut state = test_state();
+        state.set_provider_changing(Some("OpenCode"));
+        state.editor.insert_str("초안");
+        assert!(state.ctrl_c_is_local(&ctrl_c));
+        assert!(matches!(state.handle_key(ctrl_c), Action::None));
+        assert!(state.editor.is_empty());
+        assert!(matches!(state.handle_key(ctrl_c), Action::None));
+        assert!(state.ctrl_c_is_local(&ctrl_c));
+        assert!(matches!(state.handle_key(ctrl_c), Action::Quit));
+
+        assert!(!state.ctrl_c_is_local(&KeyEvent::from(KeyCode::Char('c'))));
+        assert!(!state.ctrl_c_is_local(&KeyEvent {
+            kind: KeyEventKind::Release,
+            ..ctrl_c
+        }));
+        state.busy = true;
+        assert!(!state.ctrl_c_is_local(&ctrl_c));
+        state.busy = false;
+        state.host_enter_pending = true;
+        assert!(!state.ctrl_c_is_local(&ctrl_c));
+        state.host_enter_pending = false;
+        state.open_runtime_picker();
+        assert!(!state.ctrl_c_is_local(&ctrl_c));
     }
 
     #[test]
