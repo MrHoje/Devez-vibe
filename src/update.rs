@@ -23,14 +23,16 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "입력창 글을 복사하면 이미지와 동영상은 실제 파일 경로로, 접힌 긴 글은 전체 내용으로 복사하고, Devez Vibe 입력창에 그대로 붙여넣으면 다시 첨부로 되살립니다.",
-    "Builder의 `Point`를 답변 길이와 관계없이, 고치지 않은 문제나 직접 하셔야 할 일처럼 놓치기 쉬운 내용이 남았을 때 붙입니다.",
+    "Claude `/effort` 선택 창에서 ultracode 표시를 마우스로 클릭해도 켜고 끌 수 있습니다.",
+    "HTML이나 Markdown 문서를 만드는 동안에는 크롬 창을 띄우지 않고 뒤에서 확인하고, 확인을 모두 마친 완성본만 보여 줍니다.",
+    "크롬 작업 창이 최소화되거나 다른 탭 뒤에 있을 때 화면 캡처가 3분씩 멈추던 문제를 고쳤습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Copying text from the composer now copies images and videos as their real file paths and folded long text in full, and pasting it back into a Devez Vibe composer restores the attachments.",
-    "Builder now adds a `Point`, whatever the answer's length, when something easy to miss remains, such as an unfixed problem or a step only you can take.",
+    "Clicking the ultracode label in Claude's `/effort` picker now turns it on and off.",
+    "HTML and Markdown documents are now checked in the background while they are being made, without opening a Chrome window, and only the finished version is shown once every check has passed.",
+    "Fixed screenshots hanging for three minutes when the Chrome work window was minimized or the tab was behind another one.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

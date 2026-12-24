@@ -5826,7 +5826,7 @@ fn paint_line_into_frame(
         regions
             .0
             .iter()
-            .any(|(_, _, pick)| matches!(pick, Pick::Effort(_)))
+            .any(|(_, _, pick)| matches!(pick, Pick::Effort(_) | Pick::Ultracode))
     });
     let question_card = is_question_card_line(line);
     let background = if question_card { Some(theme::palette().user_prompt_bg) } else { row_background(line.tone) };
@@ -7231,6 +7231,8 @@ enum Tone {
 pub enum Pick {
     Row(usize),
     Effort(usize),
+    /// `/effort`'s ultracode line: toggles it, like Tab.
+    Ultracode,
     RemoveQueuedPrompt(usize),
     /// A Markdown link in the transcript opens through the platform handler.
     OpenLink(String),
@@ -9774,14 +9776,15 @@ fn ultracode_line(phase: Option<f32>, inner: usize) -> PaintLine {
         .iter()
         .map(|span| UnicodeWidthStr::width(span.text.as_str()))
         .sum::<usize>();
+    let indent = inner.saturating_sub(width) / 2;
     PaintLine {
-        prefix: " ".repeat(inner.saturating_sub(width) / 2),
+        prefix: " ".repeat(indent),
         prefix_tone: Tone::Muted,
         text: String::new(),
         tone: Tone::Muted,
         bold: false,
         tool_heading: None,
-        pick: None,
+        pick: Some(PickRegions::span(indent, indent + width, Pick::Ultracode)),
         tail,
     }
 }
@@ -31360,6 +31363,21 @@ mod tests {
                 <= 1,
             "{before}/{after} vs track {track_before}/{track_after}"
         );
+
+        // The label itself is the click target, on and off, at any width.
+        for width in [20, 33, 80] {
+            for (on, label) in [(None, "Ultracode off"), (Some(0.5), "ULTRACODE ON")] {
+                let lines = frame(on, width).lines;
+                let line = lines
+                    .iter()
+                    .find(|line| painted(line).contains(label))
+                    .expect("ultracode line");
+                assert_eq!(pick_on(line, label), Some(Pick::Ultracode), "width {width}");
+                let regions = line.pick.as_ref().expect("click target");
+                assert_eq!(regions.at(0), None, "the border is not the label");
+                assert_eq!(regions.at(painted_width(line) - 1), None);
+            }
+        }
     }
 
     #[test]

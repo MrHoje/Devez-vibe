@@ -18842,6 +18842,14 @@ impl AppState {
         }
     }
 
+    /// A click on `/effort`'s ultracode line toggles it the way Tab does.
+    pub fn click_ultracode(&mut self) -> Action {
+        if !matches!(self.pending, Some(PendingInteraction::EffortPicker { .. })) {
+            return Action::Tick(false);
+        }
+        self.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+    }
+
     /// A click on one step of an effort track settles it.
     pub fn click_effort_step(&mut self, step: usize) -> Action {
         match self.pending.take() {
@@ -33174,6 +33182,20 @@ mod tests {
         assert!(!state.ultracode_active());
         assert_eq!(state.selected_effort(), "max");
         assert!(!state.status_line().ultracode);
+
+        // A click on the line toggles like Tab, and a clicked step applies it.
+        state.click_ultracode();
+        assert!(state.overlay_view().is_none(), "nothing to toggle without the picker");
+        state.run_slash_command("/effort");
+        state.click_ultracode();
+        assert_eq!(shown(&state), Some(true));
+        state.click_ultracode();
+        assert_eq!(shown(&state), Some(false));
+        state.click_ultracode();
+        state.click_effort_step(4);
+        assert!(state.ultracode_active());
+        assert_eq!(state.selected_effort(), "max");
+        state.run_slash_command("/ultracode off");
 
         // `/ultracode` toggles, and on|off set it outright.
         state.run_slash_command("/ultracode");

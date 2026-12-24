@@ -3157,6 +3157,7 @@ fn pick_action(state: &mut AppState, pick: Pick) -> Action {
         Pick::Suggestion(index) => state.click_suggestion(index),
         Pick::CompletionSource(index) => state.click_completion_source(index),
         Pick::Effort(step) => state.click_effort_step(step),
+        Pick::Ultracode => state.click_ultracode(),
     }
 }
 
@@ -6056,6 +6057,7 @@ const DEVEZ_INSTRUCTIONS: &str = concat!(
     "Browser use:\n",
     "- Use Google Chrome unless the user explicitly requests another browser. A Chrome connection failure does not authorize switching to DevezCode's embedded browser or bypassing browser access checks.\n",
     "- For Chrome tasks, use the devez-chrome or chrome-devtools MCP tools when available. They normally drive Devez Vibe's own Chrome window without connection approval; every session shares it and its sign-ins, which stay for later sessions, but the user's personal tabs and logins are not there, so ask the user to sign in on that window when a page needs it.\n",
+    "- Check a document you are making (HTML, Markdown) by opening its file: URL with those tools, which load local files in a headless Chrome the user can't see. To show the user the finished file, open it again with background: false, once, after every check has passed.\n",
     "- Open your own tab with new_page and work only in tabs you opened. Pass the task URL directly on the first call, even when list_pages is empty. After reconnecting, call list_pages and verify your tab's URL before using its new pageId. Leave other sessions' tabs alone and avoid isolatedContext, which drops the shared sign-ins. Check other sizes with emulate, which changes only your tab, never resize_page, which resizes the window every session shares.\n",
     "Progress:\n",
     "- Name the target and action in a short notice without labels or headers. After that, report only new facts or scope changes that matter to the user's decision; do not announce repeated plans, empty progress lines, or internal tool or Skill procedures.\n",
@@ -6089,7 +6091,7 @@ const CLAUDE_DEVEZ_INSTRUCTIONS: &str = concat!(
     "- Separate the current implementation, past causes, and guesses; call anything without evidence unverified.\n",
     "- Do not claim external work completed, was cancelled, or failed before an actual response or error. If a question gets no answer, restate it in plain text and hold changes that depend on it.\n",
     "Browser use:\n",
-    "- Show the user local HTML files in their default browser unless they name another browser.\n",
+    "- Show the user local files in their default browser unless they name another browser. Check a document you are making (HTML, Markdown) first, by opening its file: URL with the Chrome MCP tools below, which load local files in a headless Chrome the user can't see, and show it once, only after every check has passed.\n",
     "- The devez-chrome or chrome-devtools MCP tools normally drive Devez Vibe's own Chrome window, which every session shares and which keeps its sign-ins. Open your own tab with new_page and work only in tabs you opened. Pass the task URL directly on the first call, even when list_pages is empty. After reconnecting, call list_pages and verify your tab's URL before using its new pageId. Leave other sessions' tabs alone and avoid isolatedContext, which drops the shared sign-ins.\n",
     "- Check tall or device layouts with emulate, which changes only your tab, or a full-page screenshot, never resize_page, which resizes the window every session shares.\n",
     "Progress:\n",
@@ -6108,7 +6110,7 @@ const CLAUDE_DEVEZ_INSTRUCTIONS: &str = concat!(
 /// before each new_page, not only the first. Only that blank tab is excepted: the server
 /// may be attached to the user's own tabs. Codex gets it from app_server.rs, Claude from
 /// the bridge, with names limited to letters, digits, `.`, `_` and `-`.
-const SEPARATE_CHROME_RULE: &str = "- In this session, these Chrome MCP servers are not Devez Vibe's shared window: {servers}. A browser one of them opens starts with an about:blank tab, again after its window was closed, so before each new_page on one of them, call list_pages; if its only tab is about:blank, load the URL in that tab with navigate_page instead. Apart from this, the tab rules above still apply.\n";
+const SEPARATE_CHROME_RULE: &str = "- In this session, these Chrome MCP servers are not Devez Vibe's shared window: {servers}. They may load local files in a visible window. A browser one of them opens starts with an about:blank tab, again after its window was closed, so before each new_page on one of them, call list_pages; if its only tab is about:blank, load the URL in that tab with navigate_page instead. Apart from this, the tab rules above still apply.\n";
 
 /// 공통 지침은 영어 한 벌이고, 한국어 응답 강제는 이 묶음과 `KOREAN_SYSTEM_RULE`에만
 /// 둔다. `/language`가 한국어일 때만 매 턴 붙여 세션 중 전환도 다음 턴에 반영된다.
@@ -10345,9 +10347,12 @@ b");
         // call sets a longer timeout; the terminal CLI has no such limit.
         assert!(CLAUDE_DEVEZ_INSTRUCTIONS.contains("run_in_background"));
         assert!(!DEVEZ_INSTRUCTIONS.contains("run_in_background"));
-        // Drafts follow the user's browser, not one Devez Vibe picks for them.
+        // A finished file follows the user's browser, not one Devez Vibe picks for them.
         assert!(CLAUDE_DEVEZ_INSTRUCTIONS.contains("in their default browser unless they name another"));
         for rules in [DEVEZ_INSTRUCTIONS, CLAUDE_DEVEZ_INSTRUCTIONS] {
+            // Until then it is checked out of sight, where chrome-mcp.mjs opens local files.
+            assert!(rules.contains("load local files in a headless Chrome the user can't see"));
+            assert!(rules.contains("after every check has passed"));
             // Every session opens its own work URL. No spare tab is available.
             assert!(rules.contains("Open your own tab with new_page and work only in tabs you opened"));
             assert!(rules.contains("Pass the task URL directly on the first call"));
@@ -10360,7 +10365,7 @@ b");
         assert_eq!(SEPARATE_CHROME_RULE.matches("{servers}").count(), 1);
         assert!(SEPARATE_CHROME_RULE.starts_with("- ") && SEPARATE_CHROME_RULE.ends_with(".\n"));
         assert_eq!(SEPARATE_CHROME_RULE.lines().count(), 1);
-        for word in ["list_pages", "about:blank", "navigate_page", "new_page"] {
+        for word in ["list_pages", "about:blank", "navigate_page", "new_page", "local files in a visible window"] {
             assert!(SEPARATE_CHROME_RULE.contains(word), "{word}");
         }
     }

@@ -557,9 +557,28 @@ fn ensure_browser(profile: &Path, launcher: Option<&str>) -> Result<(), String> 
     }
 }
 
-fn tool_call_id(line: &[u8]) -> Option<Value> {
+/// A tool call's id, and whether it needs the shared window. Local files don't unless the
+/// agent shows one with `background: false`: the adapter (chrome-mcp.mjs) opens them in a
+/// headless Chrome and numbers its tabs below 2^32.
+fn tool_call(line: &[u8]) -> Option<(Value, bool)> {
     let message: Value = serde_json::from_slice(line).ok()?;
-    (message["method"] == "tools/call").then(|| message["id"].clone())
+    if message["method"] != "tools/call" {
+        return None;
+    }
+    let (name, arguments) = (&message["params"]["name"], &message["params"]["arguments"]);
+    let headless = match arguments["pageId"].as_u64() {
+        Some(page) => page < 1 << 32,
+        None => name == "new_page" && arguments["background"] != false
+            && arguments["url"].as_str().is_some_and(is_local_file),
+    };
+    Some((message["id"].clone(), !headless))
+}
+
+/// Chrome also takes a bare drive path for a file.
+fn is_local_file(url: &str) -> bool {
+    url.trim_start().split_once(':').is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("file") || matches!(scheme.as_bytes(), [drive] if drive.is_ascii_alphabetic())
+    })
 }
 
 fn start_server(profile: &Path) -> std::io::Result<Child> {
@@ -598,7 +617,7 @@ fn start_server(profile: &Path) -> std::io::Result<Child> {
 }
 
 /// `dvz chrome-mcp`: relays one MCP client to chrome-devtools-mcp, connected to the
-/// shared Chrome, and starts that Chrome before any tool call needs it.
+/// shared Chrome, and starts that Chrome before a tool call needs it.
 pub fn run_mcp(launcher: Option<&str>) -> i32 {
     if launcher == Some(NO_LAUNCHER) {
         eprintln!("{UNREACHABLE}");
@@ -624,13 +643,13 @@ pub fn run_mcp(launcher: Option<&str>) -> i32 {
     };
     let launcher = launcher.map(str::to_owned);
     let default_codex = std::env::var(DEFAULT_CODEX_ENV).as_deref() == Ok("1");
-    let code = relay(server, BufReader::new(std::io::stdin()), std::io::stdout(), move || {
+    let code = relay(server, BufReader::new(std::io::stdin()), std::io::stdout(), move |needs_window| {
         // Codex caches tool lists. A switch to off must also stop calls on an
         // already connected relay, without disabling Claude or user registrations.
         if default_codex && !default_codex_enabled() {
             return Err("Devez Vibe's default Chrome server is disabled in /mcp.".to_owned());
         }
-        ensure_browser(&profile, launcher.as_deref())
+        if needs_window { ensure_browser(&profile, launcher.as_deref()) } else { Ok(()) }
     });
     if standalone { close_when_last(); }
     code
@@ -643,7 +662,7 @@ fn relay(
     mut server: Child,
     input: impl BufRead + Send + 'static,
     output: impl Write + Send + 'static,
-    ensure: impl Fn() -> Result<(), String> + Send + 'static,
+    ensure: impl Fn(bool) -> Result<(), String> + Send + 'static,
 ) -> i32 {
     // One writer at a time, so an error answered here never splits a server line.
     let output = Arc::new(Mutex::new(output));
@@ -655,8 +674,8 @@ fn relay(
         let mut input = input;
         let mut line = Vec::new();
         while matches!(input.read_until(b'\n', &mut line), Ok(read) if read > 0) {
-            if let Some(id) = tool_call_id(&line)
-                && let Err(error) = ensure()
+            if let Some((id, needs_window)) = tool_call(&line)
+                && let Err(error) = ensure(needs_window)
             {
                 eprintln!("{error}");
                 let reply = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": error}});
@@ -689,11 +708,33 @@ mod tests {
 
     #[test]
     fn only_tool_calls_wait_for_chrome() {
-        assert_eq!(tool_call_id(br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{}}"#), Some(json!(7)));
-        assert_eq!(tool_call_id(br#"{"jsonrpc":"2.0","id":"a","method":"tools/call"}"#), Some(json!("a")));
+        assert_eq!(tool_call(br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{}}"#), Some((json!(7), true)));
+        assert_eq!(tool_call(br#"{"jsonrpc":"2.0","id":"a","method":"tools/call"}"#), Some((json!("a"), true)));
         for line in [&br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#[..], b"{\"method\":\"notifications/initialized\"}", b"not json"] {
-            assert_eq!(tool_call_id(line), None);
+            assert_eq!(tool_call(line), None);
         }
+    }
+
+    #[test]
+    fn local_files_leave_the_shared_window_closed() {
+        let needs_window = |name: &str, arguments: Value| {
+            let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+            tool_call(line.to_string().as_bytes()).unwrap().1
+        };
+        for url in ["file:///C:/문서/a.html", "FILE:///C:/a.html", " file:///C:/a.html", r"C:\문서\a.html", "d:/a.html", "C:a.html"] {
+            assert!(!needs_window("new_page", json!({"url": url})), "{url}");
+            assert!(!needs_window("new_page", json!({"url": url, "background": true})), "{url}");
+            // How an agent shows the user a finished file.
+            assert!(needs_window("new_page", json!({"url": url, "background": false})), "{url}");
+        }
+        for url in ["https://example.com/?next=file:///C:/a.html", "http://localhost:3000", "about:blank", "파일", "file", ""] {
+            assert!(needs_window("new_page", json!({"url": url})), "{url}");
+        }
+        // The adapter's numbers: headless tabs below 2^32, tabs of the shared window above.
+        assert!(!needs_window("click", json!({"pageId": 1, "uid": "1_2"})));
+        assert!(!needs_window("navigate_page", json!({"pageId": u32::MAX, "url": "http://localhost:3000"})));
+        assert!(needs_window("navigate_page", json!({"pageId": 1u64 << 32, "url": "file:///C:/a.html"})));
+        assert!(needs_window("list_pages", json!({})));
     }
 
     #[test]
@@ -761,7 +802,7 @@ mod tests {
         let (input, _client) = std::io::pipe().unwrap();
         let (done, finished) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let code = relay(fake_server("cmd.exe", &["/d", "/c", "exit 3"]), BufReader::new(input), Captured::default(), || Ok(()));
+            let code = relay(fake_server("cmd.exe", &["/d", "/c", "exit 3"]), BufReader::new(input), Captured::default(), |_| Ok(()));
             let _ = done.send(code);
         });
         assert_eq!(finished.recv_timeout(Duration::from_secs(10)), Ok(3));
@@ -775,7 +816,7 @@ mod tests {
         let output = captured.clone();
         let relayed = std::thread::spawn(move || {
             // findstr copies every line it reads back, as a server answering it would.
-            relay(fake_server("findstr", &["^"]), BufReader::new(input), output, || Err("no chrome".to_owned()))
+            relay(fake_server("findstr", &["^"]), BufReader::new(input), output, |_| Err("no chrome".to_owned()))
         });
         writeln!(client, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"list_pages"}}}}"#).unwrap();
         writeln!(client, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/list"}}"#).unwrap();
