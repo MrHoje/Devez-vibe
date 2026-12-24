@@ -6908,9 +6908,9 @@ fn compose_screen(
 
 const RESPONSE_BULLET_PREFIX: &str = "• ";
 /// 인용 줄 앞에 붙는 막대.
-const QUOTE_PREFIX: &str = "  ▌ ";
+const QUOTE_PREFIX: &str = "  │ ";
 /// 답변이 인용으로 시작하면 응답 점 바로 뒤에 두는 막대.
-const QUOTE_BAR: &str = "▌ ";
+const QUOTE_BAR: &str = "│ ";
 /// 긴 답변 끝의 결론 줄 앞에 붙는 막대.
 const CONCLUSION_PREFIX: &str = "  ▌ ";
 /// 결론 줄은 Builder만 쓰므로 막대와 제목도 Builder 색이다.
@@ -20690,7 +20690,7 @@ mod tests {
             assert!(quote.iter().all(|line| !painted(line).contains(['*', '>', '`', '['])));
             assert!(quote.iter().all(|line| selectable_content_columns(line).map(|columns| columns.start) == Some(4)));
             assert!(quote[0].bold || quote[0].tail.iter().any(|span| span.bold));
-            assert!(quote.iter().any(|line| painted(line).trim_end() == "  ▌"), "빈 인용 줄");
+            assert!(quote.iter().any(|line| painted(line).trim_end() == "  │"), "빈 인용 줄");
             assert!(lines.iter().any(|line| painted(line).contains(">= 5")), "비교식은 인용이 아니다");
         }
         set_chat_layout(true);
@@ -20877,12 +20877,12 @@ mod tests {
             set_chat_layout(chat);
             let lines = block_lines_with_expansion(&Block::new(BlockKind::Assistant, "Claude", source), 44, false);
             let rows = lines.iter().map(|line| painted(line).trim_end().to_owned()).filter(|row| !row.contains(['▄', '▀'])).collect::<Vec<_>>();
-            assert!(rows[0].starts_with(if chat { "  ▌ 원문" } else { "• ▌ 원문" }), "{rows:?}");
-            let end = rows.iter().position(|row| row == "  ▌ 끝").expect("인용 끝");
+            assert!(rows[0].starts_with(if chat { "  │ 원문" } else { "• │ 원문" }), "{rows:?}");
+            let end = rows.iter().position(|row| row == "  │ 끝").expect("인용 끝");
             assert!(end >= 5 && rows[1..end].iter().all(|row| row.starts_with(QUOTE_PREFIX)), "{rows:?}");
-            assert!(rows.contains(&"  ▌ s = \"**굵게**\" + `x` + [a](b)".to_owned()), "인용한 코드는 원문대로: {rows:?}");
+            assert!(rows.contains(&"  │ s = \"**굵게**\" + `x` + [a](b)".to_owned()), "인용한 코드는 원문대로: {rows:?}");
             assert!(rows.contains(&"  뒤".to_owned()));
-            for line in lines.iter().filter(|line| painted(line).contains('▌')) {
+            for line in lines.iter().filter(|line| painted(line).contains('│')) {
                 assert_eq!(selectable_content_columns(line).map(|columns| columns.start), Some(4));
             }
             let (row, PickRegions(regions)) = lines.iter().find_map(|line| line.pick.as_ref().map(|pick| (line, pick))).expect("링크");

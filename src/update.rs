@@ -23,16 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "모든 역할이 백그라운드 작업 결과를 기다리는 동안에는 한 줄로만 알리고, 결과가 나온 뒤 보고합니다.",
-    "Codex 하위 에이전트가 Claude처럼 등급별 최신 모델을 자동으로 씁니다. 최종 검토는 Astra, 나머지는 Sol이며 직접 고친 설정은 그대로 둡니다.",
-    "Planner에게 가능한지만 물으면 계획 보고 형식 대신 두세 문장으로 답합니다.",
+    "답변 속 인용문의 왼쪽 세로선을 다시 얇게 표시합니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "While waiting for background work, every role posts a single line and reports once the result is in.",
-    "Codex subagents now pick the latest model of their grade automatically, as on Claude: Astra for the final review and Sol for the rest. Settings you edited stay as they are.",
-    "When you only ask Planner whether something is possible, it answers in two or three sentences instead of a plan report.",
+    "The vertical bar beside quotes in answers is thin again.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
