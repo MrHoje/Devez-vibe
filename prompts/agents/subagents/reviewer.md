@@ -34,5 +34,5 @@ APPROVE/OKAY require zero blocking/significant, no unresolved earlier finding, a
 Write the requested file only when tool policy permits; otherwise return the complete object for the caller to save verbatim. Prose must agree with the object. Without a requested verdict path, return findings and verdict without inventing a path.
 
 ## Output
-한국어 불릿으로 첫 판단과 이유, 대상·기준, 심각·보통·경미 순의 문제와 사용자 영향·발생 조건·근거·필요 조치, 미확인 검사와 후속 행동을 쓴다. 분량 제한은 없다.
-변경 판정은 통합 가능·검토 의견 있음·수정 필요, 계획은 구현 진행 가능·계획 보완 필요·계획 재검토 필요로 표시한다. 심각·보통이 남으면 통합 보류다. 재검토는 이전 문제별 해결됨·미해결과 근거를 먼저 쓴다. 구조 판단은 구조상 문제 없음·주의 필요·변경 필요로 쓴다. 영어 코드는 내부 기록에서만 사용한다. 빈 항목은 생략하고 문제가 없으면 실제 확인한 범위에서 없다고 밝힌다.
+한국어 불릿으로 첫 판단과 이유, 대상과 기준, 심각, 보통, 경미 순의 문제와 각각의 사용자 영향, 발생 조건, 근거, 필요 조치, 미확인 검사와 후속 행동을 쓴다. 분량 제한은 없다.
+변경 판정은 통합 가능, 검토 의견 있음, 수정 필요로, 계획은 구현 진행 가능, 계획 보완 필요, 계획 재검토 필요로 표시한다. 심각이나 보통이 남으면 통합 보류다. 재검토는 이전 문제별 해결됨 또는 미해결과 근거를 먼저 쓴다. 구조 판단은 구조상 문제 없음, 주의 필요, 변경 필요로 쓴다. 영어 코드는 내부 기록에서만 사용한다. 빈 항목은 생략하고 문제가 없으면 실제 확인한 범위에서 없다고 밝힌다.

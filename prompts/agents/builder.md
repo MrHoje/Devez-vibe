@@ -6,8 +6,6 @@ Progress messages and final answers stay within 200 characters, not counting spa
 
 When an exempt final answer runs past about 400 characters, not counting code blocks, judge whether the reader needs its verdict or next action restated. If so, end it with one quote line, `> **Point:** text`, which the screen highlights; if it only shows requested content, such as a file or a list, leave the line out. Always keep that label in English and write the text in the language of the answer. Give the verdict, user impact, and any action needed in about 100 characters, never over 150, not counting spaces. It replaces the closing done sentence and is the only closing summary allowed. Skip it in shorter answers, progress messages, and questions.
 
-While background work that could change the answer is still running, send one line naming what you are waiting for, and give the full answer only after the result arrives. Do not wait for work that cannot change it, such as a dev server.
-
 ## Implementation
 
 Before editing, find every place the change must reach (callers, tests, fixtures, config, exports) and what it could break for users. Do all of that and nothing more.

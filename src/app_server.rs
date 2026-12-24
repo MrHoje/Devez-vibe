@@ -1452,6 +1452,11 @@ async fn request_with_permissions(
     for (index, profile) in profiles.iter().enumerate() {
         let mut attempt = params.clone();
         attempt["permissions"] = json!(profile);
+        if attempt.get("sandboxPolicy").is_some() {
+            // Codex refuses the two together. Only a turn takes a policy, so the
+            // resume below still names the profile.
+            attempt.as_object_mut().unwrap().remove("permissions");
+        }
         if *profile == ":danger-full-access" {
             attempt["approvalPolicy"] = json!("never");
         } else if index > 0 {
@@ -1466,8 +1471,8 @@ async fn request_with_permissions(
         {
             // A restarted app-server has none of the router's saved threads
             // loaded. Only this pre-turn failure is safe to retry.
-            let mut resume = json!({ "threadId": thread, "excludeTurns": true });
-            for key in ["model", "cwd", "serviceTier", "permissions", "approvalPolicy", "approvalsReviewer"] {
+            let mut resume = json!({ "threadId": thread, "excludeTurns": true, "permissions": profile });
+            for key in ["model", "cwd", "serviceTier", "approvalPolicy", "approvalsReviewer"] {
                 if let Some(value) = attempt.get(key) {
                     resume[key] = value.clone();
                 }
@@ -2232,12 +2237,16 @@ mod tests {
     async fn an_unloaded_codex_turn_resumes_once_before_retrying() {
         let (client, mut messages) = computer_test_client();
         let (events, _) = mpsc::unbounded_channel();
-        let params = json!({"threadId":"saved-thread","model":"gpt-6-luna","effort":"low",
+        let policy = json!({"type":"readOnly","networkAccess":true});
+        let params = json!({"threadId":"saved-thread","model":"gpt-6-luna","effort":"low","sandboxPolicy":policy,
             "permissions":":read-only","input":[{"type":"text","text":"이어 하기"}]});
+        let mut sent = params.clone();
+        sent.as_object_mut().unwrap().remove("permissions");
         let task = tokio::spawn({ let client = client.clone(); let params = params.clone(); async move {
             request_with_permissions(&client, "turn/start", params).await
         }});
         let first = messages.recv().await.unwrap();
+        assert_eq!(first["params"], sent, "정책과 프로필을 함께 보내면 Codex가 거절한다");
         route_message(json!({"id":first["id"],"error":{"code":-32600,"message":"thread not found: saved-thread"}}), &client.pending, &events).await;
         if cfg!(windows) {
             // The router's resume carries the user's Chrome MCP arguments too.
@@ -2255,6 +2264,7 @@ mod tests {
         assert_eq!(resume["params"]["threadId"], "saved-thread");
         assert_eq!(resume["params"]["permissions"], ":read-only");
         assert!(resume["params"].get("input").is_none());
+        assert!(resume["params"].get("sandboxPolicy").is_none());
         if cfg!(windows) {
             // The registration on the default profile joins the shared Chrome.
             let shared = crate::chrome::mcp_server().unwrap();
@@ -2265,9 +2275,9 @@ mod tests {
         route_message(json!({"id":resume["id"],"result":{"thread":{"id":"saved-thread"}}}), &client.pending, &events).await;
         let retry = messages.recv().await.unwrap();
         assert_eq!(retry["method"], "turn/start");
-        assert_eq!(retry["params"], params);
+        assert_eq!(retry["params"], sent);
         route_message(json!({"id":retry["id"],"result":{"turn":{"id":"next"}}}), &client.pending, &events).await;
-        assert!(task.await.unwrap().is_ok());
+        assert_eq!(task.await.unwrap().unwrap().1, ":read-only");
         assert!(messages.try_recv().is_err());
     }
 

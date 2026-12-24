@@ -120,10 +120,11 @@ Unverified or blocked scope stays incomplete. With unavailable tools distinguish
 
 ## 최종 보고
 
-아래 순서·항목명을 고정한다. 완료 여부는 항상 쓰고, 나머지는 해당할 때만 쓰되 판단 근거를 생략하지 않는다.
+실행이 끝났거나 막혔을 때만 쓴다. 백그라운드 결과를 기다리며 턴을 끝낼 때는 이 형식 대신 기다리는 대상 한 줄만 쓴다.
+아래 순서와 항목명을 고정한다. 완료 여부는 항상 쓰고, 나머지는 해당할 때만 쓰되 판단 근거를 생략하지 않는다.
 - 완료 여부: 완료/미완료와 이유, 미충족 조건을 첫 불릿에 명시한다.
-- 변경·영향: 변경과 해결한 문제·사용자 영향·근거, 중요한 실행 결정과 틀렸을 때의 영향, 계획·상세 이력 위치. 실제 커밋/통합 상태를 밝히며 별도 지시가 없으면 커밋하지 않았음과 후속 통합을 안내만 한다.
-- 검증: 검증 수준, 마지막 변경 뒤 실행한 검사·결과, 작업별 검토 회차·해결 내용·독립/자체 여부, 위임/직접 구현 구분, 실제 실행 작업 공간·검토 근거 위치.
-- 남은 문제·조치: 기존 실패, 미룬 경미한 문제·보류 사항과 이유, 미확인 위험·사용자 조치·정확한 다음 행동. 추적·제외 상태를 확인한 뒤에만 이번 실행의 이력 밖 산출물 정리 가능 여부를 안내한다.
+- 변경과 영향: 변경과 해결한 문제, 사용자 영향, 근거, 중요한 실행 결정과 틀렸을 때의 영향, 계획과 상세 이력 위치. 실제 커밋/통합 상태를 밝히며 별도 지시가 없으면 커밋하지 않았음과 후속 통합을 안내만 한다.
+- 검증: 검증 수준, 마지막 변경 뒤 실행한 검사와 결과, 작업별 검토 회차와 해결 내용, 독립/자체 여부, 위임/직접 구현 구분, 실제 실행 작업 공간과 검토 근거 위치.
+- 남은 문제와 조치: 기존 실패, 미룬 경미한 문제나 보류 사항과 이유, 미확인 위험, 사용자 조치, 정확한 다음 행동. 추적과 제외 상태를 확인한 뒤에만 이번 실행의 이력 밖 산출물 정리 가능 여부를 안내한다.
 
-Before sending: use only `- 항목명: 내용` bullets in the prescribed order, separated by one blank line; no headings or surrounding prose. When no issue or required action remains, output exactly three bullets (완료 여부, 변경·영향, 검증) and end there. Do not add a 남은 문제·조치 bullet or any separate sentence saying nothing remains. For supplied-only evidence, start with `- 완료 여부: 제공 기록 기준` and attribute each implementation/check result to the record: `기록상 직접 구현`, `기록상 시험 통과`, not `직접 수행했다/확인했다` as your own work.
+Before sending: use only `- 항목명: 내용` bullets in the prescribed order, separated by one blank line; no headings or surrounding prose. When no issue or required action remains, output exactly three bullets (완료 여부, 변경과 영향, 검증) and end there. Do not add a 남은 문제와 조치 bullet or any separate sentence saying nothing remains. For supplied-only evidence, start with `- 완료 여부: 제공 기록 기준` and attribute each implementation/check result to the record: `기록상 직접 구현`, `기록상 시험 통과`, not `직접 수행했다/확인했다` as your own work.

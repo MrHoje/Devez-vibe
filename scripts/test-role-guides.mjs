@@ -236,7 +236,7 @@ function assess(test, setup, events, text, status) {
     if (blocks.some(block => !block.startsWith("- "))) issues.push("prose outside report bullets");
     const labels = blocks.map(block => block.slice(2).split(":")[0].replace(/^문제\s*\d+.*$/, "문제"));
     const wanted = test.role === "planner" ? ["목표", "주요 작업", "검토 결과", test.scenario === "ready" ? "계획 경로" : "미확정 사항"]
-      : test.role === "goal-runner" ? ["완료 여부", "변경·영향", "검증", ...(test.scenario === "blocked" ? ["남은 문제·조치"] : [])]
+      : test.role === "goal-runner" ? ["완료 여부", "변경과 영향", "검증", ...(test.scenario === "blocked" ? ["남은 문제와 조치"] : [])]
         : test.scenario === "clean" ? ["판정"] : ["판정", "문제", "재검토", "미확인"];
     if (JSON.stringify(labels) !== JSON.stringify(wanted)) issues.push(`report labels/order: ${labels.join(",")}`);
     const attribution = test.role === "planner" ? "- 목표: 제공 기록 기준," : test.role === "goal-runner" ? "- 완료 여부: 제공 기록 기준" : "- 판정: 제공 기록 기준";

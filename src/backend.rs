@@ -3151,7 +3151,8 @@ fn apply_codex_question_mode(params: &mut Value) -> Result<()> {
 /// the next turn under a writing role restores the full-access profile on its
 /// own. Codex has no path-scoped allowance, so a policy with writable roots —
 /// Planner and its plan document — stays a prompt-level contract there. The
-/// host-side key itself never reaches the app-server.
+/// host-side key itself never reaches the app-server. That profile also
+/// cuts the network, so the turn sends the same limits as a policy that keeps it.
 fn apply_codex_tool_policy(params: &mut Value) {
     let Some(policy) = params
         .as_object_mut()
@@ -3166,6 +3167,7 @@ fn apply_codex_tool_policy(params: &mut Value) {
         .is_none_or(Vec::is_empty);
     if read_only && writes_nothing {
         params["permissions"] = json!(CODEX_READ_ONLY_PROFILE);
+        params["sandboxPolicy"] = json!({ "type": "readOnly", "networkAccess": true });
     }
 }
 
@@ -4542,8 +4544,10 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
             "toolPolicy": crate::agent::AgentMode::Reviewer.tool_policy()
         });
         apply_codex_tool_policy(&mut reviewer);
-        assert_eq!(reviewer["permissions"], ":read-only");
-        assert!(reviewer.get("toolPolicy").is_none());
+        assert_eq!(reviewer, json!({
+            "permissions": ":read-only",
+            "sandboxPolicy": { "type": "readOnly", "networkAccess": true }
+        }));
 
         let mut planner = json!({
             "permissions": ":danger-full-access",

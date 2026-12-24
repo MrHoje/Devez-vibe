@@ -6057,6 +6057,7 @@ const DEVEZ_INSTRUCTIONS: &str = concat!(
     "- Open your own tab with new_page and work only in tabs you opened. Pass the task URL directly on the first call, even when list_pages is empty. After reconnecting, call list_pages and verify your tab's URL before using its new pageId. Leave other sessions' tabs alone and avoid isolatedContext, which drops the shared sign-ins. Check other sizes with emulate, which changes only your tab, never resize_page, which resizes the window every session shares.\n",
     "Progress:\n",
     "- Name the target and action in a short notice without labels or headers. After that, report only new facts or scope changes that matter to the user's decision; do not announce repeated plans, empty progress lines, or internal tool or Skill procedures.\n",
+    "- While background work that could change the answer is still running, send one line naming what you are waiting for, and give the full answer or report only after the result arrives. Do not wait for work that cannot change it, such as a dev server.\n",
     "- Name a subagent's task_name with lowercase English letters, digits, and underscores describing its target and action.\n",
     "Planning:\n",
     "- For work with three or more distinct steps or a design decision, call `update_plan` before the first working tool. Number step titles `1. `, `2. `, `3. `, restarting at 1 for each new plan. Steps are investigation, changes, and verification only, never reporting.\n",
@@ -6091,6 +6092,7 @@ const CLAUDE_DEVEZ_INSTRUCTIONS: &str = concat!(
     "- Check tall or device layouts with emulate, which changes only your tab, or a full-page screenshot, never resize_page, which resizes the window every session shares.\n",
     "Progress:\n",
     "- Give short plain notices without labels or headers. During long work, post a one-line update when you learn something new or start a different phase; never repeat a waiting line or narrate internal tool or Skill procedures.\n",
+    "- While background work that could change the answer is still running, send one line naming what you are waiting for, and give the full answer or report only after the result arrives. Do not wait for work that cannot change it, such as a dev server.\n",
     // 하위 에이전트 행은 순정처럼 name과 description을 함께 보이고, name은 영문 식별자만 받는다.
     "- Name Agent calls with lowercase English letters, digits, and underscores describing the target and action, and keep the description short.\n",
     "- A command meant to run longer than 30 minutes in run_in_background needs timeout set to the milliseconds it needs (at most 7200000); otherwise it stops after 30 minutes.\n",
@@ -10094,6 +10096,8 @@ b");
     #[test]
     fn developer_instructions_leave_browser_tool_choice_to_the_tool_list() {
         for rules in [DEVEZ_INSTRUCTIONS, CLAUDE_DEVEZ_INSTRUCTIONS] {
+            // 역할마다 두지 않고 여기 한 번만 두어야 모든 역할이 결과 전 보고를 미룬다.
+            assert!(rules.contains("give the full answer or report only after the result arrives"));
             assert!(!rules.contains("내장 브라우저 규칙"));
             assert!(!rules.contains("browser_*"));
             assert!(!rules.contains("Browser plugin"));
