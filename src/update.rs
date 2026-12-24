@@ -23,22 +23,16 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Antigravity의 작업 목록, 질문, 하위 에이전트, 웹 검색이 Claude·Codex와 같은 화면으로 표시되도록 개선했습니다.",
-    "Antigravity에서 `/resume`로 이전 대화를 다시 열고, 공유 크롬 창을 쓸 수 있습니다.",
-    "provider를 바꾸는 동안에도 `Ctrl+C`로 입력을 지우거나 바로 종료할 수 있도록 개선했습니다.",
-    "provider를 바꾸는 동안 화면을 클릭하면 뒤이어 입력한 내용이 보이지 않고 전송되지 않던 문제를 수정했습니다.",
-    "답변이 `OK`처럼 한 단어일 때 화면에 나타나지 않던 문제를 수정했습니다.",
-    "OpenCode의 `/resume` 목록에 마지막 사용 시각이 표시되지 않던 문제를 수정했습니다.",
+    "모든 역할이 백그라운드 작업 결과를 기다리는 동안에는 한 줄로만 알리고, 결과가 나온 뒤 보고합니다.",
+    "Codex 하위 에이전트가 Claude처럼 등급별 최신 모델을 자동으로 씁니다. 최종 검토는 Astra, 나머지는 Sol이며 직접 고친 설정은 그대로 둡니다.",
+    "Planner에게 가능한지만 물으면 계획 보고 형식 대신 두세 문장으로 답합니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Antigravity's task lists, questions, subagents, and web searches now look the same as in Claude and Codex.",
-    "Antigravity can now reopen earlier conversations with `/resume` and use the shared Chrome window.",
-    "`Ctrl+C` now clears the input or quits right away even while the provider is changing.",
-    "Fixed clicking the screen while the provider is changing, which hid what you typed next and kept it from being sent.",
-    "Fixed one-word answers such as `OK` not appearing on the screen.",
-    "Fixed the OpenCode `/resume` list not showing when each conversation was last used.",
+    "While waiting for background work, every role posts a single line and reports once the result is in.",
+    "Codex subagents now pick the latest model of their grade automatically, as on Claude: Astra for the final review and Sol for the rest. Settings you edited stay as they are.",
+    "When you only ask Planner whether something is possible, it answers in two or three sentences instead of a plan report.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
