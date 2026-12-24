@@ -23,12 +23,14 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "답변 속 인용문의 왼쪽 세로선을 다시 얇게 표시합니다.",
+    "입력창 글을 복사하면 이미지와 동영상은 실제 파일 경로로, 접힌 긴 글은 전체 내용으로 복사하고, Devez Vibe 입력창에 그대로 붙여넣으면 다시 첨부로 되살립니다.",
+    "Builder의 `Point`를 답변 길이와 관계없이, 고치지 않은 문제나 직접 하셔야 할 일처럼 놓치기 쉬운 내용이 남았을 때 붙입니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "The vertical bar beside quotes in answers is thin again.",
+    "Copying text from the composer now copies images and videos as their real file paths and folded long text in full, and pasting it back into a Devez Vibe composer restores the attachments.",
+    "Builder now adds a `Point`, whatever the answer's length, when something easy to miss remains, such as an unfixed problem or a step only you can take.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

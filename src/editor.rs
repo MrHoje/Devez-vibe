@@ -696,6 +696,55 @@ impl Editor {
         Prompt { text, attachments, paste }
     }
 
+    /// Copies a display range as a prompt of its own, with the files attached
+    /// inside it. The draft itself stays as it is.
+    pub fn prompt_in(&self, range: std::ops::Range<usize>, images: &[String]) -> Option<Prompt> {
+        let end = range.end.min(self.buffer.len());
+        let start = range.start.min(end);
+        let mut images = images.iter().skip(self.attachments_before(start));
+        let mut prompt = Prompt::default();
+        let mut at = 0;
+        for &ch in &self.buffer[start..end] {
+            if ch != ATTACHMENT_PLACEHOLDER {
+                prompt.text.push(ch);
+                at += 1;
+            } else if let Some(path) = images.next() {
+                prompt.attachments.push((at, path.clone()));
+            }
+        }
+        prompt.paste = self.collapsed_paste_range()
+            .filter(|paste| start <= paste.start && paste.end <= end)
+            .map(|paste| paste.start - start..paste.end - start);
+        (!prompt.text.is_empty() || !prompt.attachments.is_empty()).then_some(prompt)
+    }
+
+    /// Inserts a copied prompt at the cursor, attachment slots included, and
+    /// returns how many attachments sit in front of it.
+    pub fn insert_prompt(&mut self, prompt: &Prompt) -> usize {
+        self.move_to_collapsed_paste_end();
+        let start = self.cursor;
+        let before = self.attachments_before(start);
+        for ch in prompt.source().chars() {
+            self.insert(ch);
+        }
+        self.restore_paste(prompt.paste.as_ref().map(|paste| paste.start + start..paste.end + start));
+        before
+    }
+
+    fn attachments_before(&self, index: usize) -> usize {
+        self.buffer[..index].iter().filter(|&&ch| ch == ATTACHMENT_PLACEHOLDER).count()
+    }
+
+    pub fn save_clip(&self, clip: &Prompt) {
+        if let Some((path, _)) = &self.history_log {
+            crate::prompt_history::save_clip(path, clip);
+        }
+    }
+
+    pub fn read_clip(&self) -> Option<Prompt> {
+        crate::prompt_history::read_clip(&self.history_log.as_ref()?.0)
+    }
+
     /// Replaces prompt recall with the user messages belonging to a resumed thread.
     /// The current composer buffer is intentionally left alone: a prompt typed while
     /// the session is switching must still be waiting when the history arrives.

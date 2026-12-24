@@ -3080,6 +3080,25 @@ impl Renderer {
         (start < end).then_some(start..end)
     }
 
+    /// True when the selection holds composer text and nothing else, so a copy can
+    /// take the draft itself instead of the painted labels. Overshooting onto the
+    /// rules around the composer, badges and notices included, does not count as
+    /// something else.
+    pub fn selection_is_composer_only(&self) -> bool {
+        let (Some(range), Some(composer), Some(_)) =
+            (self.selection.range(), &self.composer_selection, self.composer_selection_range())
+        else {
+            return false;
+        };
+        let mut lines = self.copy_lines();
+        let first = composer.first_row.saturating_sub(1);
+        let end = composer.first_row + composer.layout.rows.len() + 1;
+        for line in lines.iter_mut().take(end).skip(first) {
+            line.text.clear();
+        }
+        extract_text(&lines, range).trim().is_empty()
+    }
+
     /// Highlights every composer character, as a drag across the whole prompt
     /// would. The range lands in the same place a drag leaves it, so Backspace,
     /// Delete and typing answer to it without knowing where it came from.
@@ -6911,7 +6930,7 @@ const RESPONSE_BULLET_PREFIX: &str = "• ";
 const QUOTE_PREFIX: &str = "  │ ";
 /// 답변이 인용으로 시작하면 응답 점 바로 뒤에 두는 막대.
 const QUOTE_BAR: &str = "│ ";
-/// 긴 답변 끝의 결론 줄 앞에 붙는 막대.
+/// 답변 끝의 결론 줄 앞에 붙는 막대.
 const CONCLUSION_PREFIX: &str = "  ▌ ";
 /// 결론 줄은 Builder만 쓰므로 막대와 제목도 Builder 색이다.
 const CONCLUSION_TONE: Tone = Tone::AgentStandard;
@@ -18604,6 +18623,31 @@ mod tests {
             renderer.finish_selection(16, 1),
             SelectionResult::Copy("copy".to_owned())
         );
+    }
+
+    #[test]
+    fn only_a_drag_that_stays_on_the_composer_copies_the_draft_itself() {
+        let mut editor = Editor::default();
+        editor.insert_attachment();
+        editor.insert_str("copy");
+        let images = vec![r"C:\Temp\shot.png".to_owned()];
+        let (mut rows, _, _, layout) =
+            input_lines(&editor, &images, 40, "", "placeholder", Some("• Copied"), None);
+        let border = u16::try_from(rows.len() - 1).unwrap();
+        assert!(painted(&rows[usize::from(border)]).contains("Copied"));
+        rows.push(PaintLine::plain("status"));
+        let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
+        renderer.previous_lines = rows;
+        renderer.composer_selection = Some(ComposerSelection { first_row: 1, layout });
+        for (row, expected) in [(1, true), (border, true), (border + 1, false)] {
+            assert!(renderer.begin_selection(2, 1));
+            assert!(renderer.update_selection(30, row));
+            assert_eq!(renderer.selection_is_composer_only(), expected, "row={row}");
+        }
+        assert!(renderer.select_composer_all());
+        assert!(renderer.selection_is_composer_only());
+        renderer.clear_selection();
+        assert!(!renderer.selection_is_composer_only());
     }
 
     #[test]

@@ -3833,6 +3833,21 @@ impl Prompt {
         submission_display(&self.source(), &self.images())
     }
 
+    /// 첨부 표시 자리에 실제 경로를 넣은 글. 공백이 든 경로는 옆 글과 섞이지 않게 따옴표로 감싼다.
+    fn with_paths(&self) -> String {
+        let images = self.images();
+        let paths = attachment_labels(&images)
+            .into_iter()
+            .zip(images)
+            .map(|(label, path)| match path {
+                path if path.is_empty() => label,
+                path if path.contains(char::is_whitespace) => format!("\"{path}\""),
+                path => path,
+            })
+            .collect::<Vec<_>>();
+        fill_attachments(&self.source(), &paths)
+    }
+
     fn file_names(&self) -> impl Iterator<Item = &str> {
         self.attachments.iter().filter_map(|(_, path)| Path::new(path).file_name()?.to_str())
     }
@@ -4000,7 +4015,10 @@ pub fn attachment_labels(paths: &[String]) -> Vec<String> {
 }
 
 fn submission_display(source: &str, attachments: &[String]) -> String {
-    let labels = attachment_labels(attachments);
+    fill_attachments(source, &attachment_labels(attachments))
+}
+
+fn fill_attachments(source: &str, labels: &[String]) -> String {
     let mut display = String::new();
     let mut image_index = 0;
     let chars = source.chars().collect::<Vec<_>>();
@@ -9593,19 +9611,44 @@ impl AppState {
         Some(self.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)))
     }
 
-    /// The composer text a range covers, for a cut that has to reach the
-    /// clipboard before the delete takes it. Image placeholders stand for
-    /// attachments rather than characters, so they are left out.
-    pub fn composer_text_in(&self, range: std::ops::Range<usize>) -> Option<String> {
-        let chars = self.editor.chars();
-        let start = range.start.min(chars.len());
-        let end = range.end.min(chars.len());
-        let text: String = chars
-            .get(start..end)?
-            .iter()
-            .filter(|&&ch| ch != ATTACHMENT_PLACEHOLDER)
-            .collect();
-        (!text.is_empty()).then_some(text)
+    /// The composer text a range covers, for a copy or for a cut that has to
+    /// reach the clipboard before the delete takes it. A collapsed paste comes
+    /// out whole and an attachment as its file path; with files in it, the
+    /// original is also set aside so pasting it back attaches them again.
+    pub fn copy_composer_text(&self, range: std::ops::Range<usize>) -> Option<String> {
+        let clip = self.editor.prompt_in(range, &self.composer_images)?;
+        if !clip.attachments.is_empty() {
+            self.editor.save_clip(&clip);
+        }
+        Some(clip.with_paths())
+    }
+
+    /// 붙여넣은 글이 입력창에서 첨부째 복사한 글 그대로일 때 그 원본. 경로가 섞였을 뿐인
+    /// 다른 글까지 첨부로 바꾸지 않도록 전체가 같을 때만 돌려준다.
+    pub fn copied_composer_clip(&self, text: &str) -> Option<Prompt> {
+        if !text.contains(['/', '\\']) {
+            return None;
+        }
+        let same = |clip: &Prompt| {
+            sanitize_pasted_text(&clip.with_paths()).trim() == sanitize_pasted_text(text).trim()
+        };
+        self.editor.read_clip().filter(same)
+    }
+
+    pub fn paste_composer_clip(&mut self, clip: &Prompt) {
+        if self.viewing_subagent.is_some() {
+            return;
+        }
+        let before = self.composer_snapshot();
+        self.disarm_quit();
+        let old_text = self.editor.text();
+        let binding_count = self.selected_completion_bindings.len();
+        let first = self.editor.insert_prompt(clip).min(self.composer_images.len());
+        self.composer_images.splice(first..first, clip.images());
+        self.suggestions_dismissed_text = None;
+        self.command_selection = 0;
+        self.sync_selected_completion_bindings(&old_text, binding_count);
+        self.record_composer_edit(before);
     }
 
     /// Deletes the composer characters a drag selected, along with any attachment
@@ -23841,24 +23884,59 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_reads_the_selected_text_without_the_attachment_placeholders() {
+    fn copying_the_composer_reads_the_selected_text_and_never_a_bare_placeholder() {
         let mut state = test_state();
         state.editor.set_text("hello world");
 
         assert_eq!(
-            state.composer_text_in(0..11).as_deref(),
+            state.copy_composer_text(0..11).as_deref(),
             Some("hello world")
         );
-        assert_eq!(state.composer_text_in(6..11).as_deref(), Some("world"));
+        assert_eq!(state.copy_composer_text(6..11).as_deref(), Some("world"));
         // A range taken from the paint can outrun a composer that has since
         // shrunk, so it clamps rather than losing the cut.
-        assert_eq!(state.composer_text_in(6..99).as_deref(), Some("world"));
+        assert_eq!(state.copy_composer_text(6..99).as_deref(), Some("world"));
         // An empty range has nothing to put on the clipboard.
-        assert_eq!(state.composer_text_in(3..3), None);
+        assert_eq!(state.copy_composer_text(3..3), None);
 
-        // An image stands for an attachment, not for a character.
+        // A slot with no file behind it has no path to give.
         state.editor.set_text(format!("{ATTACHMENT_PLACEHOLDER}ok"));
-        assert_eq!(state.composer_text_in(0..3).as_deref(), Some("ok"));
+        assert_eq!(state.copy_composer_text(0..3).as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn a_copied_draft_carries_paths_and_whole_pastes_and_comes_back_as_it_was() {
+        let (mut state, path) = state_with_history_log("clip");
+        let block = "1\n2\n3\n4\n5\n6";
+        state.handle_paste("앞");
+        state.attach_local_image(r"C:\a b\1.png".to_owned());
+        state.attach_local_image(r"C:\c\2.mp4".to_owned());
+        state.handle_paste("뒤 ");
+        state.handle_paste(block);
+        let all = 0..state.editor.chars().len();
+        let copied = state.copy_composer_text(all).unwrap();
+        assert_eq!(copied, format!("앞 \"C:\\a b\\1.png\" C:\\c\\2.mp4 뒤 {block}"));
+
+        // 다른 창의 입력창이라도 앞뒤에 있던 글과 첨부 순서를 지킨다.
+        let mut other = test_state();
+        other.editor.set_history_log(path.clone(), "elsewhere".to_owned());
+        other.attach_local_image("old.png".to_owned());
+        other.handle_paste("끝");
+        other.editor.move_to_display_index(1);
+        assert!(other.copied_composer_clip(&format!("{copied} 추가")).is_none());
+        // 터미널은 줄바꿈을 CR로 바꿔 보내기도 한다.
+        let clip = other.copied_composer_clip(&copied.replace('\n', "\r")).unwrap();
+        other.paste_composer_clip(&clip);
+        assert_eq!(other.editor.display_text(), format!("\u{fffc}앞\u{fffc}\u{fffc}뒤 {block}끝"));
+        assert_eq!(other.composer_images, ["old.png", r"C:\a b\1.png", r"C:\c\2.mp4"]);
+        assert_eq!(other.editor.collapsed_paste_text().as_deref(), Some(block));
+        other.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(other.composer_images, ["old.png"]);
+        assert_eq!(other.editor.display_text(), "\u{fffc}끝");
+
+        // 일부만 고르면 그 안에 든 첨부만 따라간다.
+        assert_eq!(state.copy_composer_text(2..4).as_deref(), Some(r"C:\c\2.mp4 뒤"));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     fn opencode_picker_state() -> AppState {

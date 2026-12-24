@@ -94,6 +94,28 @@ pub fn append(path: &Path, cwd: &str, prompt: impl Into<Prompt>) {
     })();
 }
 
+fn clip_path(history: &Path) -> PathBuf {
+    history.with_file_name("composer-clip.json")
+}
+
+/// 첨부째 복사한 입력창 글의 원본. 클립보드에는 경로만 남으므로 다른 dvz 창에서도
+/// 붙여넣을 때 첨부로 되살릴 수 있게 마지막 하나를 파일로 둔다.
+pub fn save_clip(history: &Path, clip: &Prompt) {
+    let path = clip_path(history);
+    let _ = (|| -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, serde_json::to_string(clip)?)
+    })();
+}
+
+pub fn read_clip(history: &Path) -> Option<Prompt> {
+    let mut clip = serde_json::from_slice::<Prompt>(&fs::read(clip_path(history)).ok()?).ok()?;
+    clip.text.retain(|ch| ch != ATTACHMENT_PLACEHOLDER);
+    Some(clip)
+}
+
 /// Keeps only the newest lines once the file has grown past the cap. The kept
 /// lines go to a temporary file that then replaces the original.
 pub fn compact(path: &Path) {

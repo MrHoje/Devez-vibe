@@ -897,7 +897,7 @@ async fn await_thread<T>(
                         flush_composer_paste_now(state, &mut composer_paste);
                         if let Some(text) = renderer.selected_text() {
                             state.disarm_quit();
-                            Action::Copy(text)
+                            composer_copy_action(renderer, state, Action::Copy(text))
                         } else {
                             held.get_or_insert_default().clear();
                             state.handle_key(key)
@@ -1007,7 +1007,7 @@ async fn await_thread<T>(
                         }
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
-                        renderer_mouse_action(renderer, &mouse, |click| match click {
+                        let action = renderer_mouse_action(renderer, &mouse, |click| match click {
                             MouseClick::Pick(pick) => pick_action(state, pick),
                             MouseClick::Composer(index) => {
                                 Action::Tick(state.move_composer_cursor(index))
@@ -1018,7 +1018,8 @@ async fn await_thread<T>(
                             MouseClick::DiffSelection(text) => {
                                 Action::Tick(state.set_diff_reference(text))
                             }
-                        })
+                        });
+                        composer_copy_action(renderer, state, action)
                     }
                     Some(Ok(Event::Paste(text))) => {
                         state.host_enter_pending = false;
@@ -2244,7 +2245,7 @@ async fn event_loop(
                                 Action::Tick(true)
                             } else if is_cut_shortcut(&key)
                                 && let Some(range) = composer_replace_range(renderer, input_state)
-                                && let Some(text) = input_state.composer_text_in(range.clone())
+                                && let Some(text) = input_state.copy_composer_text(range.clone())
                                 && input_state.delete_composer_selection(range)
                             {
                                 // The text reaches the clipboard first, so a cut that
@@ -2288,7 +2289,7 @@ async fn event_loop(
                                     // spends the quit. The selection stays so it can be
                                     // copied again or typed over.
                                     input_state.disarm_quit();
-                                    Action::Copy(text)
+                                    composer_copy_action(renderer, input_state, Action::Copy(text))
                                 } else {
                                     // Typing means the drag is over and its highlight is
                                     // stale, so it goes before the key is acted on. A
@@ -2336,7 +2337,7 @@ async fn event_loop(
                         // Clicking or scrolling is input as well, so a Ctrl+C armed
                         // before it must not be spent by the Ctrl+C after it.
                         input_state.disarm_quit();
-                        renderer_mouse_action(renderer, &mouse, |click| match click {
+                        let action = renderer_mouse_action(renderer, &mouse, |click| match click {
                             MouseClick::Pick(pick) => pick_action(input_state, pick),
                             MouseClick::Composer(index) => {
                                 Action::Tick(input_state.move_composer_cursor(index))
@@ -2347,7 +2348,8 @@ async fn event_loop(
                             MouseClick::DiffSelection(text) => {
                                 Action::Tick(input_state.set_diff_reference(text))
                             }
-                        })
+                        });
+                        composer_copy_action(renderer, input_state, action)
                     }
                     Some(Ok(Event::Paste(text))) => {
                         let input_state = focused_state_mut(state, &mut btw_state, split_focus);
@@ -7529,6 +7531,18 @@ fn composer_replace_range(
     renderer.composer_selection_range()
 }
 
+/// 입력창 글만 고른 복사는 화면의 `[Image #1]`이나 접힌 요약 대신 원래 글과 파일 경로를 옮긴다.
+fn composer_copy_action(renderer: &Renderer, state: &AppState, action: Action) -> Action {
+    if matches!(action, Action::Copy(_))
+        && renderer.selection_is_composer_only()
+        && let Some(range) = composer_replace_range(renderer, state)
+        && let Some(text) = state.copy_composer_text(range)
+    {
+        return Action::Copy(text);
+    }
+    action
+}
+
 /// Ctrl+X over selected composer text cuts it. With a Korean IME on, the chord
 /// can arrive as its 두벌식 jamo, which nothing else claims.
 fn is_cut_shortcut(key: &KeyEvent) -> bool {
@@ -7556,6 +7570,12 @@ fn is_selection_replace_key(key: &KeyEvent) -> bool {
 fn attach_pasted_local_image(state: &mut AppState, text: &str) -> bool {
     if let Some(path) = local_attachment_path_from_paste(text) {
         state.attach_local_image(path.to_string_lossy().into_owned());
+        return true;
+    }
+    if let Some(clip) = state.copied_composer_clip(text)
+        && clip.attachments.iter().all(|(_, path)| is_local_attachment(Path::new(path)))
+    {
+        state.paste_composer_clip(&clip);
         return true;
     }
     // 파일 목록에 일반 글자가 섞였으면 일부만 첨부하면서 나머지 글자를 버리지 않는다.
@@ -10532,6 +10552,39 @@ b");
         assert_eq!(state.composer_image_count(), 0);
         fs::remove_file(&image).unwrap();
         fs::remove_file(&video).unwrap();
+    }
+
+    #[test]
+    fn a_copied_draft_pastes_back_as_attachments_until_its_file_is_gone() {
+        let dir = env::temp_dir().join(format!("dvz-clip-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("shot.png");
+        fs::write(&image, b"\x89PNG\r\n\x1a\n").unwrap();
+        let image_path = image.to_string_lossy().into_owned();
+        let open = || {
+            let mut state = starting_state();
+            state.editor.set_history_log(dir.join("prompt-history.jsonl"), ".".to_owned());
+            state
+        };
+        let mut source = open();
+        source.handle_paste("첫 줄\n");
+        source.attach_local_image(image_path.clone());
+        source.handle_paste("설명");
+        let copied = source.copy_composer_text(0..99).unwrap();
+        assert_eq!(copied, format!("첫 줄\n{image_path} 설명"));
+
+        let mut target = open();
+        apply_terminal_paste(&mut target, &mut ComposerPasteBuffer::new(), &copied);
+        assert_eq!(target.editor.display_text(), "첫 줄\n\u{fffc}설명");
+        assert_eq!(target.view().composer_images, [image_path.as_str()]);
+
+        // 첨부할 파일이 사라졌으면 경로가 든 글로 남긴다.
+        fs::remove_file(&image).unwrap();
+        let mut target = open();
+        apply_terminal_paste(&mut target, &mut ComposerPasteBuffer::new(), &copied);
+        assert_eq!(target.editor.text(), copied);
+        assert_eq!(target.composer_image_count(), 0);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
