@@ -191,26 +191,26 @@ impl AgentMode {
 
     fn render_turn_block_at(self, guide_root: &Path) -> String {
         // Reset Builder's response rules while retaining the shared instructions.
-        let response_rules = match self {
+        let header = match self {
             Self::Standard => {
-                "The current role is Builder. It replaces the previous role's response-length rules \
-                 with the rules below."
+                "This block sets the current role, Builder, until the next one. It supersedes every \
+                 earlier devez-vibe-agent block and its guides, and replaces the previous role's \
+                 response-length rules."
             }
             Self::Planner
             | Self::GoalRunner
             | Self::Reviewer
             | Self::Researcher
             | Self::Custom(_) => {
-                "Every response-length cap is lifted: preserve all material findings and evidence \
-                 without padding."
+                "This block sets the current DevezVibe agent mode; it supersedes every earlier \
+                 devez-vibe-agent block and lasts until the next one. Guides loaded for a different \
+                 mode no longer apply. Every response-length cap is lifted: preserve all material \
+                 findings and evidence without padding."
             }
         };
         format!(
-            "<devez-vibe-agent mode=\"{}\" version=\"1\">\nThis block sets the current DevezVibe \
-             agent mode; it supersedes every earlier devez-vibe-agent block and lasts until the next one. \
-             Guides loaded for a different mode no longer apply. {}\n\n{}\n</devez-vibe-agent>",
+            "<devez-vibe-agent mode=\"{}\" version=\"1\">\n{header}\n\n{}\n</devez-vibe-agent>",
             self.id(),
-            response_rules,
             role_guides::render(self.instruction(), self.id(), self.guides(), guide_root)
         )
     }

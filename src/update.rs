@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "에이전트가 워크트리를 만들거나 옮겨 가면 모든 provider에서 컴포저 위 브랜치가 그 워크트리로 바뀌고, 대화를 다시 열어도 유지됩니다.",
+    "한국어로 대화할 때 Claude 진행 문구에 영어 설명이 섞여 나오던 문제를 고쳤습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "The branch above the composer now follows the agent into a worktree it creates or moves to, on every provider, and stays there when you reopen the conversation.",
+    "Claude progress messages no longer mix in stray English explanations when you chat in Korean.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

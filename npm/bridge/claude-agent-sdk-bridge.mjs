@@ -3252,10 +3252,26 @@ function isProgressUpdateModel(model) {
 // whole block is never part of the sentence.
 const PROGRESS_WRAPPER = /^\s*<([a-z][\w-]*)>\s*((?:(?!<\/\1>)[\s\S])*?)\s*<\/\1>(\s*)$/i;
 
-// normalizeProgressText keeps a long English line because it may be the answer
-// itself. A progress note never is, so in a Korean turn it goes at any length.
+// 따옴표와 백틱 안에서는 문장을 나누지 않는다.
+const PROGRESS_SENTENCE = /(?:`[^`\n]*`|"[^"\n]*"|[^\n])+?(?:[.:!?]\s+|\n\s*|$)/g;
+const ENGLISH_WORD = /^["'“‘(*]*[a-z]+(?:['’-][a-z]+)*["'”’)*.,:;!?]*$/i;
+
+// 따옴표와 백틱 안의 영어는 인용한 오류나 이름이라 세지 않는다.
+function isEnglishSentence(text) {
+  const words = text.replace(/`[^`\n]*`|"[^"\n]*"/g, "").split(/\s+/);
+  return words.filter((word) => ENGLISH_WORD.test(word)).length
+    > words.filter((word) => /[가-힣]/.test(word)).length;
+}
+
+// normalizeProgressText는 긴 영어 줄을 답변일 수 있어 남기지만, 진행 알림은 답변이 아니다.
+// 서버가 문구를 다시 쓰며 한국어 문장 앞에 영어 혼잣말을 붙이기도 해서("Korean narration,
+// so the rewrite stays in Korean."), 한국어 턴에서는 문장마다 영어인지 보고 뺀다.
 function progressUpdateText(turn, text) {
-  const value = String(text || "").replace(PROGRESS_WRAPPER, "$2$3");
+  let value = String(text || "");
+  if (turn?.koreanRequest) {
+    value = (value.match(PROGRESS_SENTENCE) || []).filter((part) => !isEnglishSentence(part)).join("");
+  }
+  value = value.replace(PROGRESS_WRAPPER, "$2$3");
   return turn?.koreanRequest && !/[\uac00-\ud7a3]/.test(value) ? "" : value;
 }
 
@@ -8113,6 +8129,18 @@ async function runSelfTest() {
     || progressUpdateText(null, "<b>a</b> 그리고 <b>b</b>") !== "<b>a</b> 그리고 <b>b</b>"
     || progressUpdateText(null, "`<div>`를 고칩니다.") !== "`<div>`를 고칩니다.") {
     throw new Error(`Claude leaked tag history self-test failed: ${JSON.stringify(leaked)}`);
+  }
+  // 진행 문구에 섞여 온 영어 설명만 빼고, 한국어 문장과 그 안의 영어 표기는 그대로 둔다.
+  const quoted = "다만 `Skip ... record keeping`이 모호해 `Do not mention`으로 바꿉니다. \"Not found. Please retry later.\" 오류도 고칩니다.\n\n";
+  for (const [note, visible] of [
+    ["The rewrite is still in the narration's own language, so it stays in Korean.\n\nRewrite:\n배포가 앞선 수정을 되돌립니다. dvz를 고치겠습니다.\n\n", "배포가 앞선 수정을 되돌립니다. dvz를 고치겠습니다.\n\n"],
+    ["Claude writes: 새 빌드로 다시 돌립니다.", "새 빌드로 다시 돌립니다."],
+    ["Korean narration, so it stays in Korean.\n\n<rewritten_narration>\n다시 빌드합니다.\n</rewritten_narration>", "다시 빌드합니다."],
+    ["A monitor reported that the \"기획서 순서\" 비교 run finished: 7 calls. Nothing here needs your action.", ""],
+    [quoted, quoted],
+  ]) {
+    const shown = progressUpdateText({ koreanRequest: true }, note);
+    if (shown !== visible) throw new Error(`Claude mixed progress note self-test failed: ${JSON.stringify({ note, shown })}`);
   }
   const taskUse = (uuid, id, name, input) => ({
     type: "assistant",
