@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "앞 단계가 늦게 완료되면 Claude의 Updated Plan에서 진행 중인 단계가 사라지고 소요 시간이 짧게 나오던 문제를 고쳤습니다.",
+    "Builder의 긴 답변은 선택이나 승인을 묻는 경우에도 끝에 `Point`를 붙여, 위의 글을 다 읽지 않아도 요점을 알 수 있습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Claude's Updated Plan no longer loses the step in progress or shortens its time when an earlier step is marked complete late.",
+    "Long Builder answers now end with a `Point` line even when they ask for a choice or approval, so you get the gist without reading everything above.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
