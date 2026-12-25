@@ -156,6 +156,8 @@ struct LoadedHistory {
     chunks: Vec<HistoryChunk>,
     token_usage: Option<Value>,
     plan: Option<Vec<Value>>,
+    /// 화면에 다시 그리지 않고 마지막으로 일한 폴더를 찾는 데만 쓴다.
+    tools: Vec<Value>,
 }
 
 /// ACP는 본문·사고 조각만 흘려보내고 항목 경계를 알리지 않는다. 조각을
@@ -1951,6 +1953,7 @@ impl OpenCodeServer {
         let effort = session_effort(&response, agent);
         let mut value = thread_response(session_id, cwd, &model, &effort);
         value["thread"]["turns"] = Value::Array(turns.clone());
+        value["thread"]["workFolder"] = json!(last_work_folder(cwd, &loaded.tools));
         if let Some(token_usage) = loaded.token_usage {
             value["tokenUsage"] = token_usage;
         }
@@ -2341,6 +2344,7 @@ async fn route_message(
                         loaded.plan = Some(plan);
                     } else {
                         record_history_chunk(&mut loaded.chunks, update);
+                        record_history_tool(&mut loaded.tools, update);
                     }
                 }
                 return;
@@ -2728,6 +2732,13 @@ async fn route_session_update(
                             json!({ "threadId": session_id, "item": tool_item(&merged, true) }),
                         );
                     }
+                    if let Some(cwd) = moved_folder(&merged) {
+                        notify(
+                            events,
+                            "thread/folder/moved",
+                            json!({ "threadId": session_id, "cwd": cwd }),
+                        );
+                    }
                     let subagents = {
                         let mut streams = streams.lock().await;
                         let entry = streams.entry(session_id.to_owned()).or_default();
@@ -2852,6 +2863,8 @@ fn tool_item(update: &Value, completed: bool) -> Value {
             "id": id,
             "type": "commandExecution",
             "command": command,
+            // 폴더를 주지 않은 명령은 대화 폴더에서 돈다. Antigravity는 셸을 이어 쓰지 않는다.
+            "cwd": shell_folder(&input).cloned().unwrap_or_else(|| json!("")),
             "status": if completed && update.get("status").and_then(Value::as_str) == Some("failed") {
                 "failed"
             } else if completed {
@@ -2895,6 +2908,21 @@ fn tool_item(update: &Value, completed: bool) -> Value {
             json!([])
         }
     })
+}
+
+fn shell_folder(input: &Value) -> Option<&Value> {
+    input.get("cwd").or_else(|| input.get("workdir")).or_else(|| input.get("Cwd"))
+}
+
+/// OpenCode 2.x는 모델이 `session.move`로 대화 폴더를 옮긴 것을 실행 기록에만 남긴다.
+fn moved_folder(update: &Value) -> Option<&str> {
+    update
+        .pointer("/rawOutput/metadata/toolCalls")?
+        .as_array()?
+        .iter()
+        .rfind(|call| call["tool"] == "opencode.session.move" && call["status"] == "completed")?
+        .pointer("/input/directory")?
+        .as_str()
 }
 
 fn merge_tool_update(previous: Option<Value>, update: &Value) -> Value {
@@ -3128,7 +3156,7 @@ fn permission_request_params(params: Value) -> (String, Value) {
                 .or_else(|| tool.get("title"));
             json!({
                 "command": command,
-                "cwd": raw.get("cwd").or_else(|| raw.get("workdir")).cloned(),
+                "cwd": shell_folder(&raw),
                 // 제목이 명령 그대로면 승인 창에 같은 줄이 두 번 나온다.
                 "reason": tool.get("title").filter(|title| Some(*title) != command)
             })
@@ -3368,6 +3396,27 @@ fn open_code_model_display_name(model: &str, display_name: &str) -> String {
 /// session/load 재생에서 온 본문 조각 하나를 누적한다. 같은 메시지의 조각은
 /// 한 항목으로 합치고, Devez Vibe가 주입한 규칙과 스킬 지시 블록은 사용자 글이
 /// 아니므로 버린다.
+fn record_history_tool(tools: &mut Vec<Value>, update: &Value) {
+    match update.get("sessionUpdate").and_then(Value::as_str) {
+        Some("tool_call") => tools.push(update.clone()),
+        Some("tool_call_update") => {
+            if let Some(tool) = tools.iter_mut().rfind(|tool| tool["toolCallId"] == update["toolCallId"]) {
+                *tool = merge_tool_update(Some(tool.take()), update);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 다시 연 대화가 마지막으로 일하던 폴더.
+fn last_work_folder(cwd: &Path, tools: &[Value]) -> Option<PathBuf> {
+    tools.iter().rev().find_map(|tool| {
+        moved_folder(tool)
+            .map(PathBuf::from)
+            .or_else(|| crate::worktree::worked_root(cwd, &tool_item(tool, true)))
+    })
+}
+
 fn record_history_chunk(chunks: &mut Vec<HistoryChunk>, update: &Value) {
     let user = match update.get("sessionUpdate").and_then(Value::as_str) {
         Some("user_message_chunk") => true,
@@ -6109,6 +6158,30 @@ mod tests {
         } })).1;
         assert_eq!((&ask("echo hi")["command"], &ask("echo hi")["reason"]), (&json!("echo hi"), &Value::Null));
         assert_eq!(ask("인사 출력")["reason"], "인사 출력");
+    }
+
+    /// 브랜치 표시는 셸이 돈 폴더와 `session.move` 기록을 따라간다.
+    #[test]
+    fn acp_shells_and_session_moves_report_their_folder() {
+        for key in ["cwd", "workdir", "Cwd"] {
+            let shell = json!({ "kind": "execute", "title": "ls", "rawInput": { key: "C:/repo/wt" } });
+            assert_eq!(tool_item(&shell, true)["cwd"], "C:/repo/wt");
+        }
+        let calls = |status: &str| json!({ "rawOutput": { "metadata": { "toolCalls": [
+            { "tool": "opencode.worktree_create", "status": "completed", "input": { "name": "t1" } },
+            { "tool": "opencode.session.move", "status": status, "input": { "directory": "C:/repo/wt" } }
+        ] } } });
+        assert_eq!(moved_folder(&calls("completed")), Some("C:/repo/wt"));
+        assert_eq!(moved_folder(&calls("error")), None);
+        // 다시 열 때 재생된 호출은 결과가 나중에 따로 온다.
+        let mut tools = Vec::new();
+        record_history_tool(&mut tools, &json!({ "sessionUpdate": "tool_call", "toolCallId": "1", "kind": "other" }));
+        let mut finished = calls("completed");
+        finished["sessionUpdate"] = json!("tool_call_update");
+        finished["toolCallId"] = json!("1");
+        record_history_tool(&mut tools, &finished);
+        record_history_tool(&mut tools, &json!({ "sessionUpdate": "tool_call", "toolCallId": "2", "kind": "read" }));
+        assert_eq!(last_work_folder(Path::new("C:/repo"), &tools), Some(PathBuf::from("C:/repo/wt")));
     }
 
     /// 지침과 크롬 도구는 새 대화뿐 아니라 이어 연 대화에도 있어야 한다.

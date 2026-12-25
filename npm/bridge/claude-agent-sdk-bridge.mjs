@@ -1022,6 +1022,7 @@ function makeOptions(params, sessionId, resume, currentId = () => sessionId) {
   // under bypass. The policy itself arrives with each prompt.
   options.hooks = {
     PreToolUse: [{ onFailure: "block", hooks: [(input) => toolPolicyHook(currentId(), input)] }],
+    PostToolUse: [{ matcher: SHELL_TOOLS.join("|"), hooks: [(input) => shellFolderHook(currentId(), input)] }],
     UserPromptSubmit: [{ hooks: Array(TURN_CONTEXT_HOOKS).fill((input) => turnContextHook(currentId(), input)) }],
   };
   // Windows only, as for Codex: elsewhere an installed Claude Code older than
@@ -1132,6 +1133,20 @@ async function toolPolicyHook(sessionId, input) {
       permissionDecisionReason: reason,
     },
   };
+}
+
+// Tool results carry no folder, so the hook adds the one the shell stopped in to
+// the finished item; the host moves the branch badge by it.
+async function shellFolderHook(sessionId, input) {
+  const session = lookupSession(sessionId);
+  const item = session?.tools.get(input?.tool_use_id)?.item;
+  if (!item || typeof input.cwd !== "string") return {};
+  item.cwd = input.cwd;
+  // The CLI puts a shell that left the project back itself; that is no return by the agent.
+  item.cwdMoved = !sameCwd(session.shellCwd || session.cwd, input.cwd)
+    && !/cwd was reset/.test(input.tool_response?.stderr);
+  session.shellCwd = input.cwd;
+  return {};
 }
 
 function startQueryProcess(options) {
@@ -4597,11 +4612,11 @@ function processUser(session, message) {
         path: String(message.tool_use_result.path || pending.input?.file_path || ""),
       });
     }
-    // Worktree tools move the session's folder; reuse Codex's settings notice so the branch badge follows.
+    // Worktree tools move the session's folder; the branch badge follows.
     const worktreeCwd = pending.name === "EnterWorktree" ? message.tool_use_result?.worktreePath
       : pending.name === "ExitWorktree" ? message.tool_use_result?.originalCwd : null;
     if (!block.is_error && typeof worktreeCwd === "string") {
-      notify("thread/settings/updated", { threadId: session.id, threadSettings: { cwd: worktreeCwd } });
+      notify("thread/folder/moved", { threadId: session.id, cwd: worktreeCwd });
     }
     pending.toolUseId = block.tool_use_id;
     if (pending.suppressed) {
@@ -9394,10 +9409,35 @@ async function runSelfTest() {
     }
     const worktreeCwds = captured.slice(beforeWorktree).join("").trim().split("\n")
       .map((line) => JSON.parse(line))
-      .filter((line) => line.method === "thread/settings/updated")
-      .map((line) => line.params.threadSettings.cwd);
+      .filter((line) => line.method === "thread/folder/moved")
+      .map((line) => line.params.cwd);
     if (JSON.stringify(worktreeCwds) !== JSON.stringify(["D:\\repo\\.claude\\worktrees\\task", "D:\\repo"])) {
       throw new Error(`Claude worktree folder self-test failed: ${JSON.stringify(worktreeCwds)}`);
+    }
+
+    // Shell moves reach the host on the finished item. A shell the CLI put back is not a return.
+    sessions.set(lifecycleSession.id, lifecycleSession);
+    const beforeShells = captured.length;
+    const [repoFolder, taskFolder] = ["D:\\repo", "D:\\repo\\.claude\\worktrees\\task"];
+    for (const [id, name, cwd, stderr] of [
+      ["toolu_sh1", "Bash", taskFolder, ""],
+      ["toolu_sh2", "Bash", repoFolder, `\nShell cwd was reset to ${repoFolder}`],
+      ["toolu_sh3", "PowerShell", taskFolder, ""],
+      ["toolu_sh4", "Bash", repoFolder, ""],
+    ]) {
+      processToolUse(lifecycleSession, { type: "tool_use", id, name, input: { command: "pwd" } });
+      await shellFolderHook(lifecycleSession.id, { tool_use_id: id, cwd, tool_response: { stderr } });
+      processUser(lifecycleSession, { message: { content: [{ type: "tool_result", tool_use_id: id, content: "" }] } });
+    }
+    sessions.delete(lifecycleSession.id);
+    const shellFolders = captured.slice(beforeShells).join("").trim().split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((line) => line.method === "item/completed")
+      .map(({ params: { item } }) => [item.cwd, item.cwdMoved]);
+    if (JSON.stringify(shellFolders) !== JSON.stringify([
+      [taskFolder, true], [repoFolder, false], [taskFolder, true], [repoFolder, true],
+    ])) {
+      throw new Error(`Claude shell folder self-test failed: ${JSON.stringify(shellFolders)}`);
     }
     finishTurn(lifecycleSession, null, 1);
 

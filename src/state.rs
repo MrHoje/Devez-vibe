@@ -4428,7 +4428,7 @@ pub struct AppState {
     last_completed_at: Option<chrono::DateTime<chrono::Local>>,
     rex_turn_result: RexActivity,
     branch: Option<(String, bool)>,
-    /// Folder the agent moved into mid-session (Claude's EnterWorktree); the
+    /// Checkout the agent works in when it left the session's own folder; the
     /// branch badge follows it while `cwd` keeps the session's own folder.
     branch_cwd: Option<String>,
     five_hour_percent: Option<u8>,
@@ -6006,6 +6006,7 @@ impl AppState {
             self.runtime_children = false;
             self.children_ended_at = None;
             self.codex_shells.clear();
+            self.follow_branch(None);
         }
         self.thread_id = thread_id;
         self.resume_id = String::new();
@@ -6017,14 +6018,32 @@ impl AppState {
             }
             self.cwd = cwd;
             self.editor.set_history_cwd(self.cwd.clone());
-            self.branch_cwd = None;
-            self.branch = read_git_branch(&self.cwd);
+            self.follow_branch(None);
             self.workspace_entries.clear();
             self.rebuild_completion_catalog();
         }
         self.adopt_session_side_panel();
         self.restore_session_modes();
         self.select_model_and_effort(model, effort);
+    }
+
+    fn follow_branch(&mut self, folder: Option<String>) {
+        self.branch_cwd = folder;
+        self.branch = self.current_branch();
+    }
+
+    /// Moves the branch badge to the checkout the last of `items` worked in.
+    fn follow_worked_folder<'a>(&mut self, items: impl DoubleEndedIterator<Item = &'a Value>) {
+        let cwd = Path::new(&self.cwd);
+        if let Some(root) = items.rev().find_map(|item| crate::worktree::worked_root(cwd, item)) {
+            self.follow_branch(Some(root.to_string_lossy().into_owned()));
+        }
+    }
+
+    /// A removed worktree has no branch left to read, so the badge returns to the
+    /// session's own folder.
+    fn current_branch(&self) -> Option<(String, bool)> {
+        self.branch_cwd.as_deref().and_then(read_git_branch).or_else(|| read_git_branch(&self.cwd))
     }
 
     pub fn note_pending_turn_model(&mut self, model: &str) {
@@ -7309,7 +7328,7 @@ impl AppState {
             self.workspace_entries.clear();
             self.rebuild_completion_catalog();
         }
-        self.branch_cwd = None;
+        self.follow_branch(None);
         self.turn_id = None;
         self.pending_interrupt = false;
         self.early_steers.clear();
@@ -7405,6 +7424,12 @@ impl AppState {
             .filter(|prompt| !prompt.text.starts_with("질문에 대한 사용자 답변:\n"))
             .chain(self.pending_inputs.iter().map(|input| input.prompt.clone()));
         self.editor.replace_history(prompt_history);
+        // 이어 연 대화도 마지막으로 일하던 작업 트리의 브랜치를 보인다.
+        self.follow_worked_folder(turns.iter().filter_map(|turn| turn.get("items")?.as_array()).flatten());
+        // ACP 기록에는 도구 항목이 없어 찾은 폴더만 온다.
+        if let Some(folder) = thread.get("workFolder").and_then(Value::as_str) {
+            self.follow_branch(Some(folder.to_owned()));
+        }
         self.turn_interrupted = false;
         self.last_completed_duration = turns
             .iter()
@@ -9217,7 +9242,7 @@ impl AppState {
             self.spinner_frame = (self.spinner_frame + 1) % SPINNER.len();
         }
         if self.status_metadata_refreshed_at.elapsed().as_secs() >= 3 {
-            let branch = read_git_branch(self.branch_cwd.as_deref().unwrap_or(&self.cwd));
+            let branch = self.current_branch();
             let (five_hour_percent, weekly_percent, five_hour_reset_at) = if self
                 .selected_model()
                 .is_some_and(|model| model.model.starts_with("claude:"))
@@ -12163,11 +12188,11 @@ impl AppState {
                 self.subagents_settled_at =
                     (!self.busy && !self.subagents.is_empty()).then(Instant::now);
             }
-            "thread/settings/updated" => {
-                if let Some(cwd) = params.pointer("/threadSettings/cwd").and_then(Value::as_str) {
+            // Codex의 `thread/settings/updated`는 모델만 바꿔도 원래 폴더를 다시 알리므로 쓰지 않는다.
+            "thread/folder/moved" => {
+                if let Some(cwd) = params.get("cwd").and_then(Value::as_str) {
                     let cwd = plain_folder(cwd.to_owned());
-                    self.branch_cwd = (cwd != self.cwd).then_some(cwd);
-                    self.branch = read_git_branch(self.branch_cwd.as_deref().unwrap_or(&self.cwd));
+                    self.follow_branch((cwd != self.cwd).then_some(cwd));
                 }
             }
             "turn/artifact/published" => {
@@ -12209,6 +12234,7 @@ impl AppState {
             }
             "item/completed" => {
                 if let Some(item) = params.get("item") {
+                    self.follow_worked_folder(std::iter::once(item));
                     self.complete_item(item);
                 }
             }
@@ -21964,42 +21990,7 @@ fn plain_folder(cwd: String) -> String {
 }
 
 fn read_git_branch(cwd: &str) -> Option<(String, bool)> {
-    let mut directory = PathBuf::from(cwd);
-    for _ in 0..10 {
-        let marker = directory.join(".git");
-        let mut is_worktree = false;
-        let head = if marker.is_dir() {
-            fs::read_to_string(marker.join("HEAD")).ok()
-        } else if marker.is_file() {
-            fs::read_to_string(&marker).ok().and_then(|git_file| {
-                let git_dir = git_file.trim().strip_prefix("gitdir:")?.trim();
-                let git_dir = Path::new(git_dir);
-                let git_dir = if git_dir.is_absolute() {
-                    git_dir.to_owned()
-                } else {
-                    directory.join(git_dir)
-                };
-                is_worktree = git_dir.join("commondir").is_file();
-                fs::read_to_string(git_dir.join("HEAD")).ok()
-            })
-        } else {
-            None
-        };
-        if let Some(branch) = head.as_deref().and_then(parse_git_branch) {
-            return Some((branch, is_worktree));
-        }
-        if !directory.pop() {
-            break;
-        }
-    }
-    None
-}
-
-fn parse_git_branch(head: &str) -> Option<String> {
-    let head = head.trim();
-    head.strip_prefix("ref: refs/heads/")
-        .map(ToOwned::to_owned)
-        .or_else(|| (head.chars().count() >= 7).then(|| head.chars().take(7).collect::<String>()))
+    crate::worktree::locate(Path::new(cwd)).map(|place| (place.branch, place.linked))
 }
 
 fn read_codex_usage() -> (Option<u8>, Option<u8>, Option<u64>) {
@@ -22898,27 +22889,53 @@ mod tests {
 
     #[test]
     fn branch_badge_follows_the_folder_the_agent_moves_into() {
-        let worktree = env::temp_dir().join(format!(
+        let repo = env::temp_dir().join(format!(
             "devez-branch-cwd-{}-{}",
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
         ));
-        fs::create_dir_all(worktree.join(".git")).unwrap();
-        fs::write(worktree.join(".git/HEAD"), "ref: refs/heads/feature/task\n").unwrap();
+        let (worktree, admin) = (repo.join("wt"), repo.join(".git/worktrees/wt"));
+        fs::create_dir_all(&worktree).unwrap();
+        fs::create_dir_all(&admin).unwrap();
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(admin.join("HEAD"), "ref: refs/heads/feature/task\n").unwrap();
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        fs::write(worktree.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
         let mut state = test_state();
-        let moved = |cwd: &str| json!({ "threadId": "thread", "threadSettings": { "cwd": cwd } });
+        state.set_thread("thread".to_owned(), repo.to_string_lossy().into(), "gpt-5.6-sol", Some("high"));
+        let badge = |state: &AppState| {
+            let mode = state.composer_mode();
+            (mode.branch.unwrap(), mode.is_worktree)
+        };
+        let (main, task) = (("main".to_owned(), false), ("feature/task".to_owned(), true));
+        let moved = |cwd: &Path| json!({ "threadId": "thread", "cwd": cwd });
+        let ran = |id: &str, cwd: &Path| json!({ "threadId": "thread", "item": {
+            "id": id, "type": "commandExecution", "command": "git status", "cwd": cwd, "status": "completed"
+        } });
+        assert_eq!(badge(&state), main);
 
-        state.handle_notification("thread/settings/updated", &moved(worktree.to_str().unwrap()));
-        assert_eq!(state.composer_mode().branch.as_deref(), Some("feature/task"));
+        state.handle_notification("thread/folder/moved", &moved(&worktree));
+        assert_eq!(badge(&state), task);
+        state.handle_notification("thread/folder/moved", &moved(&repo));
+        assert_eq!(badge(&state), main);
 
-        state.handle_notification("thread/settings/updated", &moved("cwd"));
-        assert_eq!(state.branch_cwd, None);
-        assert_eq!(state.composer_mode().branch, read_git_branch("cwd").map(|(name, _)| name));
+        state.handle_notification("item/completed", &ran("1", &worktree));
+        assert_eq!(badge(&state), task);
+        // Codex는 모델만 바꿔도 원래 폴더를 다시 알리고, 폴더를 정하지 않은 조회는 원래 폴더에서 돈다.
+        state.handle_notification("thread/settings/updated", &json!({ "threadId": "thread", "threadSettings": { "cwd": repo } }));
+        state.handle_notification("item/completed", &ran("2", &repo));
+        assert_eq!(badge(&state), task);
 
-        state.handle_notification("thread/settings/updated", &moved(worktree.to_str().unwrap()));
-        state.set_thread("next".to_owned(), "cwd".to_owned(), "gpt-5.6-sol", Some("high"));
-        assert_eq!(state.branch_cwd, None, "a new conversation starts in its own folder");
+        state.attach_thread("next".to_owned(), repo.to_string_lossy().into(), "gpt-5.6-sol", Some("high"));
+        assert_eq!(badge(&state), main, "a new conversation starts in its own folder");
+        let history = [ran("1", &worktree), ran("2", &repo)].map(|params| params["item"].clone());
+        state.load_history(&json!({ "turns": [{ "id": "t", "items": history }] }), None);
+        assert_eq!(badge(&state), task, "a resumed conversation shows where it last worked");
+
+        state.follow_branch(Some(worktree.to_string_lossy().into()));
         fs::remove_dir_all(&worktree).unwrap();
+        assert_eq!(state.current_branch(), Some(main), "a removed worktree gives the badge back");
+        fs::remove_dir_all(&repo).unwrap();
     }
 
     #[test]

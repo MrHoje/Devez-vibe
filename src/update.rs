@@ -23,16 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Claude `/effort` 선택 창에서 ultracode 표시를 마우스로 클릭해도 켜고 끌 수 있습니다.",
-    "HTML이나 Markdown 문서를 만드는 동안에는 크롬 창을 띄우지 않고 뒤에서 확인하고, 확인을 모두 마친 완성본만 보여 줍니다.",
-    "크롬 작업 창이 최소화되거나 다른 탭 뒤에 있을 때 화면 캡처가 3분씩 멈추던 문제를 고쳤습니다.",
+    "에이전트가 워크트리를 만들거나 옮겨 가면 모든 provider에서 컴포저 위 브랜치가 그 워크트리로 바뀌고, 대화를 다시 열어도 유지됩니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Clicking the ultracode label in Claude's `/effort` picker now turns it on and off.",
-    "HTML and Markdown documents are now checked in the background while they are being made, without opening a Chrome window, and only the finished version is shown once every check has passed.",
-    "Fixed screenshots hanging for three minutes when the Chrome work window was minimized or the tab was behind another one.",
+    "The branch above the composer now follows the agent into a worktree it creates or moves to, on every provider, and stays there when you reopen the conversation.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
