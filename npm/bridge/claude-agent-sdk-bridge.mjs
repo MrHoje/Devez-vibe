@@ -3634,13 +3634,8 @@ function applyTaskUpdate(tasks, input, turnId, onIntermediate, at) {
       onIntermediate?.();
     }
 
-    for (let index = 0; index < entries.length; index++) {
-      const other = entries[index];
-      if (other === task || other.status !== "in_progress") continue;
-      markTaskStatus(other, index < targetIndex ? "completed" : "pending", at);
-      other.turnId = turnId;
-      onIntermediate?.();
-    }
+    // 뒤에서 진행 중인 단계는 건드리지 않는다. Claude는 앞 단계를 늦게 완료하거나 다시
+    // 시작한 뒤 뒤 단계의 시작을 다시 알리지 않아, 대기로 돌리면 진행 표시가 사라진다.
 
     if (status === "completed" && task.status !== "in_progress" && task.status !== "completed") {
       markTaskStatus(task, "in_progress", at);
@@ -8354,6 +8349,25 @@ async function runSelfTest() {
     "completed,completed,completed",
   ].join("|")) {
     throw new Error(`Claude skipped task transition self-test failed: ${transitions.join("|")}`);
+  }
+  // 앞 단계를 늦게 완료하거나 다시 시작해도 뒤에서 진행 중인 단계와 잰 시간은 그대로 남는다.
+  const lateTasks = new Map(["1", "2", "3"].map((id) => [id, { id, subject: `${id}. 작업`, status: "pending" }]));
+  const lateStates = [
+    ["1", "in_progress"], ["2", "in_progress"], ["1", "completed"],
+    ["1", "in_progress"], ["1", "completed"], ["2", "completed"],
+  ].map(([taskId, status], index) => {
+    applyTaskUpdate(lateTasks, { taskId, status }, "turn", undefined, index * 1000);
+    return [...lateTasks.values()].map((task) => task.status).join(",");
+  });
+  if (lateStates.join("|") !== [
+    "in_progress,pending,pending",
+    "completed,in_progress,pending",
+    "completed,in_progress,pending",
+    "in_progress,in_progress,pending",
+    "completed,in_progress,pending",
+    "completed,completed,pending",
+  ].join("|") || lateTasks.get("2").elapsedMs !== 4000) {
+    throw new Error(`Claude late predecessor self-test failed: ${lateStates.join("|")} ${lateTasks.get("2").elapsedMs}`);
   }
   // A follow-up step appended after the build, done first, then the build opens.
   const reopenedTasks = new Map([

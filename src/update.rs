@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "한국어로 대화할 때 Claude 진행 문구에 영어 설명이 섞여 나오던 문제를 고쳤습니다.",
+    "앞 단계가 늦게 완료되면 Claude의 Updated Plan에서 진행 중인 단계가 사라지고 소요 시간이 짧게 나오던 문제를 고쳤습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Claude progress messages no longer mix in stray English explanations when you chat in Korean.",
+    "Claude's Updated Plan no longer loses the step in progress or shortens its time when an earlier step is marked complete late.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
