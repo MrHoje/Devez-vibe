@@ -106,6 +106,16 @@ Codex 0.x.y 기준으로 호환성 업데이트해
 
 ## 확인 기록
 
+### 2026-12-27 Codex 0.180.0 기준 갱신, MCP 진행 문구 수정, 1.11.123
+
+- 0.179.0에서 0.180.0까지 스키마는 `account/organizationMessages/dismiss` 요청, `agentMessage.fileEnvironment`, `functionCallOutput`의 `kind`와 `isSteer`, `config/read`의 `excludeOrigins`, `experimentalFeature/list`의 `names`와 `compact`, 피드백과 게이트웨이 공지 타입 추가뿐이다. 제거된 메서드가 없고 오류 값과 요금제 목록도 같다. DevezVibe가 보내거나 해석하는 항목은 없다.
+- **MCP 진행 문구:** #68972부터 결과를 나중에 주는 MCP 작업(2026-07-28 규격의 Tasks 확장)의 상태를 `item/mcpToolCall/progress`로 보낸다. 스키마에는 전부터 있었지만 실제로 오는 것은 이 버전이 처음이고, 조각이 아니라 매번 전체 문구다. 1.11.122까지는 문구를 이어 붙여 `}QueuedScanning 5 of 20 partitionsScanning 10…`처럼 보였다. 인자 아래의 상태 줄만 바꿔 쓰고, 완료 알림 없이 끝난 호출에서는 지우도록 고쳤다(`clear_mcp_status`). 인자를 남기는 이유는 같은 도구를 동시에 부를 때 문구가 같은 두 줄을 중복으로 거르기 때문이다. DevezVibe는 `mcp_2026_07_28`을 켜므로 이 확장을 지원하는 서버를 쓰면 바로 해당한다.
+- **승인 검토 기본값:** #68884부터 검토자를 정하지 않은 `workspace-write` 대화는 자동 검토(`auto_review`)로 시작한다. 실제 `thread/start` 응답은 `:workspace`만 `auto_review`이고, 전체 접근(`never`)과 읽기 전용은 `user`다. DevezVibe에서는 조직 정책이 전체 접근을 막아 `:workspace`로 낮아진 대화만 해당하며, 승인 카드 대신 Codex가 판단한다. 아래 「권한의 단계적 전환」에서 낮춘 모드는 Codex의 승인 정책을 상속하기로 했으므로 코드는 바꾸지 않았다. `item/autoApprovalReview/*` 알림은 표시하지 않는다. `approvals_reviewer = "user"`를 설정한 PC는 이전과 같다.
+- 기능 기본값은 `incremental_exec_tools`와 `statsig_gates`가 켜짐으로 바뀌었다. 뒤의 것은 원격 기능 스위치라, 같은 버전에서 동작이 다르면 `codex features list`로 비교한다. `-c` 허용 목록에서 빠진 키는 `incremental_tools_legacy_gcp`뿐이고, DevezVibe가 넘기는 6개 키로 초기화가 정상이었다.
+- 실제 모델 목록은 9개, 기본 `gpt-6.3-astra`로 이전과 같다. 공식 요금표와 대조하다 할인이 끝난 `gpt-5.6-sol` 단가를 찾아 고쳤다([단가 문서](토큰사용량-단가-갱신.md)).
+- `thread/prediction/request`는 여전히 `-32601 not implemented yet`이고 `thread/sample` 스키마도 같아 제안 방식은 그대로 둔다.
+- 검증: Rust 전체 1,901개 통과와 42개 기본 제외, 실제 `live_codex_steer_cuts_the_answer_in_order`와 `live_codex_question_astra` 통과. 진행 문구는 로컬 모의 모델과 MCP 서버를 실제 0.180.0에 붙여, 1.11.122와 수정본의 실제 화면과 중단 뒤 화면을 비교했다. 외부의 실제 Tasks 지원 서버와 정책으로 낮아진 계정은 확인하지 않았다.
+
 ### 2026-12-22 Codex 0.179.0 재확인, 코드 변경 없음
 
 - npm 최신 정식과 설치본 모두 0.179.0이라 2026-12-19 기준과 같다. 알파는 0.180.0-alpha.19까지 나왔지만 정식이 아니어서 반영하지 않았다. 스키마와 모델 목록은 다시 조회하지 않았다.

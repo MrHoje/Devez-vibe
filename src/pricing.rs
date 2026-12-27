@@ -116,7 +116,6 @@ const PRICES: &[(&str, f64, f64)] = &[
     ("gpt-6.1-terra", 1.0, 5.0),
     ("gpt-6-sol", 2.0, 10.0),
     ("gpt-6-luna", 0.1, 0.5),
-    ("gpt-5.6-sol", 4.0, 20.0),
     ("gpt-5.6-terra", 2.0, 12.0),
     ("gpt-5.6-luna", 0.2, 1.2),
     ("gpt-5.6", 5.0, 30.0),
@@ -290,7 +289,7 @@ mod tests {
         assert_eq!(estimate_usd("gpt-6-sol", totals), Some(12.0));
         assert_eq!(estimate_usd("gpt-6-luna", totals), Some(0.6));
         assert_eq!(estimate_usd("gpt-5.6-terra", totals), Some(14.0));
-        assert_eq!(estimate_usd("gpt-5.6-sol", totals), Some(24.0));
+        assert_eq!(estimate_usd("gpt-5.6-sol", totals), Some(35.0));
         assert_eq!(estimate_usd("gpt-5.6", totals), Some(35.0));
         assert_eq!(estimate_usd("gpt-5.3-codex", totals), Some(15.75));
         assert_eq!(estimate_usd("claude-opus-5-6", totals), Some(24.0));
@@ -315,8 +314,8 @@ mod tests {
             output: 0,
         };
 
-        // gpt-5.6-sol input is $4/M: write ×1.25 = 5.00, read ×0.1 = 0.40.
-        assert!((estimate_usd("gpt-5.6-sol", totals).unwrap() - 5.40).abs() < 1e-9);
+        // gpt-5.6-sol input is $5/M: write ×1.25 = 6.25, read ×0.1 = 0.50.
+        assert!((estimate_usd("gpt-5.6-sol", totals).unwrap() - 6.75).abs() < 1e-9);
         // GPT-6.1 Terra: $1.25/M cache writes and $0.05/M cache reads.
         assert!((estimate_usd("gpt-6.1-terra", totals).unwrap() - 1.30).abs() < 1e-9);
     }
@@ -347,7 +346,7 @@ mod tests {
             },
         );
 
-        // 1M input on sol ($4) + the 1M delta on terra ($2).
-        assert_eq!(ledger.estimate_usd(), Some(6.0));
+        // 1M input on sol ($5) + the 1M delta on terra ($2).
+        assert_eq!(ledger.estimate_usd(), Some(7.0));
     }
 }

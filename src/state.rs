@@ -12284,7 +12284,10 @@ impl AppState {
                     && let Some(message) = params.get("message").and_then(Value::as_str)
                 {
                     let active = self.ensure_active(item_id, BlockKind::Tool, "MCP");
-                    append_capped(&mut active.block.body, message);
+                    // Codex 0.180 sends the task's latest status, not a delta.
+                    clear_mcp_status(&mut active.block.body);
+                    active.block.body.push_str("\n\n");
+                    active.block.body.push_str(message);
                     active.revision = active.revision.wrapping_add(1);
                 }
             }
@@ -19798,7 +19801,12 @@ impl AppState {
             self.commit_turn_shell_results(results, &anchor);
         }
         for id in std::mem::take(&mut self.active_order) {
-            if let Some(item) = self.active.remove(&id) {
+            if let Some(mut item) = self.active.remove(&id) {
+                if item.block.title.starts_with("MCP ·") {
+                    // An interrupted call never completes, and its last status
+                    // ("Waiting for input") would read as still going on.
+                    clear_mcp_status(&mut item.block.body);
+                }
                 if matches!(item.block.kind, BlockKind::Assistant) {
                     self.turn_response_started |= !item.block.body.is_empty();
                     if self.commit_peer_response(&item.block) {
@@ -21812,6 +21820,14 @@ fn append_capped(target: &mut String, delta: &str) {
             .find(|index| *index >= keep_from)
             .unwrap_or(keep_from);
         target.replace_range(..boundary, "…\n");
+    }
+}
+
+/// Drops the status line of a running MCP call. The arguments above it are
+/// pretty-printed JSON, which never holds a blank line, so the first one is ours.
+fn clear_mcp_status(body: &mut String) {
+    if let Some(start) = body.find("\n\n") {
+        body.truncate(start);
     }
 }
 
@@ -26192,6 +26208,42 @@ mod tests {
         let committed = state.drain_committed();
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].body, "clean");
+    }
+
+    /// Codex 0.180은 오래 걸리는 MCP 작업의 상태를 최신 문구로 다시 보낸다. 이어 붙이면
+    /// `{}QueuedScanning…`처럼 보이고, 중단된 호출에는 끝난 상태가 진행 중처럼 남는다.
+    #[test]
+    fn an_mcp_status_replaces_the_last_one_and_ends_with_the_turn() {
+        let mut state = test_state();
+        state.show_welcome = false;
+        state.shell_display_mode = ShellDisplayMode::Collapse;
+        let call = |id: &str, query: &str| json!({
+            "id": id, "type": "mcpToolCall", "server": "warehouse", "tool": "query",
+            "arguments": { "query": query, "note": "one\n\ntwo" }
+        });
+        state.start_item(&call("done", "a"));
+        state.start_item(&call("cut", "b"));
+        let arguments = state.active["cut"].block.body.clone();
+        for message in ["Queued", "Scanning 12 of 30\n\npartitions"] {
+            for id in ["done", "cut"] {
+                state.handle_notification(
+                    "item/mcpToolCall/progress",
+                    &json!({ "threadId": "thread", "turnId": "turn", "itemId": id, "message": message }),
+                );
+            }
+        }
+        assert_eq!(state.active["cut"].block.body, format!("{arguments}\n\nScanning 12 of 30\n\npartitions"));
+        // 같은 상태여도 인자가 다르면 두 줄 모두 보인다.
+        assert_eq!(state.view().live_blocks.len(), 2);
+
+        let mut done = call("done", "a");
+        done["result"] = json!({ "content": [{ "type": "text", "text": "42" }] });
+        state.complete_item(&done);
+        state.flush_orphaned_active();
+        let committed = state.drain_committed();
+        assert_eq!(committed.len(), 2);
+        assert!(committed[0].body.contains("42") && !committed[0].body.contains("Scanning"));
+        assert_eq!(committed[1].body, arguments);
     }
 
     #[test]
@@ -41577,9 +41629,9 @@ mod tests {
             }),
         );
 
-        // gpt-5.6-sol at $4/$20 per million: 30k fresh input (0.12) + 40k cache
-        // write ×1.25 (0.20) + 500k cache read ×0.1 (0.20) + 10k output (0.20).
-        assert_eq!(state.composer_mode().cost.as_deref(), Some("$0.72"));
+        // gpt-5.6-sol at $5/$30 per million: 30k fresh input (0.15) + 40k cache
+        // write ×1.25 (0.25) + 500k cache read ×0.1 (0.25) + 10k output (0.30).
+        assert_eq!(state.composer_mode().cost.as_deref(), Some("$0.95"));
         assert_eq!(state.token_totals.input_new, 30_000);
     }
 
@@ -41608,8 +41660,8 @@ mod tests {
             }),
         );
 
-        // 1M input on sol ($4) + the 1M delta on terra ($2).
-        assert_eq!(state.composer_mode().cost.as_deref(), Some("$6.00"));
+        // 1M input on sol ($5) + the 1M delta on terra ($2).
+        assert_eq!(state.composer_mode().cost.as_deref(), Some("$7.00"));
     }
 
     #[test]

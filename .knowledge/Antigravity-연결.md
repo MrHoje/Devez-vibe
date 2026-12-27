@@ -1,6 +1,6 @@
 # Antigravity 연결
 
-Google Antigravity를 구독 로그인으로 쓰는 네 번째 provider다. 수정하지 않은 `agy` CLI를 `agy acp`로 띄우고 OpenCode와 같은 ACP 클라이언트(`src/open_code.rs`의 `AcpAgent`)로 통신한다. 아래 확인 결과는 2026-12-23, `agy` 1.6.3 기준이다.
+Google Antigravity를 구독 로그인으로 쓰는 네 번째 provider다. 수정하지 않은 `agy` CLI를 `agy acp`로 띄우고 OpenCode와 같은 ACP 클라이언트(`src/open_code.rs`의 `AcpAgent`)로 통신한다. 아래 확인 결과는 2026-12-23, `agy` 1.6.3 기준이며 2026-12-27에 1.6.4로 다시 확인했다.
 
 ## 왜 SDK가 아니라 CLI인가
 
@@ -32,7 +32,7 @@ Google Antigravity를 구독 로그인으로 쓰는 네 번째 provider다. 수�
 |---|---|
 | `update_steps` (`rawInput.steps`의 `title`·`status`) | Updated Plan. 도구 행은 숨긴다. OpenCode의 `todowrite`도 같다 |
 | `ask_question` | 질문 창. 도구 행은 숨긴다 |
-| `invoke_subagent` (`TypeName`·`Role`) | 하위 에이전트 행. 띄우자마자 완료로 오고 끝났다는 신호가 없어 턴이 끝날 때 거둔다 |
+| `invoke_subagent` (`TypeName`·`Role`) | 하위 에이전트 행. 띄우자마자 완료로 오고 끝났다는 신호가 없어 턴이 끝날 때 거둔다. 하위 에이전트의 승인 요청은 원래 대화의 `sessionId`로 와서 승인 창에 그대로 보인다(`toolCallId` 앞에 하위 대화 id가 붙는다) |
 | `search_web` | 웹 검색 행. OpenCode는 끝나면 제목이 `… Web Search: 검색어`로 바뀌므로 함께 인식한다 |
 | `call_mcp_tool` (`ServerName`·`ToolName`·`Arguments`) | MCP 행. 결과 본문은 `agy`가 보내지 않는다 |
 | `read_file` 중 `antigravity-cli/mcp/` 아래 | 숨긴다. MCP 도구를 부르기 전에 도구 설명을 읽는 내부 동작이다 |
@@ -72,4 +72,13 @@ Google Antigravity를 구독 로그인으로 쓰는 네 번째 provider다. 수�
 
 `cargo test live_antigravity -- --ignored --nocapture`가 가장 저렴한 조합으로 승인 거절·허용, 재개 뒤 문맥 유지를 실제로 확인한다. 질문 세 번만큼 한도를 쓴다.
 
-무료 요금제의 한도는 작다. 2026-12-23에 짧은 호출을 수십 번 하자 `Individual quota reached … Resets in 163h` 오류가 났고, 몇 분 뒤 짧은 질문에는 다시 답했다. 화면만 확인할 때는 앱과 `agy` 사이의 원본을 한 번 기록해 두고 재생하면 한도를 쓰지 않는다.
+무료 요금제의 한도는 작다. 2026-12-23에 짧은 호출을 수십 번 하자 `Individual quota reached … Resets in 163h` 오류가 났고, 몇 분 뒤 짧은 질문에는 다시 답했다. 화면만 확인할 때는 앱과 `agy` 사이의 원본을 한 번 기록해 두고 재생하면 한도를 쓰지 않는다. 남은 주간 한도는 `agy usage`로 모델 호출 없이 본다.
+
+## 버전별 확인
+
+### 2026-12-27 `agy` 1.6.4, 코드 변경 없음
+
+- 변경 이력은 `agy changelog`, 최신 여부는 `agy update`로 확인한다. 1.6.4가 최신 정식이다.
+- 변경 이력에서 `agy acp`와 겹치는 것은 네 가지다. `session/list`가 1.6.4부터 만든 `-p` 실행 기록을 빼서 `/resume` 목록에 섞이지 않는다. 권한 확인 뒤 `ask_question`이 멈추던 문제가 고쳐졌다. 하위 에이전트 중첩 한도가 10에서 5로 줄었다. MCP 도구 인자에 끼어들던 `toolSummary`가 빠졌다.
+- 모델 두 가지와 `thought_level` 기본값 `high`, 명령 출력 머리말, 호출마다 작업 폴더에서 새로 시작하는 셸은 이전과 같다. 기본 하위 에이전트(`self`)에는 `ask_question`이 없어 하위 에이전트가 직접 묻는 경우는 확인하지 못했다.
+- 검증: 실제 `live_antigravity_asks_before_writing_and_resumes` 통과. 이 시험과 원본 통신 확인 세 턴을 마친 뒤 주간 한도는 82% 남았다.

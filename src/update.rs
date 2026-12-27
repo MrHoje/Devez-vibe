@@ -23,12 +23,14 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Builder의 긴 답변은 선택이나 승인을 묻는 경우에도 끝에 `Point`를 붙여, 위의 글을 다 읽지 않아도 요점을 알 수 있습니다.",
+    "최신 Claude Code 2.1.358을 적용하고 Codex 0.180.0, Antigravity 1.6.4 호환을 확인했습니다.",
+    "오래 걸리는 MCP 작업에서 Codex 진행 문구가 계속 이어 붙던 문제를 고쳐, 최신 상태 한 줄만 보여 줍니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Long Builder answers now end with a `Point` line even when they ask for a choice or approval, so you get the gist without reading everything above.",
+    "Updated to the latest Claude Code 2.1.358 and confirmed compatibility with Codex 0.180.0 and Antigravity 1.6.4.",
+    "During long-running MCP tasks, Codex status messages no longer pile up one after another; only the latest status is shown.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

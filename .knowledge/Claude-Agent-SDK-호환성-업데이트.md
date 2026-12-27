@@ -133,7 +133,7 @@ TUI를 띄우지 않고 실제 에이전트 동작을 확인할 때는 브리지
 | Codex 0.180.0 | `commandExecution.cwd`. 첫 이동은 `$wt = …; Set-Location $wt`처럼 명령 안에서만 하기도 한다. `thread/settings/updated`는 추론 수준만 바꿔도 원래 폴더를 다시 알리므로 이동 신호로 쓰면 표시가 풀린다. |
 | Claude Code 2.1.358 | 셸 결과에 폴더가 없어 브리지가 `PostToolUse` 훅의 `cwd`를 완료 항목에 붙인다. `CwdChanged` 훅은 SDK 콜백으로 오지 않았다. 프로젝트 밖에 다녀온 셸은 CLI가 원래 폴더로 되돌리고 `stderr`에 `Shell cwd was reset to`를 남기는데, 이는 돌아온 것으로 보지 않는다(`cwdMoved`). `EnterWorktree`와 `ExitWorktree`는 `thread/folder/moved`로 보낸다. |
 | OpenCode 2.6.7 | 셸 `rawInput`의 `cwd` 또는 `workdir`. 모델이 `opencode.session.move`로 대화를 옮긴 것은 `rawOutput.metadata.toolCalls`에만 남아 `thread/folder/moved`로 바꿔 보낸다. 자체 `worktree_create`는 브랜치 없는 작업 트리를 만들어 커밋 해시로 보인다. |
-| Antigravity 1.5.21 | 셸을 이어 쓰지 않고 보통 폴더도 주지 않는다. 명령 안의 `Set-Location`과 수정한 파일 경로로 안다. |
+| Antigravity 1.6.4 | 셸을 이어 쓰지 않고 보통 폴더도 주지 않는다. 명령 안의 `Set-Location`과 수정한 파일 경로로 안다. |
 
 - 옮겨 간 근거는 작업 트리에서 실행한 명령, 그 안의 파일 수정, `cd`류나 `git worktree add`의 대상이다. 돌아온 근거는 원래 폴더의 파일 수정, 커밋이나 병합 같은 Git 변경, Claude 셸이 스스로 돌아온 경우다. 원래 폴더에서 조회나 빌드만 한 것은 근거가 아니다. 폴더를 정하지 않은 명령은 작업 트리에서 일하는 중에도 원래 폴더에서 돌아, 근거로 삼으면 턴 끝마다 표시가 풀린다.
 - 브랜치 없는 작업 트리(기준 비교용), 다른 저장소의 작업 트리, 이동 문장 밖에 나온 경로는 따라가지 않는다.
@@ -218,12 +218,22 @@ TUI를 띄우지 않고 실제 에이전트 동작을 확인할 때는 브리지
 
 - 호스트의 `/advisor` 선택은 Devez Vibe `settings.toml`의 `claude_advisor`에 별칭(`fable`, `opus`, `sonnet`)이나 빈 값(끔)으로 저장한다. 값이 없으면 브리지에 보내지 않아 Claude Code 자신의 `advisorModel` 설정이 그대로 적용된다. 백엔드는 이 값을 프롬프트마다 읽어 `session/prompt`의 `advisorModel`로 보내고, 브리지는 값이 바뀐 프롬프트에서만 `applyFlagSettings({ advisorModel })`를 부른다.
 - 시작 옵션 `settings.advisorModel`(argv `--settings`)로 넣은 값은 나중에 `applyFlagSettings({ advisorModel: null })`로 지워지지 않았다. 덮어쓰기 층에 넣은 값은 `null`, `""`, `"off"` 모두 advisor를 끈다. 그래서 브리지는 시작 옵션을 쓰지 않고 덮어쓰기 층만 쓰며, 끔은 사용자 설정의 값까지 누르도록 `""`로 보낸다. 사용자 `settings.json`에 값이 있을 때 `""`가 그 값을 누르는지는 확인하지 못했다. 인증 정보가 없는 설정 폴더로 돌린 점검에서는 어떤 값도 붙지 않아 판단할 수 없었고, 플래그 층이 사용자 설정보다 우선한다는 설명에 기대 정했다.
-- 실제로 붙는 advisor는 `getSettings().applied.advisor`(공개 타입에 없는 내부 필드)로 알 수 있고, 붙지 않으면 `null`이다. 2026-12-14 Claude Code 2.1.346 점검에서 Sonnet 5.5에 Opus, Opus 5.5에 Fable, Fable 5.2에 Fable은 붙었고, Opus에 Sonnet, Fable에 Opus는 `null`이었다. 모델 값 `opus[1m]`, `claude-opus-5`, `default`에도 Fable이 붙었다.
+- 실제로 붙는 advisor는 `getSettings().applied.advisor`(공개 타입에 없는 내부 필드)로 알 수 있고, 붙지 않으면 `null`이다. 2026-12-14 Claude Code 2.1.346 점검에서 Sonnet 5.5에 Opus, Opus 5.5에 Fable, Fable 5.2에 Fable은 붙었고, Opus에 Sonnet, Fable에 Opus는 `null`이었다. 모델 값 `opus[1m]`, `claude-opus-5`, `default`에도 Fable이 붙었다. 2026-12-27 Claude Code 2.1.358에서는 Opus 5.6에 Fable과 Opus, Sonnet 5.6과 Haiku 5.5에 셋 모두, Fable 5.2에 Fable만 붙었고, Opus에 Sonnet은 여전히 `null`이었다.
 - CLI는 붙일 수 없는 advisor를 조용히 버린다. 브리지는 모델과 advisor 조합이 바뀐 첫 프롬프트에서 한 번 `applied.advisor`를 읽고, `null`이면 `claude/advisor/unavailable`을 보낸다. 호스트는 경고만 띄우고 저장한 선택은 그대로 둔다.
 - 점검할 때는 `prompt`에 끝나지 않는 async generator를 넣어 `query()`를 띄우고 `getSettings()`의 `applied`만 읽는다. 프롬프트를 보내지 않으므로 토큰을 쓰지 않는다.
 - CLI 내부 문자열 기준으로 advisor는 공개 별칭(opus, sonnet, fable)이나 순위가 있는 모델만 받고, 순위가 없는 모델 id는 `CLAUDE_CODE_ENABLE_EXPERIMENTAL_ADVISOR_TOOL=1`이 필요하다. `CLAUDE_CODE_DISABLE_ADVISOR_TOOL`로 끌 수 있다. 순정 CLI의 `/advisor`는 대화 도중 advisor 모델을 바꾸면 `/clear`나 `/compact` 전까지 이미 선언한 도구를 유지하고, 켜고 끄기는 바로 반영한다고 안내한다.
 
 ## 확인 기록
+
+### 2026-12-27 SDK 0.3.358(Claude Code 2.1.358) 상향, 브리지 코드 변경 없음, 1.11.123
+
+- 0.3.354에서 0.3.358까지 `sdk.d.ts`, `sdk-tools.d.ts`를 비롯한 타입 정의 6개가 모두 같다. 변경 이력도 2.1.355부터 2.1.357까지는 오류 수정이라고만 적혀 있다. 2.1.358은 윈도우 자동 모드가 `cd out && rm -rf *`처럼 지울 대상이 풀려 쓰이지 않은 Git Bash `rm`을 묻거나 거절하지 않고 검사하게 했다. CLI 내부 판정이라 버전 상향으로 들어오며 재현하지 않았다.
+- 새 브리지로 조회한 실제 목록은 이전과 같은 14개이고, 이 계정의 기본만 Opus 5.5에서 Opus 5.6으로 바뀌었다. 예비 목록과 1M 판정은 그대로 두었다. 2026-12-27에 조회한 공식 요금표도 단가 표와 같다.
+- 타입이 같아도 실행 파일은 바뀌므로, 브리지가 기대는 설정과 알림 이름 13개(`askWhenAutoModeCannotCheck`, `queued_turn_count`, `Shell cwd was reset to` 등)가 새 실행 파일에도 같은 횟수로 있는지 대조했다.
+- 같은 이름 MCP 대체는 격리한 `CLAUDE_CONFIG_DIR`과 시험용 서버로 확인했다. 저장소 루트, 하위 폴더, 워크트리 모두 이름마다 SDK 쪽 서버 하나만 뜨고(scope `dynamic`), 끈 이름은 꺼진 채였으며, 로컬 등록은 원본 저장소 루트에서 찾았다.
+- 2026-12-22에 남겨 둔 5.6 모델의 advisor 조합을 확인해 [advisor 설정](#advisor-설정)에 적었다.
+- 설치된 `claude`도 2.1.358이라 번들과 같다.
+- 검증: 브리지 자체 검사, Rust 전체 1,901개 통과와 42개 기본 제외, 실제 `live_claude_auto_permission_mode`와 `live_claude_released_session_restores_saved_turn` 통과.
 
 ### 2026-12-22 SDK 0.3.354(Claude Code 2.1.354) 상향, Opus 5.6과 Sonnet 5.6 반영, 1.11.96
 
