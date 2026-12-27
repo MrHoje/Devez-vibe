@@ -452,6 +452,8 @@ pub struct SuggestionView {
 
 pub struct StatusLineView {
     pub auto_wrap: bool,
+    /// 휴대폰용 고정 표시. 모델과 추론을 빈칸으로만 잇고 오른쪽 끝의 패널 단추를 뺀다.
+    pub phone: bool,
     /// The agent role, painted left of the model so the role reads first.
     pub agent: AgentMode,
     /// A local `!` command replaces the role label while it is being composed.
@@ -10584,6 +10586,7 @@ fn status_line_rows(
     };
 
     let max_rows = if status.auto_wrap { max_rows } else { 1 };
+    let pair_separator = if status.phone { " " } else { STATUS_PAIR_SEPARATOR };
     let has_effort = status
         .effort
         .as_deref()
@@ -10633,7 +10636,7 @@ fn status_line_rows(
         // The effort belongs to the model beside it, so the two are joined by a
         // dot rather than parted by the bar the other readings use.
         let separator = if model_shown {
-            STATUS_PAIR_SEPARATOR
+            pair_separator
         } else {
             STATUS_SEPARATOR
         };
@@ -10643,7 +10646,7 @@ fn status_line_rows(
     if status.ultracode {
         let span = push_status_span_after(
             &mut spans,
-            STATUS_PAIR_SEPARATOR,
+            pair_separator,
             "ultracode",
             Tone::StatusEffortUltra,
         );
@@ -10651,7 +10654,7 @@ fn status_line_rows(
     }
     if status.fast {
         let separator = if model_shown || has_effort {
-            STATUS_PAIR_SEPARATOR
+            pair_separator
         } else {
             STATUS_SEPARATOR
         };
@@ -10660,7 +10663,7 @@ fn status_line_rows(
     }
     if status.api {
         let separator = if model_shown || has_effort {
-            STATUS_PAIR_SEPARATOR
+            pair_separator
         } else {
             STATUS_SEPARATOR
         };
@@ -10714,7 +10717,7 @@ fn status_line_rows(
     // Align with the activity controls above by keeping two blank terminal
     // columns to the right of the status line.
     let max_width = width.saturating_sub(3) as usize;
-    let shortcut_hint = side_panel_shortcut_hint(side_panel_open);
+    let shortcut_hint = if status.phone { "" } else { side_panel_shortcut_hint(side_panel_open) };
     let content_width = spans_width(&spans);
     let hint_width = UnicodeWidthStr::width(shortcut_hint);
     let aligned_width =
@@ -18147,6 +18150,7 @@ mod tests {
             let line = status_line_row(
                 Some(StatusLineView {
                     auto_wrap: true,
+                    phone: false,
                     agent: AgentMode::Standard,
                     shell_mode: false,
                     model: Some("GPT-5.6 Codex".to_owned()),
@@ -19796,6 +19800,7 @@ mod tests {
         let line = status_line_row(
             Some(StatusLineView {
                 auto_wrap: true,
+                phone: false,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: None,
@@ -22698,6 +22703,7 @@ mod tests {
         let row = |selected: bool, width: u16| status_line_row(
             Some(StatusLineView {
                 auto_wrap: true,
+                phone: false,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: None,
@@ -23403,6 +23409,7 @@ mod tests {
                 fallback: String::new(),
                 line: Some(StatusLineView {
                     auto_wrap: true,
+                    phone: false,
                     agent: AgentMode::Standard,
                     shell_mode: false,
                     model: None,
@@ -28287,6 +28294,7 @@ mod tests {
                 view.footer.clear();
                 view.status_line = Some(StatusLineView {
                     auto_wrap: true,
+                    phone: false,
                     agent: AgentMode::Standard,
                     shell_mode: false,
                     model: Some("GPT-6.3 Astra".to_owned()),
@@ -28361,6 +28369,7 @@ mod tests {
         let line = status_line_row(
             Some(StatusLineView {
                 auto_wrap: true,
+                phone: false,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("GPT-5.6 Codex".to_owned()),
@@ -28391,6 +28400,7 @@ mod tests {
         let line = status_line_row(
             Some(StatusLineView {
                 auto_wrap: true,
+                phone: false,
                 agent: AgentMode::Standard,
                 shell_mode: true,
                 model: Some("GPT-5.6 Sol".to_owned()),
@@ -28423,6 +28433,7 @@ mod tests {
         let line = status_line_row(
             Some(StatusLineView {
                 auto_wrap: true,
+                phone: false,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("GPT-5.6 Sol".to_owned()),
@@ -28453,6 +28464,7 @@ mod tests {
         let line = status_line_row(
             Some(StatusLineView {
                 auto_wrap: true,
+                phone: false,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("Opus 5.5".to_owned()),
@@ -28482,6 +28494,7 @@ mod tests {
         let line = status_line_row(
             Some(StatusLineView {
                 auto_wrap: true,
+                phone: false,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("GPT-5.6 Sol".to_owned()),
@@ -28512,6 +28525,7 @@ mod tests {
         let line = status_line_row(
             Some(StatusLineView {
                 auto_wrap: true,
+                phone: false,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("Opus 5.5".to_owned()),
@@ -28543,6 +28557,7 @@ mod tests {
         let line = status_line_row(
             Some(StatusLineView {
                 auto_wrap: true,
+                phone: false,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("DeepSeek V4 Flash · OpenCode Go".to_owned()),
@@ -28591,6 +28606,7 @@ mod tests {
         let line = status_line_row(
             Some(StatusLineView {
                 auto_wrap: true,
+                phone: false,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("GPT-5.6 Codex".to_owned()),
@@ -28622,6 +28638,7 @@ mod tests {
         let status = || {
             Some(StatusLineView {
                 auto_wrap: true,
+                phone: false,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("GPT-5.6 Codex".to_owned()),
@@ -28653,10 +28670,47 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_status_line_joins_model_and_effort_and_drops_the_panel_button() {
+        let status = |background_tasks: Option<&str>| {
+            Some(StatusLineView {
+                auto_wrap: true,
+                phone: true,
+                agent: AgentMode::Standard,
+                shell_mode: false,
+                model: Some("Opus 5.6".to_owned()),
+                effort: Some("max".to_owned()),
+                fast: false,
+                api: false,
+                ultracode: false,
+                context: Some("ctx 200k/1000k (20%)".to_owned()),
+                five_hour_percent: None,
+                five_hour_remaining: None,
+                weekly_percent: None,
+                notice: None,
+                update_notice: None,
+                background_tasks: background_tasks.map(str::to_owned),
+                background_tasks_selected: false,
+            })
+        };
+
+        let line = status_line_row(status(None), "", 120, false);
+        assert_eq!(painted(&line), " Builder | Opus 5.6 max | ctx 200k/1000k (20%)");
+        assert_eq!(pick_on(&line, "Builder"), Some(Pick::AgentMode));
+        assert_eq!(pick_on(&line, "Opus 5.6"), Some(Pick::Model));
+        assert_eq!(pick_on(&line, "max"), Some(Pick::EffortSetting));
+
+        // 백그라운드 명령은 이 줄에서만 보이고 열 수 있어 휴대폰에도 남긴다.
+        let tasks = status_line_row(status(Some("2 shells")), "", 69, false);
+        assert_eq!(painted(&tasks), " Builder | Opus 5.6 max | ctx 200k/1000k (20%) | 2 shells");
+        assert_eq!(pick_on(&tasks, "2 shells"), Some(Pick::BackgroundTasks));
+    }
+
+    #[test]
     fn status_line_places_the_five_hour_countdown_before_its_percent() {
         let line = status_line_row(
             Some(StatusLineView {
                 auto_wrap: true,
+                phone: false,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: None,
@@ -28686,6 +28740,7 @@ mod tests {
         let line = status_line_row(
             Some(StatusLineView {
                 auto_wrap: true,
+                phone: false,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("GPT-5.6 Sol".to_owned()),
@@ -28719,6 +28774,7 @@ mod tests {
         let line = status_line_row(
             Some(StatusLineView {
                 auto_wrap: true,
+                phone: false,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("GPT-5.6 Sol".to_owned()),
@@ -28771,6 +28827,7 @@ mod tests {
         let line = status_line_row(
             Some(StatusLineView {
                 auto_wrap: true,
+                phone: false,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: None,
@@ -31810,6 +31867,7 @@ mod tests {
         let line = status_line_row(
             Some(StatusLineView {
                 auto_wrap: true,
+                phone: false,
                 agent: AgentMode::Standard,
                 shell_mode: false,
                 model: Some("GPT-5.6 Sol".to_owned()),

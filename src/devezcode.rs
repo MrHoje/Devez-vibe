@@ -66,6 +66,8 @@ struct Reporter {
     activity: Activity,
     waiting: bool,
     chat: Chat,
+    /// 마지막으로 확인한 터미널 크기와, 그 크기가 휴대폰 화면인지.
+    phone: ((u16, u16), bool),
 }
 
 /// 화면에 넘긴 블록은 상태에 남지 않으므로 휴대폰 대화 보기용으로 여기 모은다.
@@ -153,6 +155,7 @@ pub fn init() {
         activity: Activity::Idle,
         waiting: false,
         chat: Chat::default(),
+        phone: Default::default(),
     };
     // A previous run that was killed mid-turn leaves `running` behind, and the
     // spinner would spin from the first frame of this one.
@@ -175,6 +178,13 @@ pub fn scroll_rows_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         env::var_os("DEVEZCODE_SCROLL_ROWS").is_some_and(|value| value == "1") && room_id().is_some()
     })
+}
+
+/// 지금 터미널 크기가 DevezCode 휴대폰 화면인지. DevezCode는 휴대폰 크기로 바꾸기 직전에 `phone/<room>.txt`에
+/// 칸 수를 적고, PC 크기로 되돌리기 직전에 지운다.
+pub fn phone_view(size: (u16, u16)) -> bool {
+    let mut slot = REPORTER.lock().unwrap_or_else(PoisonError::into_inner);
+    slot.as_mut().is_some_and(|reporter| reporter.phone_view(size))
 }
 
 /// Returns the DevezCode room this process belongs to, when launched by the host.
@@ -458,6 +468,16 @@ impl Reporter {
         self.chat.offers_preparation = offers_preparation;
         self.chat.settings = settings;
         self.flush_chat(settled);
+    }
+
+    /// 프레임마다 부르므로 크기가 바뀐 때에만 파일을 읽는다. 앱이 갑자기 꺼져 파일이 남아도 칸 수가 다른 화면은
+    /// 휴대폰으로 보지 않는다.
+    fn phone_view(&mut self, size: (u16, u16)) -> bool {
+        if self.phone.0 != size {
+            let columns = fs::read_to_string(self.base.join("phone").join(format!("{}.txt", self.room)));
+            self.phone = (size, columns.is_ok_and(|columns| columns.trim() == size.0.to_string()));
+        }
+        self.phone.1
     }
 
     fn command_pending(&self) -> bool {
@@ -799,6 +819,7 @@ mod tests {
             activity: Activity::Idle,
             waiting: false,
             chat: Chat::default(),
+            phone: Default::default(),
         };
         let mut state = AppState::new(String::new(), "cwd".into(), "account".into(),
             Vec::new(), "gpt-6-astra", None);
@@ -845,6 +866,7 @@ mod tests {
                     activity: Activity::Idle,
                     waiting: false,
                     chat: Chat::default(),
+                    phone: Default::default(),
                 };
                 assert!(reporter.write("busy", IDLE));
                 assert!(reporter.write("waiting", READY));
@@ -991,6 +1013,7 @@ mod tests {
             activity: Activity::Idle,
             waiting: false,
             chat: Chat::default(),
+            phone: Default::default(),
         };
         assert_eq!(reporter.take_command(), None);
         assert!(!reporter.command_pending());
@@ -1045,6 +1068,33 @@ mod tests {
         assert!(reporter.command_pending());
         assert_eq!(reporter.take_command().as_deref(), Some("/provider codex"));
         assert_eq!(reporter.take_command(), None);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// 휴대폰 표시는 적힌 칸 수와 터미널 칸 수가 같을 때만 통하고, 크기가 바뀔 때 다시 읽는다.
+    #[test]
+    fn phone_view_follows_the_columns_the_host_wrote() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base = env::temp_dir().join(format!("devezvibe-phone-{}-{nonce}", process::id()));
+        let mut reporter = Reporter {
+            base: base.clone(),
+            room: "phone-test".into(),
+            owner_token: "root".into(),
+            session: String::new(),
+            activity: Activity::Idle,
+            waiting: false,
+            chat: Chat::default(),
+            phone: Default::default(),
+        };
+        assert!(!reporter.phone_view((120, 40)));
+        let marker = base.join("phone").join("phone-test.txt");
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, "69").unwrap();
+        assert!(reporter.phone_view((69, 52)));
+        assert!(reporter.phone_view((69, 30)), "줄 수만 바뀌어도 휴대폰 화면이다");
+        assert!(!reporter.phone_view((120, 40)), "표시가 남아도 PC 크기면 PC 화면이다");
+        fs::remove_file(&marker).unwrap();
+        assert!(!reporter.phone_view((69, 52)));
         fs::remove_dir_all(base).unwrap();
     }
 
@@ -1198,6 +1248,7 @@ mod tests {
             activity: Activity::Idle,
             waiting: false,
             chat: Chat::default(),
+            phone: Default::default(),
         };
         // A directory at each destination makes the atomic rename fail.
         for kind in ["sessions", "busy", "waiting"] {
@@ -1253,6 +1304,7 @@ mod tests {
             activity: Activity::Idle,
             waiting: false,
             chat: Chat::default(),
+            phone: Default::default(),
         };
         assert!(reporter.write("busy", IDLE));
         let path = base.join("busy").join(format!("{room}.txt"));

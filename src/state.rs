@@ -294,6 +294,9 @@ impl Default for StatusLineSettings {
 }
 
 impl StatusLineSettings {
+    /// 휴대폰은 좁아 5시간과 주간 사용량을 빼고 모델, 추론, 컨텍스트만 보인다.
+    const PHONE: Self = Self([true, true, true, false, false, true]);
+
     const fn enabled(self, field: StatusLineField) -> bool {
         self.0[field.index()]
     }
@@ -4544,6 +4547,8 @@ pub struct AppState {
     /// 다음 입력 앞에 붙일 인용문. 멘션 찾기가 끝난 뒤에 붙어야 해서 여기서 기다린다.
     staged_diff_reference: Option<String>,
     status_line_settings: StatusLineSettings,
+    /// 지금 화면을 휴대폰에서 보고 있다. 상태 줄이 `/statusline` 설정 대신 고정 항목을 쓴다.
+    phone_view: bool,
     /// Which runtimes this machine may connect to. Both start off — a fresh
     /// install picks in `/provider` — and nothing dials a runtime that is off.
     claude_provider_enabled: bool,
@@ -4862,6 +4867,7 @@ impl AppState {
             side_panel_diff_at: None,
             side_panel_diff_busy: false,
             status_line_settings: read_status_line_settings(),
+            phone_view: false,
             claude_provider_enabled: claude_provider_enabled(),
             codex_provider_enabled: codex_provider_enabled(),
             opencode_provider_connected: initial_opencode_provider_connected(),
@@ -17098,11 +17104,25 @@ impl AppState {
         self.response_collapse = None;
     }
 
+    pub fn set_phone_view(&mut self, phone: bool) {
+        self.phone_view = phone;
+    }
+
+    fn status_line_fields(&self) -> StatusLineSettings {
+        if self.phone_view {
+            StatusLineSettings::PHONE
+        } else {
+            self.status_line_settings
+        }
+    }
+
     fn status_line(&self) -> StatusLineView {
+        let fields = self.status_line_fields();
         let context = self.context_window.and_then(|window| {
             (window > 0).then(|| {
                 format!(
-                    "ctx: {}/{} ({}%)",
+                    "ctx{} {}/{} ({}%)",
+                    if self.phone_view { "" } else { ":" },
                     context_token_label(self.context_tokens),
                     context_token_label(window),
                     // A prompt cannot really outgrow its window, but a stale
@@ -17112,44 +17132,39 @@ impl AppState {
             })
         });
         StatusLineView {
-            auto_wrap: self.status_line_settings.enabled(StatusLineField::AutoWrap),
+            auto_wrap: fields.enabled(StatusLineField::AutoWrap),
+            phone: self.phone_view,
             agent: self.agent_mode,
             shell_mode: self.shell_mode,
-            model: self
-                .status_line_settings
+            model: fields
                 .enabled(StatusLineField::Model)
                 .then(|| self.selected_model_display_name().to_owned()),
-            effort: (self.status_line_settings.enabled(StatusLineField::Effort)
+            effort: (fields.enabled(StatusLineField::Effort)
                 && self
                     .selected_model()
                     .is_some_and(|model| !model.efforts.is_empty()))
             .then(|| self.selected_effort.clone()),
-            ultracode: self.status_line_settings.enabled(StatusLineField::Effort)
-                && self.ultracode_active(),
-            fast: self.status_line_settings.enabled(StatusLineField::Model)
+            ultracode: fields.enabled(StatusLineField::Effort) && self.ultracode_active(),
+            fast: fields.enabled(StatusLineField::Model)
                 && self.selected_provider() == ModelProvider::Codex
                 && self.effective_fast_mode(),
-            api: self.status_line_settings.enabled(StatusLineField::Model)
+            api: fields.enabled(StatusLineField::Model)
                 && self.selected_provider() == ModelProvider::Claude
                 && self.claude_api_serving
                 && !self.claude_api_key.is_empty(),
-            context: self
-                .status_line_settings
+            context: fields
                 .enabled(StatusLineField::Context)
                 .then_some(context)
                 .flatten(),
-            five_hour_percent: self
-                .status_line_settings
+            five_hour_percent: fields
                 .enabled(StatusLineField::FiveHour)
                 .then_some(self.five_hour_percent)
                 .flatten(),
-            five_hour_remaining: self
-                .status_line_settings
+            five_hour_remaining: fields
                 .enabled(StatusLineField::FiveHour)
                 .then(|| self.five_hour_remaining.clone())
                 .flatten(),
-            weekly_percent: self
-                .status_line_settings
+            weekly_percent: fields
                 .enabled(StatusLineField::Weekly)
                 .then_some(self.weekly_percent)
                 .flatten(),
@@ -17163,7 +17178,7 @@ impl AppState {
     fn status_line_has_content(&self) -> bool {
         self.shell_mode
             || StatusLineField::ALL.into_iter().any(|field| {
-                !matches!(field, StatusLineField::AutoWrap) && self.status_line_settings.enabled(field)
+                !matches!(field, StatusLineField::AutoWrap) && self.status_line_fields().enabled(field)
             })
             || self.transient_status.is_some()
             || self.update_notice.is_some()
@@ -30982,6 +30997,46 @@ mod tests {
 
         state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(state.overlay_view().is_none());
+    }
+
+    /// 휴대폰에서는 `/statusline`에서 무엇을 끄고 켰든 모델, 추론, 컨텍스트만 보이고, PC로 돌아오면 설정을 따른다.
+    #[test]
+    fn a_phone_pins_the_status_fields_whatever_statusline_is_set_to() {
+        let models = crate::parse_models(&crate::claude::model_catalog());
+        let mut state = AppState::new(
+            "thread".to_owned(),
+            "cwd".to_owned(),
+            "account".to_owned(),
+            models,
+            "claude:opus",
+            Some("max"),
+        );
+        state.context_tokens = 200_000;
+        state.context_window = Some(1_000_000);
+        state.five_hour_percent = Some(12);
+        state.five_hour_remaining = Some("3h 33m".to_owned());
+        state.weekly_percent = Some(37);
+
+        for enabled in [false, true] {
+            state.status_line_settings = StatusLineSettings([enabled; StatusLineField::ALL.len()]);
+            state.set_phone_view(true);
+            let line = state.view().status_line.expect("휴대폰 상태 줄");
+            assert!(line.phone && line.auto_wrap);
+            assert_eq!(line.model.as_deref(), Some(state.selected_model_display_name()));
+            assert_eq!(line.effort.as_deref(), Some("max"));
+            assert_eq!(line.context.as_deref(), Some("ctx 200k/1000k (20%)"));
+            assert_eq!(line.five_hour_percent, None);
+            assert_eq!(line.five_hour_remaining, None);
+            assert_eq!(line.weekly_percent, None);
+
+            state.set_phone_view(false);
+            assert_eq!(state.status_line_has_content(), enabled);
+            let line = state.status_line();
+            assert!(!line.phone);
+            assert_eq!(line.context.is_some(), enabled);
+            assert_eq!(line.weekly_percent.is_some(), enabled);
+        }
+        assert_eq!(state.status_line().context.as_deref(), Some("ctx: 200k/1000k (20%)"));
     }
 
     #[test]

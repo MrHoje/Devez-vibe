@@ -1789,6 +1789,8 @@ fn draw_conversations(
         return draw(main, renderer);
     };
     sync_host_state(main, renderer);
+    sync_phone_view(main, renderer);
+    sync_phone_view(btw, renderer);
     let main_discarded = main.take_discarded_prompt_ids();
     let btw_discarded = btw.take_discarded_prompt_ids();
     renderer.remove_history_blocks(&main_discarded)?;
@@ -7982,9 +7984,15 @@ fn sync_host_state(state: &AppState, renderer: &mut Renderer) {
     );
 }
 
+/// 상태 줄을 지금 화면을 보는 쪽(PC 또는 휴대폰)에 맞춘다.
+fn sync_phone_view(state: &mut AppState, renderer: &Renderer) {
+    state.set_phone_view(renderer.is_rex_ios() || devezcode::phone_view(renderer.terminal_size()));
+}
+
 fn draw(state: &mut AppState, renderer: &mut Renderer) -> Result<()> {
     let draw_started = Instant::now();
     sync_host_state(state, renderer);
+    sync_phone_view(state, renderer);
     let discarded_prompt_ids = state.take_discarded_prompt_ids();
     renderer.remove_history_blocks(&discarded_prompt_ids)?;
     let committed = state.drain_committed();
