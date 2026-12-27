@@ -452,7 +452,7 @@ pub struct SuggestionView {
 
 pub struct StatusLineView {
     pub auto_wrap: bool,
-    /// 휴대폰용 고정 표시. 모델과 추론을 빈칸으로만 잇고 오른쪽 끝의 패널 단추를 뺀다.
+    /// 휴대폰용 고정 표시. 오른쪽 끝의 패널 단추를 뺀다.
     pub phone: bool,
     /// The agent role, painted left of the model so the role reads first.
     pub agent: AgentMode,
@@ -10586,7 +10586,6 @@ fn status_line_rows(
     };
 
     let max_rows = if status.auto_wrap { max_rows } else { 1 };
-    let pair_separator = if status.phone { " " } else { STATUS_PAIR_SEPARATOR };
     let has_effort = status
         .effort
         .as_deref()
@@ -10636,7 +10635,7 @@ fn status_line_rows(
         // The effort belongs to the model beside it, so the two are joined by a
         // dot rather than parted by the bar the other readings use.
         let separator = if model_shown {
-            pair_separator
+            STATUS_PAIR_SEPARATOR
         } else {
             STATUS_SEPARATOR
         };
@@ -10646,7 +10645,7 @@ fn status_line_rows(
     if status.ultracode {
         let span = push_status_span_after(
             &mut spans,
-            pair_separator,
+            STATUS_PAIR_SEPARATOR,
             "ultracode",
             Tone::StatusEffortUltra,
         );
@@ -10654,7 +10653,7 @@ fn status_line_rows(
     }
     if status.fast {
         let separator = if model_shown || has_effort {
-            pair_separator
+            STATUS_PAIR_SEPARATOR
         } else {
             STATUS_SEPARATOR
         };
@@ -10663,7 +10662,7 @@ fn status_line_rows(
     }
     if status.api {
         let separator = if model_shown || has_effort {
-            pair_separator
+            STATUS_PAIR_SEPARATOR
         } else {
             STATUS_SEPARATOR
         };
@@ -28670,7 +28669,7 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_status_line_joins_model_and_effort_and_drops_the_panel_button() {
+    fn a_phone_status_line_drops_the_panel_button() {
         let status = |background_tasks: Option<&str>| {
             Some(StatusLineView {
                 auto_wrap: true,
@@ -28694,14 +28693,14 @@ mod tests {
         };
 
         let line = status_line_row(status(None), "", 120, false);
-        assert_eq!(painted(&line), " Builder | Opus 5.6 max | ctx 200k/1000k (20%)");
+        assert_eq!(painted(&line), " Builder | Opus 5.6 · max | ctx 200k/1000k (20%)");
         assert_eq!(pick_on(&line, "Builder"), Some(Pick::AgentMode));
         assert_eq!(pick_on(&line, "Opus 5.6"), Some(Pick::Model));
         assert_eq!(pick_on(&line, "max"), Some(Pick::EffortSetting));
 
         // 백그라운드 명령은 이 줄에서만 보이고 열 수 있어 휴대폰에도 남긴다.
         let tasks = status_line_row(status(Some("2 shells")), "", 69, false);
-        assert_eq!(painted(&tasks), " Builder | Opus 5.6 max | ctx 200k/1000k (20%) | 2 shells");
+        assert_eq!(painted(&tasks), " Builder | Opus 5.6 · max | ctx 200k/1000k (20%) | 2 shells");
         assert_eq!(pick_on(&tasks, "2 shells"), Some(Pick::BackgroundTasks));
     }
 
