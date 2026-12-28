@@ -1588,11 +1588,13 @@ public static class DevezDesktop
     }
 
     // The agent's pointer, shown to the user in a click-through window above the
-    // others, so they can see where Claude acts even after moving the mouse away.
+    // others while Claude works. It stays on the real pointer, whoever moves it.
     // Screen captures leave it out (Windows 10 2004 and later), so Claude does not.
     static System.Windows.Forms.Control pointerThread;
     static System.Windows.Forms.NativeWindow pointerWindow;
     static System.Windows.Forms.Timer pointerIdle;
+    static System.Windows.Forms.Timer pointerFollow;
+    static CursorPoint pointerAt;
     static Bitmap pointerImage;
     static int pointerTip;
     static volatile bool pointerFailed;
@@ -1619,6 +1621,7 @@ public static class DevezDesktop
     static void HideNow()
     {
         pointerIdle.Stop();
+        pointerFollow.Stop();
         ShowWindow(pointerWindow.Handle, 0);
     }
 
@@ -1656,6 +1659,9 @@ public static class DevezDesktop
                 // A safety net for an input no turn end follows, such as one after the session closed.
                 pointerIdle = new System.Windows.Forms.Timer { Interval = 60000 };
                 pointerIdle.Tick += (sender, args) => OnPointerThread(HideNow);
+                // Polled, not a mouse hook: a hook would route all of the user's mouse input through here.
+                pointerFollow = new System.Windows.Forms.Timer { Interval = 10 };
+                pointerFollow.Tick += (sender, args) => OnPointerThread(FollowPointer);
                 pointerWindow = window;
                 pointerThread = dispatcher;
             }
@@ -1669,10 +1675,22 @@ public static class DevezDesktop
         ready.WaitOne();
     }
 
+    // Moves only the window: its picture stays, so this is cheap enough for every tick.
+    static void FollowPointer()
+    {
+        CursorPoint point;
+        // Unreadable while a secure desktop (UAC, lock screen) is up; the next tick tries again.
+        if (!GetCursorPos(out point) || (point.x == pointerAt.x && point.y == pointerAt.y)) return;
+        pointerAt = point;
+        SetWindowPos(pointerWindow.Handle, IntPtr.Zero, point.x - pointerTip, point.y - pointerTip, 0, 0, 0x1 | 0x4 | 0x10);
+    }
+
     static void PlacePointer(int x, int y)
     {
         pointerIdle.Stop();
         pointerIdle.Start();
+        pointerAt = new CursorPoint { x = x, y = y };
+        pointerFollow.Start();
         var position = new CursorPoint { x = x - pointerTip, y = y - pointerTip };
         var size = new WindowSize { width = pointerImage.Width, height = pointerImage.Height };
         var origin = new CursorPoint();

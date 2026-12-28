@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "사소한 오류를 수정했습니다.",
+    "Claude Computer Use의 주황 커서가 마우스를 움직여도 제자리에 남던 문제를 고쳐, 마우스를 계속 따라다니도록 했습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Minor bug fixes.",
+    "Fixed the orange Claude Computer Use pointer staying in place when the mouse moved; it now follows the mouse.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
