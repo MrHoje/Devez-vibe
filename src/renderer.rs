@@ -12803,7 +12803,7 @@ fn progress_group_body_lines(block: &Block, width: u16) -> Vec<PaintLine> {
     let mut body = Vec::new();
     let mut previous = None;
     for child in block.children() {
-        let lines = block_lines_with_mode(
+        let lines = block_group_lines(
             child,
             width,
             ShellDisplayMode::Collapse,
@@ -12818,7 +12818,7 @@ fn progress_group_body_lines(block: &Block, width: u16) -> Vec<PaintLine> {
     }
     if !chat_layout() {
         for line in &mut body {
-            if matches!(line.prefix.as_str(), "" | "  " | RESPONSE_BULLET_PREFIX) {
+            if UnicodeWidthStr::width(line.prefix.as_str()) <= UnicodeWidthStr::width(FOLD_RAIL_PREFIX) {
                 line.prefix = FOLD_RAIL_PREFIX.to_owned();
                 line.prefix_tone = FOLD_RAIL_TONE;
             }
@@ -33104,6 +33104,21 @@ mod tests {
     }
 
     #[test]
+    fn an_unfolded_web_search_line_shares_the_rail() {
+        set_chat_layout(false);
+        let group = Block::progress_group(vec![
+            Block::new(BlockKind::Assistant, "Codex", "진행"),
+            Block::new(BlockKind::Tool, "Web search · 2 searches · tokio select", ""),
+            Block::new(BlockKind::System, "Context compacted", ""),
+        ]);
+        let lines = progress_group_body_lines(&group, 80);
+        let rows = lines.iter().map(painted).collect::<Vec<_>>();
+        assert!(rows.iter().any(|row| row.starts_with("│ Web search · 2 searches")), "{rows:?}");
+        assert!(rows.iter().all(|row| row.starts_with('│')), "{rows:?}");
+        set_chat_layout(true);
+    }
+
+    #[test]
     fn hovering_a_fold_line_brightens_its_text_and_leaves_the_background() {
         theme::set_current(ThemeKind::Dark);
         let group = Block::progress_group(vec![Block::new(BlockKind::Assistant, "Codex", "진행")]);
@@ -33500,6 +33515,7 @@ mod tests {
                 let group = Block::progress_group(vec![
                     Block::new(BlockKind::Assistant, provider, "첫 진행"),
                     Block::new(BlockKind::Assistant, provider, "둘째 진행\n\n"),
+                    Block::new(BlockKind::Tool, "Web search · 2 searches · rust", ""),
                     Block::new(BlockKind::Assistant, provider, "셋째 진행\n\n"),
                     Block::new(BlockKind::Assistant, provider, "넷째 진행"),
                 ]);

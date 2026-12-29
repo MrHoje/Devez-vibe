@@ -4315,7 +4315,7 @@ pub struct AppState {
     turn_file_changes: Vec<Block>,
     turn_file_change_anchor: Option<Block>,
     /// Foldable transcript milestones in their live order: assistant messages
-    /// plus any context compaction that happened between them. Codex labels
+    /// plus any context compaction and Super Vibe web search line between them. Codex labels
     /// commentary and final output; runtimes without that label use the last
     /// message on a successful turn as the final answer.
     turn_response_blocks: Vec<Block>,
@@ -7847,10 +7847,7 @@ impl AppState {
             .unwrap_or(*assistant_indices.last().expect("assistant block"));
         let progress = self.turn_response_blocks[..final_index]
             .iter()
-            .filter(|block| {
-                is_context_compaction(block)
-                    || (matches!(block.kind, BlockKind::Assistant) && !block.body.trim().is_empty())
-            })
+            .filter(|block| !matches!(block.kind, BlockKind::Assistant) || !block.body.trim().is_empty())
             .cloned()
             .collect::<Vec<_>>();
         if progress.is_empty() {
@@ -19624,6 +19621,7 @@ impl AppState {
     fn settle_web_search_run(&mut self) {
         if let Some(run) = self.active.remove(WEB_SEARCH_RUN_ID) {
             self.active_order.retain(|id| id != WEB_SEARCH_RUN_ID);
+            self.turn_response_blocks.push(run.block.clone());
             self.committed.push(run.block);
         }
     }
@@ -26455,6 +26453,46 @@ mod tests {
                 "Web search · 1 search · tokio docs"
             ]
         );
+    }
+
+    /// Super Vibe에서 웹 검색 줄은 진행 글 사이의 제자리에 함께 접힌다. 진행 글 없이
+    /// 검색만 한 턴도 접고, 최종 답변 뒤의 검색은 남긴다.
+    #[test]
+    fn web_search_lines_fold_with_the_progress_around_them() {
+        for (before, titles) in [
+            (&["첫 진행", "둘째 진행"][..], &["", "Web search · 2 searches · tokio select", ""][..]),
+            (&[][..], &["Web search · 2 searches · tokio select"][..]),
+        ] {
+            let mut state = test_state();
+            state.show_welcome = false;
+            state.apply_vibe_mode(VibeMode::SuperVibe);
+            state.set_turn_started("turn-1".to_owned());
+            let say = |state: &mut AppState, id: &str, text: &str| {
+                let item = json!({ "id": id, "type": "agentMessage", "text": text });
+                state.start_item(&json!({ "id": id, "type": "agentMessage", "text": "" }));
+                state.complete_item(&item);
+            };
+            let search = |state: &mut AppState, id: &str, query: &str| {
+                state.complete_item(&json!({ "id": id, "type": "webSearch", "query": query }));
+            };
+            if let Some(text) = before.first() { say(&mut state, "p1", text); }
+            search(&mut state, "s1", "rust async");
+            search(&mut state, "s2", "tokio select");
+            if let Some(text) = before.get(1) { say(&mut state, "p2", text); }
+            say(&mut state, "final", "최종 답변");
+            search(&mut state, "s3", "뒤늦은 검색");
+            state.handle_notification("turn/completed", &json!({ "turn": { "status": "completed" } }));
+
+            let committed = state.drain_committed();
+            let groups = committed.iter().filter(|block| matches!(block.kind, BlockKind::ProgressGroup)).collect::<Vec<_>>();
+            assert_eq!(groups.len(), 1);
+            let children = groups[0].children();
+            assert_eq!(children.len(), titles.len());
+            for (child, title) in children.iter().zip(titles) {
+                assert!(if title.is_empty() { matches!(child.kind, BlockKind::Assistant) } else { child.title == *title }, "{}", child.title);
+            }
+            assert!(children.iter().all(|child| child.body != "최종 답변" && !child.title.contains("뒤늦은")));
+        }
     }
 
     /// 검색이 끝난 뒤에도 남아 있던 웹 검색 줄 아래로 steer 카드가 쌓여야 한다.
