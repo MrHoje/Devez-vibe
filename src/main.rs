@@ -14,6 +14,7 @@ mod doctor;
 mod devezcode;
 mod editor;
 mod git_diff;
+mod host_window;
 mod input_hub;
 mod input_log;
 mod integrations;
@@ -615,7 +616,7 @@ async fn await_with_activity<T>(
 ) -> Result<T> {
     await_deferring_input(
         request,
-        Duration::from_millis(80),
+        SHIMMER_FRAME,
         |wake| match wake {
             Wake::Tick => activity_frame(state, renderer).map(|()| None),
             // Esc here means the prompt just sent, so the cancel is recorded now and
@@ -1405,7 +1406,7 @@ async fn choose_startup_session(
                 activity_phase: 0.0,
                 waiting_for_response: false,
                 stream_fade_tail: 0,
-                activity_progress_phase: 0.0,
+                activity_effect_phase: 0.0,
                 footer: "Resume a Codex session".to_owned(),
                 status_line: None,
                 composer_notice: composer_notice.clone(),
@@ -2006,6 +2007,11 @@ async fn event_loop(
     let mut preedit_capture = PreeditCapture::new();
     let mut activity_tick = tokio::time::interval(Duration::from_millis(80));
     activity_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut shimmer_tick = tokio::time::interval(SHIMMER_FRAME);
+    shimmer_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // What an unseen terminal still owes: anything but motion, and streamed text.
+    let mut stale_unseen = false;
+    let mut unseen_paint_at: Option<Instant> = None;
     // Streamed text is revealed here rather than when a delta lands, so the pace
     // follows a clock of its own instead of the provider's arrival jitter.
     let _timer_resolution = TimerResolution::raise();
@@ -2129,6 +2135,9 @@ async fn event_loop(
             last_stream_reveal = Instant::now();
         }
         stream_tick_armed = stream_active;
+        let unseen = renderer.unseen(state.phone_view());
+        let shimmer_active = !unseen
+            && (state.smooth_motion() || btw_state.as_ref().is_some_and(AppState::smooth_motion));
         let action = tokio::select! {
             terminal_event = input_hub::next_event() => {
                 let pill = task_pill_input(
@@ -2618,7 +2627,22 @@ async fn event_loop(
                 } else {
                     None
                 };
-                queued.unwrap_or(Action::Tick(revealed))
+                // The text keeps its pace out of sight, but is painted in batches.
+                // A release is painted at once: the handoff is saved from that frame.
+                let released = main_reveal.released
+                    || btw_reveal.as_ref().is_some_and(|reveal| reveal.released);
+                let batched = unseen && revealed && !released;
+                if batched {
+                    unseen_paint_at.get_or_insert(now + UNSEEN_STREAM_PAINT);
+                }
+                queued.unwrap_or(Action::Tick(revealed && !batched))
+            }
+            _ = shimmer_tick.tick(), if shimmer_active => {
+                let paint = !resize.pending() && !preedit_capture.in_frame();
+                // The split view and the picker badge have no in-place patch.
+                let full = btw_state.is_some() || state.ultracode_badge_shimmering();
+                spinner_tick = paint && !full;
+                Action::Tick(paint && full)
             }
             _ = activity_tick.tick() => {
                 // Keep the host in step even when only the spinner is painted.
@@ -2642,6 +2666,20 @@ async fn event_loop(
                         || btw_tick.as_ref().is_some_and(|tick| tick.redraw);
                     animation_tick = !notification_redraw && btw_state.is_none() && main_tick.animation_only;
                     spinner_tick = !redraw && btw_state.is_none() && main_tick.spinner_only;
+                    if unseen && !notification_redraw {
+                        // Clocks and faded notices catch up in the first frame seen.
+                        stale_unseen |= !main_tick.only_animates()
+                            || btw_tick.as_ref().is_some_and(|tick| !tick.only_animates());
+                        redraw = false;
+                        spinner_tick = false;
+                    }
+                    if (!unseen && (std::mem::take(&mut stale_unseen) || unseen_paint_at.is_some()))
+                        || unseen_paint_at.is_some_and(|at| Instant::now() >= at)
+                    {
+                        unseen_paint_at = None;
+                        redraw = true;
+                        animation_tick = false;
+                    }
                     if renderer.poll_terminal() {
                         redraw = true;
                         animation_tick = false;
@@ -2754,7 +2792,11 @@ async fn event_loop(
         // sidecar can miss the final answer that was still in the reveal queue.
         if handoff_to_save.as_deref() != Some(state.thread_id.as_str()) {
             handoff_to_save = None;
-        } else if rex_composer_paint_at.is_none() && !notification_redraw && !state.stream_events_pending() {
+        } else if rex_composer_paint_at.is_none()
+            && unseen_paint_at.is_none()
+            && !notification_redraw
+            && !state.stream_events_pending()
+        {
             server.persist_provider_handoff(
                 &state.thread_id,
                 provider_handoff_snapshot(state, renderer),
@@ -2846,6 +2888,11 @@ const SIDE_EXIT_KEY_SETTLE: Duration = Duration::from_millis(250);
 /// the refresh rate. A tick well below one frame lets that spacing land where the
 /// pace asks for it instead of on the nearest refresh boundary.
 const STREAM_FRAME: Duration = Duration::from_millis(4);
+/// The stock Codex status line repaints its shimmer at the same pace.
+const SHIMMER_FRAME: Duration = Duration::from_millis(32);
+/// How far behind its text an unseen terminal may fall, so the host still finds
+/// recent rows in it without a paint per revealed cluster.
+const UNSEEN_STREAM_PAINT: Duration = Duration::from_secs(1);
 
 /// Windows resolves timers to the system tick — 15.6ms by default — so a 16ms
 /// request alternates between one tick and two, and the reveal it drives jitters
@@ -3326,7 +3373,7 @@ async fn run_local_shell(
     };
     // 끝나지 않는 명령이 화면과 입력을 막지 않도록 틱과 입력을 계속 처리한다.
     // Esc·Ctrl+C는 응답 진행 여부와 상관없이 셸만 멈추고, 다른 키는 셸이 끝난 뒤로 미룬다.
-    let result = await_deferring_input(run, Duration::from_millis(80), |wake| match wake {
+    let result = await_deferring_input(run, SHIMMER_FRAME, |wake| match wake {
         Wake::Tick => activity_frame(state, renderer).map(|()| None),
         // 놓기 이벤트까지 여기서 삼킨다. 미뤄 두면 셸이 끝난 뒤 Ctrl+C 종료 안내가 켜진다.
         Wake::Input(Ok(Event::Key(key))) if is_side_exit_key(&key) => {

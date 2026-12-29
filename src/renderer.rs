@@ -30,6 +30,7 @@ use crossterm::{
 use crate::{
     agent::AgentMode,
     editor::{ATTACHMENT_PLACEHOLDER, Editor},
+    host_window::Visibility,
     rex_activity::Viewer as RexViewer,
     selection::{
         CellPosition, CellRange, CopyLine, Selection, SelectionFinish, extract_text,
@@ -710,7 +711,7 @@ pub struct View<'a> {
     /// The active turn's model. A transient activity notice leaves this empty
     /// so it uses the ordinary foreground colour.
     pub activity_model: Option<String>,
-    /// Where the `Working` shimmer is in its sweep, `0.0..1.0`.
+    /// Where the activity spinner is in its turn, `0.0..1.0`.
     pub activity_phase: f32,
     /// The turn is active, but its first assistant text has not appeared yet.
     pub waiting_for_response: bool,
@@ -719,7 +720,7 @@ pub struct View<'a> {
     /// full strength the instant they land.
     pub stream_fade_tail: usize,
     /// Where the compaction progress block is in its slower trip, `0.0..1.0`.
-    pub activity_progress_phase: f32,
+    pub activity_effect_phase: f32,
     pub footer: String,
     pub status_line: Option<StatusLineView>,
     pub composer_notice: Option<String>,
@@ -748,7 +749,7 @@ pub struct AnimationView<'a> {
     pub activity_model: Option<String>,
     pub activity_phase: f32,
     pub waiting_for_response: bool,
-    pub activity_progress_phase: f32,
+    pub activity_effect_phase: f32,
     pub plan_summary: Option<&'a PlanSummary>,
     pub plan_active: bool,
     pub plan_shimmer_phase: Option<f32>,
@@ -893,6 +894,7 @@ struct TerminalReading {
     size: Option<(u16, u16)>,
     cursor: Option<(u16, u16)>,
     rex_viewer: Option<RexViewer>,
+    visibility: Visibility,
 }
 
 struct TerminalProbe {
@@ -909,6 +911,8 @@ impl TerminalProbe {
         // 터미널 호스트가 조회를 붙잡아도 알림 처리와 화면 갱신은 계속 돌아야 한다.
         let _ = std::thread::Builder::new().name("dvz-terminal-probe".to_owned()).spawn(move || {
             let mut next_rex_check = Instant::now();
+            let mut next_visibility_check = Instant::now();
+            let mut visibility = Visibility::Shown;
             while let Ok(request) = work.recv() {
                 let size = terminal_size().ok();
                 let cursor = request.screen_revision.and_then(|_| cursor_position().ok());
@@ -916,7 +920,11 @@ impl TerminalProbe {
                     next_rex_check = Instant::now() + Duration::from_secs(1);
                     crate::rex_activity::terminal_viewer()
                 });
-                if results.send(TerminalReading { request, size, cursor, rex_viewer }).is_err() {
+                if !cfg!(test) && Instant::now() >= next_visibility_check {
+                    next_visibility_check = Instant::now() + Duration::from_millis(250);
+                    visibility = crate::host_window::visibility();
+                }
+                if results.send(TerminalReading { request, size, cursor, rex_viewer, visibility }).is_err() {
                     break;
                 }
             }
@@ -988,6 +996,7 @@ pub struct Renderer {
     out: BufWriter<ScreenLog>,
     rex_activity: crate::rex_activity::Reporter,
     rex_viewer: RexViewer,
+    visibility: Visibility,
     mode: RenderMode,
     terminal_size: (u16, u16),
     resize_revision: u64,
@@ -1930,6 +1939,7 @@ impl Renderer {
             out: BufWriter::with_capacity(FRAME_BUFFER_BYTES, ScreenLog::new()),
             rex_activity: crate::rex_activity::Reporter::new(),
             rex_viewer: RexViewer::Unknown,
+            visibility: Visibility::Shown,
             mode,
             terminal_size: terminal_size().unwrap_or((100, 30)),
             resize_revision: 0,
@@ -2031,6 +2041,16 @@ impl Renderer {
         self.resize_revision = self.resize_revision.wrapping_add(1);
     }
 
+    /// Nobody could see this terminal at the last poll. A phone that has it open
+    /// (`phone_view`) still watches a minimized window.
+    pub fn unseen(&self, phone_view: bool) -> bool {
+        match self.visibility {
+            Visibility::Shown => false,
+            Visibility::WindowHidden => !phone_view,
+            Visibility::RoomHidden => true,
+        }
+    }
+
     pub fn poll_terminal(&mut self) -> bool {
         let request = TerminalProbeRequest {
             resize_revision: self.resize_revision,
@@ -2046,6 +2066,7 @@ impl Renderer {
     }
 
     fn apply_terminal_reading(&mut self, reading: TerminalReading) -> bool {
+        self.visibility = reading.visibility;
         let rex_client_changed = reading.rex_viewer.is_some_and(|viewer| self.rex_viewer != viewer);
         if let Some(viewer) = reading.rex_viewer {
             self.rex_viewer = viewer;
@@ -3946,7 +3967,7 @@ impl Renderer {
                 view.activity.as_deref(),
                 view.activity_model.as_deref(),
                 view.activity_phase,
-                view.activity_progress_phase,
+                view.activity_effect_phase,
                 status,
                 frame_width,
                 usize::from(height).saturating_sub(expanded_plan_lines.len()),
@@ -4392,7 +4413,7 @@ impl Renderer {
                 activity,
                 view.activity_model.as_deref(),
                 view.activity_phase,
-                view.activity_progress_phase,
+                view.activity_effect_phase,
                 self.last_width,
             );
             if activity_rows.len() != 1 {
@@ -6810,7 +6831,7 @@ fn split_pane_frame_scrolled(
             view.activity.as_deref(),
             view.activity_model.as_deref(),
             view.activity_phase,
-            view.activity_progress_phase,
+            view.activity_effect_phase,
             status,
             content_width,
             body_rows,
@@ -7479,8 +7500,10 @@ fn shimmer_spans_with_band(label: &str, phase: f32, base: Rgb, band: f32) -> Vec
         .collect()
 }
 
-/// Gajae-Code's Unicode activity loader frames.
-const WORKING_SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// Three dots circling all four braille rows, so the glyph averages out level with
+/// the text beside it. DevezCode's phone view replaces them with its own frames:
+/// every glyph here must be in `activitySpinnerGlyphs` in its `remote.js`.
+const WORKING_SPINNER: [&str; 8] = ["⠙", "⠸", "⢰", "⣠", "⣄", "⡆", "⠇", "⠋"];
 
 /// Foreground activity labels that carry the loader glyph.
 const SPINNING_ACTIVITY_LABELS: [&str; 3] = ["Working..", "Compacting..", "Restarting.."];
@@ -7580,7 +7603,7 @@ fn activity_lines_with_progress(
     activity: &str,
     activity_model: Option<&str>,
     phase: f32,
-    progress_phase: f32,
+    effect_phase: f32,
     width: u16,
 ) -> Vec<PaintLine> {
     let tone = activity_model.and_then(chrome_model_tone).unwrap_or(Tone::Plain);
@@ -7633,7 +7656,7 @@ fn activity_lines_with_progress(
                     tone,
                     bold: false,
                 });
-                tail.extend(progress_bar_spans(progress_phase, track, tone));
+                tail.extend(progress_bar_spans(effect_phase, track, tone));
             }
             tail.push(PaintSpan {
                 text: trailer.to_owned(),
@@ -7642,7 +7665,7 @@ fn activity_lines_with_progress(
             });
         } else {
             let shimmer_base = tone_rgb(tone).unwrap_or(theme::palette().foreground);
-            tail.extend(shimmer_spans(&format!("{label}{trailer}"), phase, shimmer_base));
+            tail.extend(shimmer_spans(&format!("{label}{trailer}"), effect_phase, shimmer_base));
         }
         return vec![PaintLine {
             prefix: " ".to_owned(),
@@ -8710,7 +8733,7 @@ fn normal_frame_with_expansion(
     activity: Option<&str>,
     activity_model: Option<&str>,
     activity_phase: f32,
-    activity_progress_phase: f32,
+    activity_effect_phase: f32,
     status: StatusArea,
     width: u16,
     height: usize,
@@ -8778,7 +8801,7 @@ fn normal_frame_with_expansion(
             activity,
             activity_model,
             activity_phase,
-            activity_progress_phase,
+            activity_effect_phase,
             width,
         );
         let activity_mode = (!side_panel_open || activity_composer_notice.is_some())
@@ -16576,7 +16599,7 @@ mod tests {
             activity_phase: 0.0,
             waiting_for_response: false,
             stream_fade_tail: 0,
-            activity_progress_phase: 0.0,
+            activity_effect_phase: 0.0,
             footer: HIDDEN_STATUS_LINE.to_owned(),
             status_line: None,
             diff_reference_lines: None,
@@ -17130,7 +17153,7 @@ mod tests {
         assert!(probe.poll(request).is_none());
         assert!(matches!(work.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
-        results.send(TerminalReading { request: measured, size: Some((80, 24)), cursor: None, rex_viewer: None }).unwrap();
+        results.send(TerminalReading { request: measured, size: Some((80, 24)), cursor: None, rex_viewer: None, visibility: Visibility::Shown }).unwrap();
         assert_eq!(probe.poll(request).unwrap().size, Some((80, 24)));
         assert!(work.try_recv().is_ok());
     }
@@ -17144,18 +17167,18 @@ mod tests {
             screen_revision: Some(renderer.out.get_ref().write_revision),
         };
         renderer.set_terminal_size((80, 24));
-        let stale_size = TerminalReading { request: earlier, size: Some((112, 30)), cursor: Some((4, 4)), rex_viewer: None };
+        let stale_size = TerminalReading { request: earlier, size: Some((112, 30)), cursor: Some((4, 4)), rex_viewer: None, visibility: Visibility::Shown };
         assert!(!renderer.apply_terminal_reading(stale_size));
         assert_eq!(renderer.terminal_size(), (80, 24));
 
         let mut request = TerminalProbeRequest { resize_revision: renderer.resize_revision, ..earlier };
         renderer.out.get_mut().write_revision = 1;
-        let stale_cursor = TerminalReading { request, size: None, cursor: Some((5, 5)), rex_viewer: None };
+        let stale_cursor = TerminalReading { request, size: None, cursor: Some((5, 5)), rex_viewer: None, visibility: Visibility::Shown };
         assert!(!renderer.apply_terminal_reading(stale_cursor));
         assert!(renderer.painted_frame.is_some());
 
         request.screen_revision = Some(1);
-        let displaced = TerminalReading { request, size: None, cursor: Some((5, 5)), rex_viewer: None };
+        let displaced = TerminalReading { request, size: None, cursor: Some((5, 5)), rex_viewer: None, visibility: Visibility::Shown };
         assert!(renderer.apply_terminal_reading(displaced));
         assert!(renderer.painted_frame.is_none());
     }
@@ -22281,7 +22304,7 @@ mod tests {
 
         assert_eq!(line.prefix, " ");
         assert_eq!(line.text, "");
-        assert_eq!(line.tail.first().map(|span| span.text.as_str()), Some("⠴ "));
+        assert_eq!(line.tail.first().map(|span| span.text.as_str()), Some("⣄ "));
         assert_eq!(
             line.tail.first().map(|span| span.tone),
             Some(Tone::ModelTerra)
@@ -22344,13 +22367,13 @@ mod tests {
             let wide = activity_lines(&activity, Some("claude:sonnet"), 0.5, 100);
             assert_eq!(first.len(), 1);
             assert_eq!(wide.len(), 1);
-            assert_eq!(painted_line_text(&first[0]), format!(" ⠋ {label}"));
-            assert_eq!(painted_line_text(&wide[0]), format!(" ⠴ {label}"));
+            assert_eq!(painted_line_text(&first[0]), format!(" ⠙ {label}"));
+            assert_eq!(painted_line_text(&wide[0]), format!(" ⣄ {label}"));
             assert!(wide[0].tail.is_empty());
 
             let narrow = activity_lines(&activity, Some("claude:sonnet"), 0.5, 24);
             assert_eq!(narrow.len(), 1);
-            let prefix = format!(" ⠴ {}", kind.prefix().trim_start_matches("• "));
+            let prefix = format!(" ⣄ {}", kind.prefix().trim_start_matches("• "));
             assert!(painted_line_text(&narrow[0]).starts_with(&prefix));
             assert!(painted_line_width(&narrow[0]) < 24);
         }
@@ -28518,15 +28541,15 @@ mod tests {
 
         assert_eq!(
             painted(&entering[0]),
-            " ⠹ Compacting.. ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬ (4s)"
+            " ⢰ Compacting.. ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬ (4s)"
         );
         assert_eq!(
             painted(&passing[0]),
-            " ⠴ Compacting.. ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬ (4s)"
+            " ⣄ Compacting.. ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬ (4s)"
         );
         assert_eq!(
             painted(&leaving[0]),
-            " ⠏ Compacting.. ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬ (4s)"
+            " ⠋ Compacting.. ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬ (4s)"
         );
         // The track paints one continuous rule, so the travelling run shows up as
         // the bright stretch inside it rather than a different glyph.
@@ -28537,7 +28560,7 @@ mod tests {
         let narrow = activity_lines("Compacting.. (4s)", None, 0.5, 30);
         let narrow = painted(&narrow[0]);
 
-        assert_eq!(narrow, " ⠴ Compacting.. (4s)");
+        assert_eq!(narrow, " ⣄ Compacting.. (4s)");
     }
 
     #[test]
@@ -28546,7 +28569,7 @@ mod tests {
 
         assert_eq!(
             painted(&line[0]),
-            " ⠋ Compacting.. ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬ (4s)"
+            " ⠙ Compacting.. ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬ (4s)"
         );
         assert_eq!(lit_track_offset(&line[0]), Some(8));
         assert!(
@@ -28563,7 +28586,7 @@ mod tests {
     fn a_working_row_carries_no_progress_bar() {
         let line = activity_lines("Working.. (4s)", None, 0.0, 80);
 
-        assert_eq!(painted(&line[0]), " ⠋ Working.. (4s)");
+        assert_eq!(painted(&line[0]), " ⠙ Working.. (4s)");
     }
 
     fn painted(line: &PaintLine) -> String {
@@ -30125,7 +30148,7 @@ mod tests {
                 activity_model: None,
                 activity_phase: 0.0,
                 waiting_for_response: false,
-                activity_progress_phase: 0.0,
+                activity_effect_phase: 0.0,
                 plan_summary: None,
                 plan_active: false,
                 plan_shimmer_phase: None,
@@ -34001,7 +34024,7 @@ mod tests {
             elapsed: None,
         };
         let lines = fixed_plan_summary_lines(&summary, 80, 0.5, true, None, AgentMode::Standard, usize::MAX);
-        assert!(lines[2].prefix.contains('⠴'));
+        assert!(lines[2].prefix.contains('⣄'));
         assert_eq!(lines[2].text, "Working task");
         assert_eq!(lines[2].tone, Tone::Accent);
         assert_eq!(lines[2].prefix.chars().next(), Some(' '));

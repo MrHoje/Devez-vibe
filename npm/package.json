@@ -1,6 +1,6 @@
 {
   "name": "devez-vibe",
-  "version": "1.11.132",
+  "version": "1.11.133",
   "type": "module",
   "description": "Stable terminal UI for Codex and Claude Agent SDK",
   "keywords": [

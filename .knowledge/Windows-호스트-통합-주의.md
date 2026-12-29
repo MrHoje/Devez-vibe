@@ -176,6 +176,7 @@ Sixel 모서리 관련 `#[ignore]` 시험(`live_native_terminal_metrics`, `live_
 - ConPTY로 보낸 Ctrl+C는 누름 뒤 놓기 이벤트도 온다. 대기 중 키를 따로 처리하는 곳에서 놓기를 미뤄 두면 뒤늦게 기본 처리(종료 안내 등)가 켜진다.
 - **출력에 나온 `ESC[6n`(커서 위치 물음)에 `ESC[행;열R`로 반드시 답한다.** 답하지 않으면 conhost가 물을 때마다 0.5초씩 콘솔 전체를 붙잡아, 그리기와 키 읽기가 함께 멈춘다. 그 사이 보낸 글자와 Enter가 한꺼번에 도착해 붙여넣기로 분류되고 Enter가 줄바꿈이 된다. 2026-12-23에 이 현상을 제품 결함으로 오인했다. 행과 열은 `pyte` 커서 값에 1을 더해 쓴다. 실제 터미널은 바로 답하므로 이 멈춤이 없다.
 - 글자는 한 번에 쓰지 말고 0.05초 이상 간격으로 한 자씩 보낸다. 한 번에 쓰면 붙여넣기로 분류돼, 바로 뒤의 Enter가 줄바꿈으로 들어간다.
+- 방 상태 파일까지 시험하려고 `DEVEZCODE_ROOM_ID`를 줄 때는 `APPDATA`를 매번 새 폴더로 둔다. 강제 종료된 시험이 `owners/<방>.txt`를 남기면 다음 dvz가 방을 등록하지 못해 상태 파일을 읽지도 쓰지도 않는다. 부모 창 판정은 PowerShell에서 띄워 시험한다. Git Bash의 `timeout`을 거치면 부모 프로세스 계보가 끊긴다.
 - 사용자가 띄운 dvz(`%LOCALAPPDATA%\DevezVibe\versions\...\dvz.exe`)가 함께 돌고 있을 수 있으니 프로세스 정리는 경로로 구분한다.
 - DevezCode 세션 안에서 시험 dvz를 띄우면 `DEVEZCODE_ROOM_ID`·`DEVEZCODE_TRACKING_AGENT`·`DEVEZCODE_BRIDGE_*`·`DEVEZ_VIBE_SCREEN_LOG`가 상속돼 지금 쓰는 방의 상태 파일과 브리지에 기록할 수 있다. 상속 대신 최소 환경 블록을 넘긴다.
 - 콘솔 프로그램이 `CreatePseudoConsole` 자식을 직접 띄울 때 `STARTF_USESTDHANDLES`와 빈 표준 핸들을 주지 않으면, 부모의 표준 출력이 리다이렉트된 경우 자식이 그 핸들을 물려받아 화면이 의사 콘솔이 아니라 부모 출력으로 샌다. 그 상태의 종료 시간 측정은 무효다. GUI인 DevezCode는 해당하지 않는다.

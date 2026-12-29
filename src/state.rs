@@ -49,6 +49,8 @@ const SPINNER: [&str; 8] = ["✢", "✳", "✶", "✻", "✽", "✻", "✶", "�
 
 /// How long one shimmer sweep across the `Working` label takes.
 const SHIMMER_PERIOD: Duration = Duration::from_millis(1_100);
+/// One sweep and the rest that follows it, as the stock Codex status line paces it.
+const SHIMMER_CYCLE: Duration = Duration::from_secs(4);
 /// Compaction is a separate wait state, so its activity animation advances at a
 /// calmer pace than the ordinary response shimmer.
 const COMPACTION_ACTIVITY_PERIOD: Duration = Duration::from_secs(2);
@@ -4047,11 +4049,23 @@ fn fill_attachments(source: &str, labels: &[String]) -> String {
     display
 }
 
+fn shimmer_phase(elapsed: Duration) -> f32 {
+    let position = elapsed.as_millis() % SHIMMER_CYCLE.as_millis();
+    (position as f32 / SHIMMER_PERIOD.as_millis() as f32).min(1.0)
+}
+
 pub struct TickResult {
     pub redraw: bool,
     pub animation_only: bool,
     /// Optional patch of the background activity row between ordinary frames.
     pub spinner_only: bool,
+}
+
+impl TickResult {
+    /// Nothing but motion would be painted, so an unseen screen can skip it.
+    pub fn only_animates(&self) -> bool {
+        !self.redraw || self.animation_only
+    }
 }
 
 /// One subagent the provider is currently running for this session. The bridge
@@ -8986,11 +9000,9 @@ impl AppState {
             activity: self.activity(),
             activity_model: self.activity_model(),
             activity_phase: self.activity_phase(),
-            waiting_for_response: self.busy
-                && !self.turn_response_started
-                && self.last_assistant_markdown.is_some(),
+            waiting_for_response: self.waiting_for_response(),
             stream_fade_tail: self.stream_fade_tail.round() as usize,
-            activity_progress_phase: self.compaction_progress_phase(),
+            activity_effect_phase: self.activity_effect_phase(),
             footer: self
                 .status_line_has_content()
                 .then(String::new)
@@ -9194,17 +9206,8 @@ impl AppState {
             self.plan_shimmer_started_at = None;
             full_redraw = true;
         }
-        // The ultracode badge shimmers inside the picker, which only a full frame
-        // paints; one more frame after the sweep ends leaves it still.
-        let ultracode_shimmer = self.ultracode_shimmer_phase().is_some()
-            && matches!(
-                self.pending,
-                Some(PendingInteraction::EffortPicker {
-                    model_index: None,
-                    ultracode: true,
-                    ..
-                })
-            );
+        // One more frame after the sweep ends leaves the badge still.
+        let ultracode_shimmer = self.ultracode_badge_shimmering();
         let ultracode_shimmer_ended = self.ultracode_shimmer_started_at.is_some() && !ultracode_shimmer;
         if ultracode_shimmer_ended {
             self.ultracode_shimmer_started_at = None;
@@ -9293,10 +9296,8 @@ impl AppState {
             activity: self.activity(),
             activity_model: self.activity_model(),
             activity_phase: self.activity_phase(),
-            waiting_for_response: self.busy
-                && !self.turn_response_started
-                && self.last_assistant_markdown.is_some(),
-            activity_progress_phase: self.compaction_progress_phase(),
+            waiting_for_response: self.waiting_for_response(),
+            activity_effect_phase: self.activity_effect_phase(),
             plan_summary: self.visible_plan_summary(),
             plan_active: self.plan_is_active(),
             plan_shimmer_phase: self.plan_shimmer_phase(),
@@ -17015,13 +17016,53 @@ impl AppState {
         position as f32 / SHIMMER_PERIOD.as_millis() as f32
     }
 
-    /// The compacting block deliberately moves more slowly than its label.
-    fn compaction_progress_phase(&self) -> f32 {
-        let Some(started) = self.compacting_started_at else {
-            return 0.0;
-        };
-        let position = started.elapsed().as_millis() % COMPACTION_ACTIVITY_PERIOD.as_millis();
-        position as f32 / COMPACTION_ACTIVITY_PERIOD.as_millis() as f32
+    /// The effect beside the spinner: the compaction bar, which deliberately moves
+    /// more slowly than its label, or the `Working` shimmer, which holds at `1.0`
+    /// (band past the right edge) while it rests between sweeps.
+    fn activity_effect_phase(&self) -> f32 {
+        let viewed = self.viewed_subagent_started_at();
+        if let (None, Some(started)) = (viewed, self.compacting_started_at) {
+            let position = started.elapsed().as_millis() % COMPACTION_ACTIVITY_PERIOD.as_millis();
+            return position as f32 / COMPACTION_ACTIVITY_PERIOD.as_millis() as f32;
+        }
+        viewed
+            .or(self.turn_started_at)
+            .map_or(1.0, |started| shimmer_phase(started.elapsed()))
+    }
+
+    /// A shimmer, pulse or progress bar is moving right now, so frames between
+    /// the ordinary animation ticks are worth painting. Spinners are not: they
+    /// change glyph more slowly than those ticks come.
+    pub fn smooth_motion(&self) -> bool {
+        !self.buffers_pending_text_input()
+            && (self.waiting_for_response()
+                || (self.plan_shimmer_phase().is_some() && self.visible_plan_summary().is_some())
+                || self.ultracode_badge_shimmering()
+                || (self.activity_effect_phase() < 1.0
+                    && self.activity().is_some_and(|label| {
+                        ["Working..", "Restarting..", "Compacting.."]
+                            .iter()
+                            .any(|moving| label.starts_with(moving))
+                    })))
+    }
+
+    /// The turn is active, but its first assistant text has not appeared yet.
+    fn waiting_for_response(&self) -> bool {
+        self.busy && !self.turn_response_started && self.last_assistant_markdown.is_some()
+    }
+
+    /// The ultracode badge shimmers inside the picker, which only a full frame
+    /// paints.
+    pub fn ultracode_badge_shimmering(&self) -> bool {
+        self.ultracode_shimmer_phase().is_some()
+            && matches!(
+                self.pending,
+                Some(PendingInteraction::EffortPicker {
+                    model_index: None,
+                    ultracode: true,
+                    ..
+                })
+            )
     }
 
     fn ultracode_shimmer_phase(&self) -> Option<f32> {
@@ -17036,6 +17077,10 @@ impl AppState {
         let elapsed = started.elapsed();
         (elapsed < PLAN_SHIMMER_DURATION)
             .then(|| elapsed.as_secs_f32() / PLAN_SHIMMER_DURATION.as_secs_f32())
+    }
+
+    pub fn phone_view(&self) -> bool {
+        self.phone_view
     }
 
     pub fn set_phone_view(&mut self, phone: bool) {
@@ -27341,6 +27386,29 @@ mod tests {
 
         assert!(running_rows(&state).is_empty());
         assert!(!state.host_children_busy());
+    }
+
+    #[test]
+    fn the_shimmer_crosses_once_then_rests_off_the_label() {
+        let at = |millis| shimmer_phase(Duration::from_millis(millis));
+        assert_eq!(at(0), 0.0);
+        assert_eq!(at(550), 0.5);
+        assert_eq!(at(1_100), 1.0);
+        assert_eq!(at(3_999), 1.0);
+        assert_eq!(at(4_550), 0.5);
+    }
+
+    #[test]
+    fn smooth_frames_run_only_while_something_glides() {
+        let mut state = test_state();
+        assert!(!state.smooth_motion(), "쉬는 화면");
+        state.busy = true;
+        state.turn_started_at = Some(Instant::now());
+        assert!(state.smooth_motion(), "시머가 지나가는 중");
+        state.turn_started_at = Some(Instant::now() - Duration::from_secs(2));
+        assert!(!state.smooth_motion(), "시머가 쉬는 중");
+        state.compacting_started_at = Some(Instant::now());
+        assert!(state.smooth_motion(), "압축 막대");
     }
 
     #[test]

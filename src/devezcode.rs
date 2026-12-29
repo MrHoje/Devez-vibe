@@ -187,6 +187,25 @@ pub fn phone_view(size: (u16, u16)) -> bool {
     slot.as_mut().is_some_and(|reporter| reporter.phone_view(size))
 }
 
+/// DevezCode가 `shown.txt`에 적은, 지금 PC나 휴대폰에 보이는 방에 이 방이 있는지. 파일이 없거나 `host`가 적은 것이
+/// 아니면(이전 버전, 앱이 비정상 종료된 뒤 남은 파일) `None`이다.
+pub fn room_shown(host: Option<u32>) -> Option<bool> {
+    let (path, room) = {
+        let slot = REPORTER.lock().unwrap_or_else(PoisonError::into_inner);
+        let reporter = slot.as_ref()?;
+        (reporter.base.join("shown.txt"), reporter.room.clone())
+    };
+    room_listed(&fs::read_to_string(path).ok()?, &room, host)
+}
+
+/// 첫 줄은 DevezCode의 PID, 나머지는 보이는 방이다.
+fn room_listed(shown: &str, room: &str, host: Option<u32>) -> Option<bool> {
+    let mut lines = shown.lines();
+    let writer = lines.next()?.parse::<u32>().ok()?;
+    host.is_none_or(|host| host == writer)
+        .then(|| lines.any(|line| line == room))
+}
+
 /// Returns the DevezCode room this process belongs to, when launched by the host.
 /// The same sanitized identifier is used for host state files and browser MCP calls.
 pub fn room_id() -> Option<String> {
@@ -1096,6 +1115,15 @@ mod tests {
         fs::remove_file(&marker).unwrap();
         assert!(!reporter.phone_view((69, 52)));
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_room_is_hidden_only_when_its_own_host_leaves_it_out() {
+        assert_eq!(room_listed("42\nroom-a\nroom-b\n", "room-b", Some(42)), Some(true));
+        assert_eq!(room_listed("42\nroom-a\n", "room-b", Some(42)), Some(false));
+        assert_eq!(room_listed("42\n", "room-b", None), Some(false));
+        assert_eq!(room_listed("41\nroom-a\n", "room-b", Some(42)), None, "다른 앱이 남긴 파일");
+        assert_eq!(room_listed("", "room-b", Some(42)), None, "쓰는 중인 파일");
     }
 
     /// 설정 시트는 `/vibemode` 인자로 표시 방식을 바꾸고, 바뀐 값을 설정 묶음에서 다시 읽는다.

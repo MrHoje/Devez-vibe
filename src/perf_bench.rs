@@ -54,7 +54,7 @@ fn view(editor: &Editor) -> View<'_> {
         activity_phase: 0.0,
         waiting_for_response: false,
         stream_fade_tail: 0,
-        activity_progress_phase: 0.0,
+        activity_effect_phase: 0.0,
         footer: HIDDEN_STATUS_LINE.to_owned(),
         status_line: None,
         diff_reference_lines: None,
