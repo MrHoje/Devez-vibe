@@ -7181,7 +7181,6 @@ enum Tone {
     MarkdownHeading,
     MarkdownLink,
     InlineCode,
-    MarkdownStrong,
     DiffAdded,
     DiffRemoved,
     /// The words a `+`/`-` row actually changed against its counterpart. Same
@@ -14037,9 +14036,9 @@ fn markdown_line(
             continue;
         }
         let strong = bold || strong_end.is_some();
-        // 제목, 표 머리글, 인용은 자기 색으로 이미 구분되므로 본문의 굵은 글씨만 칠한다.
+        // 제목, 표 머리글, 인용은 자기 색으로 이미 구분되므로 본문의 굵은 글씨만 Point 색으로 칠한다.
         let text_tone = if strong_end.is_some() && matches!(tone, Tone::Plain | Tone::AssistantBubble) {
-            Tone::MarkdownStrong
+            CONCLUSION_TONE
         } else {
             tone
         };
@@ -16484,7 +16483,6 @@ fn tone_rgb(tone: Tone) -> Option<Rgb> {
         Tone::MarkdownHeading => palette.response.heading,
         Tone::MarkdownLink => palette.response.link,
         Tone::InlineCode => palette.response.inline_code,
-        Tone::MarkdownStrong => palette.response.strong,
         // Claude Code paints diff rows with the default text colour and lets the
         // green/red background carry the added/removed signal, so the text stays
         // as readable as the rest of the transcript.
@@ -20524,7 +20522,7 @@ mod tests {
         assert!(
             line.tail
                 .iter()
-                .any(|span| span.text == "DevezClient" && span.bold && span.tone == Tone::MarkdownStrong)
+                .any(|span| span.text == "DevezClient" && span.bold && span.tone == CONCLUSION_TONE)
         );
     }
 
@@ -20563,8 +20561,8 @@ mod tests {
             line.tail.iter().map(|span| (span.text.trim().to_owned(), span.tone)).collect::<Vec<_>>()
         };
         for (base, strong) in [
-            (Tone::Plain, Tone::MarkdownStrong),
-            (Tone::AssistantBubble, Tone::MarkdownStrong),
+            (Tone::Plain, CONCLUSION_TONE),
+            (Tone::AssistantBubble, CONCLUSION_TONE),
             (Tone::MarkdownHeading, Tone::MarkdownHeading),
             (Tone::Muted, Tone::Muted),
         ] {
@@ -20744,7 +20742,7 @@ mod tests {
         };
         assert_eq!(spans(row("항목")), [("항목".into(), Tone::MarkdownHeading, true), ("값".into(), Tone::MarkdownHeading, false)]);
         assert_eq!(spans(row("문서")), [("a | b".into(), Tone::InlineCode, false), ("문서".into(), Tone::MarkdownLink, false)]);
-        assert_eq!(spans(row("2**10")), [("2**10".into(), Tone::Plain, false), ("굵게".into(), Tone::MarkdownStrong, true), (" 뒤".into(), Tone::Plain, false)]);
+        assert_eq!(spans(row("2**10")), [("2**10".into(), Tone::Plain, false), ("굵게".into(), CONCLUSION_TONE, true), (" 뒤".into(), Tone::Plain, false)]);
         // 기호를 뺀 글 너비로 칸을 맞춰 줄마다 폭이 같다.
         let widths = [row("항목"), row("문서"), row("2**10")].map(painted_line_width);
         assert_eq!(widths, [2 + 5 + 2 + 7; 3]);
