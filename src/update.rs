@@ -23,14 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "답변의 핵심 결론을 파란색 대신 테마의 코드 강조색(Dark는 주황)으로 표시해 색을 통일했습니다.",
-    "백그라운드 작업이 끝나 저절로 이어진 답변의 접기 줄도 `▸ Worked for 27s`처럼 걸린 시간을 보여 줍니다.",
+    "답변의 핵심 결론을 굵은 글씨 대신 테마 강조색으로만 표시합니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Key conclusions now use the theme's code highlight color (orange in Dark) instead of blue.",
-    "The fold line of an answer that continues on its own after a background task now shows its time, such as `▸ Worked for 27s`.",
+    "Key conclusions are now marked only by the theme's highlight color, no longer in bold.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

@@ -14040,13 +14040,11 @@ fn markdown_line(
             index += 2;
             continue;
         }
-        let strong = bold || strong_end.is_some();
-        // 제목, 표 머리글, 인용은 자기 색으로 이미 구분되므로 본문의 굵은 글씨만 코드 강조색으로 칠한다.
-        let text_tone = if strong_end.is_some() && matches!(tone, Tone::Plain | Tone::AssistantBubble) {
-            Tone::MarkdownStrong
-        } else {
-            tone
-        };
+        // 제목, 표 머리글, 인용은 자기 색으로 이미 구분되므로 굵기를 유지하고, 본문의 굵은 글씨는
+        // 굵기 대신 코드 강조색으로만 구분한다.
+        let colored = strong_end.is_some() && matches!(tone, Tone::Plain | Tone::AssistantBubble);
+        let strong = bold || (strong_end.is_some() && !colored);
+        let text_tone = if colored { Tone::MarkdownStrong } else { tone };
         if rest.starts_with('`') {
             if let Some((code, consumed)) = inline_code(rest) {
                 // 백틱으로 감싼 Windows 절대 경로는 파일 링크처럼 눌러 연다.
@@ -20033,7 +20031,7 @@ mod tests {
             lines.iter().map(painted_line_text).collect::<Vec<_>>(),
             ["abc", "10로"],
         );
-        assert!(lines[1].bold);
+        assert_eq!(lines[1].tone, Tone::MarkdownStrong);
 
         let rows = vec![vec!["abc⑩".to_owned(), "항목".to_owned()]];
         let table = markdown_table_lines(
@@ -20527,7 +20525,7 @@ mod tests {
         assert!(
             line.tail
                 .iter()
-                .any(|span| span.text == "DevezClient" && span.bold && span.tone == Tone::MarkdownStrong)
+                .any(|span| span.text == "DevezClient" && !span.bold && span.tone == Tone::MarkdownStrong)
         );
     }
 
@@ -20563,6 +20561,8 @@ mod tests {
         let source = "앞 **결론 `Config` [문서](https://example.com)** 뒤";
         let tones = |tone| {
             let line = markdown_line("", Tone::Plain, source, tone, false, 100, false, false).remove(0);
+            // 본문은 색으로만, 자기 색이 있는 곳은 굵기로만 강조한다.
+            assert!(line.tail.iter().any(|span| span.text.trim() == "결론" && span.bold != (span.tone == Tone::MarkdownStrong)));
             line.tail.iter().map(|span| (span.text.trim().to_owned(), span.tone)).collect::<Vec<_>>()
         };
         for (base, strong) in [
@@ -20675,7 +20675,8 @@ mod tests {
     #[test]
     fn only_paired_strong_marks_are_hidden() {
         let shown = |source: &str, streaming: bool| {
-            let line = &markdown_line("", Tone::Plain, source, Tone::Plain, false, 200, streaming, false)[0];
+            // 본문은 굵기 대신 색으로 강조하므로, 굵기가 남는 인용 색으로 짝을 확인한다.
+            let line = &markdown_line("", Tone::Plain, source, Tone::Muted, false, 200, streaming, false)[0];
             let spans = std::iter::once((line.text.as_str(), line.bold))
                 .chain(line.tail.iter().map(|span| (span.text.as_str(), span.bold)))
                 .collect::<Vec<_>>();
@@ -20748,7 +20749,7 @@ mod tests {
         };
         assert_eq!(spans(row("항목")), [("항목".into(), Tone::MarkdownHeading, true), ("값".into(), Tone::MarkdownHeading, false)]);
         assert_eq!(spans(row("문서")), [("a | b".into(), Tone::InlineCode, false), ("문서".into(), Tone::MarkdownLink, false)]);
-        assert_eq!(spans(row("2**10")), [("2**10".into(), Tone::Plain, false), ("굵게".into(), Tone::MarkdownStrong, true), (" 뒤".into(), Tone::Plain, false)]);
+        assert_eq!(spans(row("2**10")), [("2**10".into(), Tone::Plain, false), ("굵게".into(), Tone::MarkdownStrong, false), (" 뒤".into(), Tone::Plain, false)]);
         // 기호를 뺀 글 너비로 칸을 맞춰 줄마다 폭이 같다.
         let widths = [row("항목"), row("문서"), row("2**10")].map(painted_line_width);
         assert_eq!(widths, [2 + 5 + 2 + 7; 3]);
