@@ -495,8 +495,7 @@ mod tests {
             "Do not mention check counts, file lists, or record keeping",
             "runs past 200 characters, not counting spaces and code blocks, always end it with one quote line",
             "even if its first sentence gives the conclusion or it asks for a choice or approval",
-            "if someone who read only its first sentence would miss something important",
-            "Never add it to a shorter answer, even if one of those seems to apply, when nothing remains but routine",
+            "Never add it to a shorter answer, even one that reports an unfixed problem, a failure, or undone work or asks for a choice or approval",
             // Claude Code 자동 모드는 승인 질문을 별도 문단으로 끝내게 한다. 이 말이 없으면 결론 줄이 빠진다.
             "that line is the question's own paragraph: put the question at its end",
             "with nothing in the text bold",
