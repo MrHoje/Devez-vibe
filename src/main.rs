@@ -3117,7 +3117,6 @@ fn pick_action(state: &mut AppState, pick: Pick) -> Action {
                 diff,
             }
         }
-        Pick::ResponseDisplayMode => state.toggle_response_display_mode(),
         Pick::FastMode => state.run_command("/fast"),
         Pick::AutoKnowledge => state.run_command("/auto-knowledge"),
         Pick::ShellDisplayMode => {
@@ -3933,11 +3932,11 @@ async fn run_action(
                 );
             }
         }
-        Action::PersistResponseDisplayMode(vibe, mode) => {
+        Action::PersistResponseDisplayMode(mode) => {
             if let Err(error) = server
                 .request(
                     "config/value/write",
-                    config_value_write_params(vibe.response_display_key(), mode.config_value()),
+                    config_value_write_params(state::RESPONSE_DISPLAY_KEY, mode.config_value()),
                 )
                 .await
             {
@@ -3947,7 +3946,6 @@ async fn run_action(
                     error.to_string(),
                 );
             }
-            state.persist_session_modes();
         }
         Action::PersistVibeDisplayModes {
             vibe,
@@ -5665,11 +5663,11 @@ async fn apply_deferred_startup_actions(server: &BackendServer, state: &mut AppS
     for action in state.take_deferred_startup_actions() {
         match action {
             Action::SetFast(enabled) => set_fast_mode(server, state, enabled).await,
-            Action::PersistResponseDisplayMode(vibe, mode) => {
+            Action::PersistResponseDisplayMode(mode) => {
                 if let Err(error) = server
                     .request(
                         "config/value/write",
-                        config_value_write_params(vibe.response_display_key(), mode.config_value()),
+                        config_value_write_params(state::RESPONSE_DISPLAY_KEY, mode.config_value()),
                     )
                     .await
                 {
@@ -5679,7 +5677,6 @@ async fn apply_deferred_startup_actions(server: &BackendServer, state: &mut AppS
                         error.to_string(),
                     );
                 }
-                state.persist_session_modes();
             }
             Action::PersistVibeDisplayModes {
                 vibe,
@@ -9368,23 +9365,6 @@ mod tests {
             let action = pick_action(&mut state, Pick::VibeMode);
             assert!(matches!(action, Action::PersistVibeDisplayModes { .. }));
             assert_eq!(state.vibe_mode(), expected);
-        }
-        assert!(state.view().overlay.is_none());
-    }
-
-    #[test]
-    fn clicking_the_response_badge_toggles_and_persists_collapse_and_expand() {
-        let mut state = starting_state();
-        let before = state.response_display_mode();
-
-        for changed in [true, false] {
-            let action = pick_action(&mut state, Pick::ResponseDisplayMode);
-            let mode = state.response_display_mode();
-            assert!(matches!(
-                action,
-                Action::PersistResponseDisplayMode(vibe, saved) if vibe == state.vibe_mode() && saved == mode
-            ));
-            assert_eq!(mode != before, changed);
         }
         assert!(state.view().overlay.is_none());
     }

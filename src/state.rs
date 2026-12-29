@@ -210,12 +210,11 @@ impl VibeMode {
         }
     }
 
-    /// Collapse/Expand를 모드마다 저장하는 키. Super Vibe는 이 모드에서만 접던 때의 키를 이어 쓴다.
-    pub const fn response_display_key(self) -> &'static str {
+    /// `/Response`로 직접 고르기 전에 쓰는 표시. Off는 과정을 보려고 고르는 모드라 펼쳐 둔다.
+    const fn response_display(self) -> ResponseDisplayMode {
         match self {
-            Self::Normal => "response_display_mode_off",
-            Self::Vibe => "response_display_mode_on",
-            Self::SuperVibe => "response_display_mode",
+            Self::Normal => ResponseDisplayMode::All,
+            Self::Vibe | Self::SuperVibe => ResponseDisplayMode::Completed,
         }
     }
 
@@ -1425,7 +1424,7 @@ pub enum Action {
     /// Save the panel width the [◀]/[▶] buttons settled on, for every session.
     PersistSidePanelWidth(usize),
     /// Save whether completed progress responses stay visible or fold away.
-    PersistResponseDisplayMode(VibeMode, ResponseDisplayMode),
+    PersistResponseDisplayMode(ResponseDisplayMode),
     PersistAutoKnowledge(bool),
     PersistPromptSuggestions(bool),
     /// Save `/api`'s key and serving switch, then hand the bridge the key to use.
@@ -2029,12 +2028,12 @@ impl DisplaySetting {
                 "Stops showing next-prompt suggestions.",
             ),
             (Self::Response, 0) => tr(
-                "진행 글과 도구 줄을 모두 표시합니다. Vibe 모드마다 따로 기억합니다.",
-                "Always shows every progress update and tool row. Remembered for each Vibe mode.",
+                "진행 글과 도구 줄을 모두 표시합니다. 고르면 Vibe 모드를 바꿔도 유지합니다.",
+                "Always shows every progress update and tool row. Once picked, stays when you change the Vibe mode.",
             ),
             (Self::Response, 1) => tr(
-                "완료되면 최종 답변만 남기고 나머지를 한 줄로 접습니다. Vibe 모드마다 따로 기억합니다.",
-                "When done, keeps the final answer and folds the rest into one line. Remembered for each Vibe mode.",
+                "완료되면 최종 답변만 남기고 나머지를 한 줄로 접습니다. 고르면 Vibe 모드를 바꿔도 유지합니다.",
+                "When done, keeps the final answer and folds the rest into one line. Once picked, stays when you change the Vibe mode.",
             ),
             (Self::Language, 0) => tr(
                 "설명·알림·오류를 한국어로 표시합니다. 제목·버튼·단축키는 영어로 둡니다.",
@@ -4486,8 +4485,9 @@ pub struct AppState {
     activity_notice: Option<(String, Instant, Duration)>,
     status_metadata_refreshed_at: Instant,
     response_length: ResponseLength,
-    /// Collapse/Expand of each Vibe mode, in `PICKER_CHOICES` order.
-    response_display_modes: [ResponseDisplayMode; 3],
+    /// Expand/Collapse picked with `/Response`. It outlives a Vibe change; until one is
+    /// picked, each Vibe mode brings its own.
+    response_display_choice: Option<ResponseDisplayMode>,
     vibe_mode: VibeMode,
     conversation_view: ConversationView,
     shell_display_mode: ShellDisplayMode,
@@ -4677,15 +4677,8 @@ impl AppState {
                 _ => ResponseLength::Short,
             })
             .unwrap_or(default_response_length);
-        // On과 Off는 과정을 보려고 고르는 모드라, 고른 적이 없으면 접지 않는다.
-        let response_display_modes = VibeMode::PICKER_CHOICES.map(|vibe| {
-            read_vibe_config_value(vibe.response_display_key())
-                .and_then(|value| ResponseDisplayMode::from_config_value(&value))
-                .unwrap_or(match vibe {
-                    VibeMode::SuperVibe => ResponseDisplayMode::Completed,
-                    VibeMode::Vibe | VibeMode::Normal => ResponseDisplayMode::All,
-                })
-        });
+        let response_display_choice = read_vibe_config_value(RESPONSE_DISPLAY_KEY)
+            .and_then(|value| ResponseDisplayMode::from_config_value(&value));
         let shell_display_mode = read_vibe_config_value("shell_display_mode")
             .and_then(|value| ShellDisplayMode::from_config_value(&value))
             .unwrap_or(default_shell_display_mode);
@@ -4846,7 +4839,7 @@ impl AppState {
             vibe_mode,
             conversation_view,
             response_length,
-            response_display_modes,
+            response_display_choice,
             shell_display_mode,
             local_shell_ids: HashSet::new(),
             diff_display_mode,
@@ -5993,11 +5986,19 @@ impl AppState {
     /// Keeps only the latest value of each startup-safe setting. Replaying every
     /// intermediate click after the thread appears would briefly apply stale modes.
     pub fn defer_startup_action(&mut self, action: Action) {
-        let same_setting = |pending: &Action| match (pending, &action) {
-            (Action::PersistResponseDisplayMode(held, _), Action::PersistResponseDisplayMode(vibe, _)) => held == vibe,
-            (Action::SetFast(_), Action::SetFast(_))
-            | (Action::PersistVibeDisplayModes { .. }, Action::PersistVibeDisplayModes { .. }) => true,
-            _ => false,
+        let same_setting = |pending: &Action| {
+            matches!(
+                (pending, &action),
+                (Action::SetFast(_), Action::SetFast(_))
+                    | (
+                        Action::PersistResponseDisplayMode(_),
+                        Action::PersistResponseDisplayMode(_)
+                    )
+                    | (
+                        Action::PersistVibeDisplayModes { .. },
+                        Action::PersistVibeDisplayModes { .. }
+                    )
+            )
         };
         self.deferred_startup_actions
             .retain(|pending| !same_setting(pending));
@@ -6781,7 +6782,6 @@ impl AppState {
                 VibeMode::Vibe => VibeTone::On,
                 VibeMode::SuperVibe => VibeTone::Super,
             },
-            response: Some(self.response_display_mode()),
             label: self.permission_mode().label().to_owned(),
             accent: self.permission_mode().accent(),
             model: self.selected_model_name().to_owned(),
@@ -7025,9 +7025,8 @@ impl AppState {
         });
     }
 
-    /// Opens the Response display picker, the way `/Response` and the composer's
-    /// Response badge do.
-    pub fn open_response_display_picker(&mut self) {
+    /// Opens the Response display picker, the way `/Response` does.
+    fn open_response_display_picker(&mut self) {
         self.open_setting_picker(
             DisplaySetting::Response,
             match self.response_display_mode() {
@@ -7297,7 +7296,7 @@ impl AppState {
             side.auto_knowledge = self.auto_knowledge;
         }
         side.response_length = self.response_length;
-        side.response_display_modes = self.response_display_modes;
+        side.response_display_choice = self.response_display_choice;
         side.vibe_mode = self.vibe_mode;
         side.conversation_view = self.conversation_view;
         side.shell_display_mode = self.shell_display_mode;
@@ -17369,26 +17368,17 @@ impl AppState {
         if self.viewing_subagent.is_some() { self.subagent_vibe_mode() } else { self.vibe_mode }
     }
 
-    pub fn response_display_mode(&self) -> ResponseDisplayMode {
-        self.response_display_modes[self.shown_vibe_mode().picker_index()]
+    fn response_display_mode(&self) -> ResponseDisplayMode {
+        self.response_display_choice.unwrap_or(self.shown_vibe_mode().response_display())
     }
 
     fn folds_progress(&self, vibe: VibeMode) -> bool {
-        self.response_display_modes[vibe.picker_index()] == ResponseDisplayMode::Completed
+        self.response_display_choice.unwrap_or(vibe.response_display()) == ResponseDisplayMode::Completed
     }
 
-    /// 화면에 보이는 Vibe 모드의 Collapse/Expand만 바꾼다.
     fn set_response_display_mode(&mut self, mode: ResponseDisplayMode) -> Action {
-        let vibe = self.shown_vibe_mode();
-        self.response_display_modes[vibe.picker_index()] = mode;
-        Action::PersistResponseDisplayMode(vibe, mode)
-    }
-
-    pub fn toggle_response_display_mode(&mut self) -> Action {
-        self.set_response_display_mode(match self.response_display_mode() {
-            ResponseDisplayMode::All => ResponseDisplayMode::Completed,
-            ResponseDisplayMode::Completed => ResponseDisplayMode::All,
-        })
+        self.response_display_choice = Some(mode);
+        Action::PersistResponseDisplayMode(mode)
     }
 
     pub fn is_viewing_subagent(&self) -> bool {
@@ -17507,34 +17497,34 @@ impl AppState {
         }
     }
 
-    /// Records this session's vibe/response modes beside its thread id so a later
-    /// resume reopens on them. Called after any change that persists a mode.
+    /// Records this session's Vibe display modes beside its thread id so a later
+    /// resume reopens on them. Called after any change that persists a mode. A
+    /// `/Response` pick holds for every session, so it is not among them.
     pub fn persist_session_modes(&self) {
-        let mut modes = vec![
-            (
-                "vibe_mode".to_owned(),
-                self.vibe_mode.config_value().to_owned(),
-            ),
-            (
-                "model_verbosity".to_owned(),
-                self.response_length.model_verbosity().to_owned(),
-            ),
-            (
-                "shell_display_mode".to_owned(),
-                self.shell_display_mode.config_value().to_owned(),
-            ),
-            (
-                "diff_display_mode".to_owned(),
-                self.diff_display_mode.config_value().to_owned(),
-            ),
-        ];
-        modes.extend(VibeMode::PICKER_CHOICES.into_iter().zip(self.response_display_modes).map(
-            |(vibe, mode)| (vibe.response_display_key().to_owned(), mode.config_value().to_owned()),
-        ));
-        let _ = write_session_modes(&self.thread_id, modes);
+        let _ = write_session_modes(
+            &self.thread_id,
+            vec![
+                (
+                    "vibe_mode".to_owned(),
+                    self.vibe_mode.config_value().to_owned(),
+                ),
+                (
+                    "model_verbosity".to_owned(),
+                    self.response_length.model_verbosity().to_owned(),
+                ),
+                (
+                    "shell_display_mode".to_owned(),
+                    self.shell_display_mode.config_value().to_owned(),
+                ),
+                (
+                    "diff_display_mode".to_owned(),
+                    self.diff_display_mode.config_value().to_owned(),
+                ),
+            ],
+        );
     }
 
-    /// Restores the vibe/response modes this session was last left on. A thread
+    /// Restores the Vibe display modes this session was last left on. A thread
     /// with nothing saved keeps the global defaults already loaded, which is how
     /// resuming an older session stays on the global latest value.
     fn restore_session_modes(&mut self) {
@@ -17567,15 +17557,7 @@ impl AppState {
                         self.diff_display_mode = mode;
                     }
                 }
-                _ => {
-                    if let Some(vibe) = VibeMode::PICKER_CHOICES
-                        .into_iter()
-                        .find(|vibe| vibe.response_display_key() == key)
-                        && let Some(mode) = ResponseDisplayMode::from_config_value(&value)
-                    {
-                        self.response_display_modes[vibe.picker_index()] = mode;
-                    }
-                }
+                _ => {}
             }
         }
     }
@@ -22150,6 +22132,9 @@ fn read_vibe_config_value(key: &str) -> Option<String> {
 
 pub(crate) const PROMPT_SUGGESTIONS_KEY: &str = "prompt_suggestions";
 const SUBAGENT_VIBE_KEY: &str = "subagent_vibe";
+/// 1.11.138까지 Vibe 모드마다 저장한 `response_display_mode*`에는 고르지 않은 기본값도 섞여
+/// 있어, 직접 고른 값은 따로 저장한다.
+pub(crate) const RESPONSE_DISPLAY_KEY: &str = "response_display_choice";
 
 /// 1.11.103까지는 켜짐/꺼짐만 있어 `true`/`false`로 저장했다.
 fn subagent_vibe_from_config(value: &str) -> VibeMode {
@@ -24840,57 +24825,42 @@ mod tests {
         assert!(state.view().subagent_view.unwrap().fold_progress_groups);
     }
 
-    /// Collapse와 Expand는 Vibe 모드마다 따로 기억한다.
+    /// 고르기 전에는 Vibe 모드가 접을지 정하고, `/Response`로 직접 고르면 모드를 바꾸거나
+    /// 하위 에이전트를 보아도 그 값을 지킨다.
     #[test]
-    fn each_vibe_mode_keeps_its_own_fold_setting() {
+    fn a_response_pick_outlives_every_vibe_change() {
         let mut state = test_state();
-        // 고른 적이 없으면 Super Vibe만 접는다.
-        assert_eq!(VibeMode::PICKER_CHOICES.map(|vibe| state.folds_progress(vibe)), [false, false, true]);
-        for (vibe, mode) in [
-            (VibeMode::Normal, ResponseDisplayMode::Completed),
-            (VibeMode::Vibe, ResponseDisplayMode::All),
-            (VibeMode::SuperVibe, ResponseDisplayMode::Completed),
-        ] {
-            state.apply_vibe_mode(vibe);
-            let action = state.set_response_display_mode(mode);
-            assert!(matches!(action, Action::PersistResponseDisplayMode(saved, value) if saved == vibe && value == mode));
-        }
-        for (vibe, folds) in [(VibeMode::Normal, true), (VibeMode::Vibe, false), (VibeMode::SuperVibe, true)] {
-            state.apply_vibe_mode(vibe);
-            assert_eq!(state.view().fold_progress_groups, folds, "{vibe:?}");
-            assert_eq!(state.composer_mode().response, Some(state.response_display_mode()));
-        }
+        state.subagent_vibe = Some(VibeMode::Normal);
+        let folds = |state: &mut AppState| {
+            VibeMode::PICKER_CHOICES.map(|vibe| {
+                state.apply_vibe_mode(vibe);
+                state.view().fold_progress_groups
+            })
+        };
+        assert_eq!(folds(&mut state), [false, true, true]);
 
-        // 하위 에이전트를 보는 동안에는 그 화면의 모드가 바뀌고 메인은 그대로다.
-        state.viewing_subagent = Some("child".to_owned());
-        state.subagent_vibe = Some(VibeMode::Vibe);
-        assert!(matches!(
-            state.toggle_response_display_mode(),
-            Action::PersistResponseDisplayMode(VibeMode::Vibe, ResponseDisplayMode::Completed)
-        ));
-        assert!(state.view().subagent_view.unwrap().fold_progress_groups);
-        assert_eq!(state.response_display_modes[VibeMode::SuperVibe.picker_index()], ResponseDisplayMode::Completed);
+        for (command, mode, folded) in [
+            ("/response expand", ResponseDisplayMode::All, false),
+            ("/response collapse", ResponseDisplayMode::Completed, true),
+        ] {
+            state.apply_vibe_mode(VibeMode::Vibe);
+            assert!(matches!(state.run_slash_command(command), Action::PersistResponseDisplayMode(saved) if saved == mode));
+            assert_eq!(folds(&mut state), [folded; 3], "{command}");
+            state.viewing_subagent = Some("child".to_owned());
+            assert_eq!(state.view().subagent_view.unwrap().fold_progress_groups, folded, "{command}");
+            state.viewing_subagent = None;
+        }
     }
 
-    /// 세션을 준비하는 동안 여러 모드에서 누른 값은 모드마다 마지막 것만 남는다.
+    /// 세션을 준비하는 동안 여러 번 골라도 마지막 값만 저장한다.
     #[test]
-    fn startup_keeps_the_last_fold_click_of_each_vibe_mode() {
+    fn startup_keeps_only_the_last_response_pick() {
         let mut state = test_state();
-        for (vibe, mode) in [
-            (VibeMode::Vibe, ResponseDisplayMode::Completed),
-            (VibeMode::Normal, ResponseDisplayMode::Completed),
-            (VibeMode::Vibe, ResponseDisplayMode::All),
-        ] {
-            state.defer_startup_action(Action::PersistResponseDisplayMode(vibe, mode));
+        for mode in [ResponseDisplayMode::Completed, ResponseDisplayMode::All] {
+            state.defer_startup_action(Action::PersistResponseDisplayMode(mode));
         }
         let held = state.take_deferred_startup_actions();
-        assert!(matches!(
-            held[..],
-            [
-                Action::PersistResponseDisplayMode(VibeMode::Normal, ResponseDisplayMode::Completed),
-                Action::PersistResponseDisplayMode(VibeMode::Vibe, ResponseDisplayMode::All),
-            ]
-        ));
+        assert!(matches!(held[..], [Action::PersistResponseDisplayMode(ResponseDisplayMode::All)]));
     }
 
     #[test]
@@ -24906,17 +24876,17 @@ mod tests {
         assert_eq!(slider.selected, 1);
         assert_eq!(
             slider.detail.as_deref(),
-            Some("완료되면 최종 답변만 남기고 나머지를 한 줄로 접습니다. Vibe 모드마다 따로 기억합니다.")
+            Some("완료되면 최종 답변만 남기고 나머지를 한 줄로 접습니다. 고르면 Vibe 모드를 바꿔도 유지합니다.")
         );
         assert_eq!(
             DisplaySetting::Response.detail(0).as_deref(),
-            Some("진행 글과 도구 줄을 모두 표시합니다. Vibe 모드마다 따로 기억합니다.")
+            Some("진행 글과 도구 줄을 모두 표시합니다. 고르면 Vibe 모드를 바꿔도 유지합니다.")
         );
 
         let action = state.click_effort_step(0);
         assert!(matches!(
             action,
-            Action::PersistResponseDisplayMode(VibeMode::Vibe, ResponseDisplayMode::All)
+            Action::PersistResponseDisplayMode(ResponseDisplayMode::All)
         ));
         assert_eq!(state.response_display_mode(), ResponseDisplayMode::All);
 
@@ -24930,7 +24900,7 @@ mod tests {
         ] {
             state.set_response_display_mode(before);
             let action = state.run_slash_command(command);
-            assert!(matches!(action, Action::PersistResponseDisplayMode(VibeMode::Vibe, mode) if mode == after), "{command}");
+            assert!(matches!(action, Action::PersistResponseDisplayMode(mode) if mode == after), "{command}");
             assert_eq!(state.response_display_mode(), after, "{command}");
         }
     }
@@ -32011,16 +31981,14 @@ mod tests {
     }
 
     #[test]
-    fn composer_badge_carries_the_vibe_mode_and_its_fold_setting() {
+    fn composer_badge_carries_the_vibe_mode() {
         let mut state = test_state();
         state.set_fast_mode(false);
-        state.set_response_display_mode(ResponseDisplayMode::All);
 
         let badge = state.composer_mode();
 
         assert_eq!(badge.label, "Full access");
         assert_eq!(badge.vibe_mode, "On");
-        assert_eq!(badge.response, Some(ResponseDisplayMode::All));
 
         state.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
         assert_eq!(state.composer_mode().label, "Full access");

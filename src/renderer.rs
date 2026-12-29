@@ -38,7 +38,7 @@ use crate::{
     },
     state::{
         CHECKED_BOX, attachment_labels, COMPLETION_TAB_MARKER, DiffDisplayMode, QUESTION_TAB_CURSOR,
-        QUESTION_TAB_SEPARATOR, ResponseDisplayMode, ShellDisplayMode, VibeMode,
+        QUESTION_TAB_SEPARATOR, ShellDisplayMode, VibeMode,
     },
     syntax::{self, SyntaxKind},
     terminal_width::{
@@ -524,8 +524,6 @@ pub struct ComposerMode {
     pub vibe_mode: String,
     pub auto_knowledge: bool,
     pub vibe_tone: VibeTone,
-    /// Collapse/Expand of the Vibe mode on screen.
-    pub response: Option<ResponseDisplayMode>,
     #[allow(dead_code)]
     pub label: String,
     #[allow(dead_code)]
@@ -7311,8 +7309,6 @@ pub enum Pick {
     DismissArtifacts,
     /// The Vibe preset applies its response and transcript display settings.
     VibeMode,
-    /// Vibe 옆의 Collapse/Expand: 누를 때마다 서로 바꾼다.
-    ResponseDisplayMode,
     /// Opens the same service-tier picker as `/fast`.
     FastMode,
     AutoKnowledge,
@@ -8323,7 +8319,7 @@ fn activity_line_with_composer_controls(
         // Keep the design spacing even after leaving the console discrepancy as
         // trailing room; otherwise drop to the next badge rung instead of
         // clipping the tail. The caller falls back to the composer rule.
-        if gap >= extra_total.saturating_add(COMPOSER_MODE_GAP + badge.response_growth) {
+        if gap >= extra_total.saturating_add(COMPOSER_MODE_GAP) {
             let gap = gap.saturating_sub(extra_total);
             let badge_start = line.tail.len() + 2;
             let mut picks = Vec::new();
@@ -8341,11 +8337,6 @@ fn activity_line_with_composer_controls(
                 badge
                     .vibe_mode_index
                     .map(|index| (badge_start + index, Pick::VibeMode)),
-            );
-            picks.extend(
-                badge
-                    .response_index
-                    .map(|index| (badge_start + index, Pick::ResponseDisplayMode)),
             );
             line.tail.push(rule_gap(gap));
             line.tail.extend(badge.spans);
@@ -15722,7 +15713,7 @@ fn input_top_line_with_controls(
             let remaining = budget
                 .saturating_sub(candidate_width)
                 .saturating_sub(reserved);
-            if remaining >= extra_total + candidate.response_growth {
+            if remaining >= extra_total {
                 budget = remaining.saturating_sub(extra_total);
                 chosen = Some(candidate);
                 break;
@@ -15759,11 +15750,6 @@ fn input_top_line_with_controls(
             badge
                 .vibe_mode_index
                 .map(|index| (badge_start + index, Pick::VibeMode)),
-        );
-        picks.extend(
-            badge
-                .response_index
-                .map(|index| (badge_start + index, Pick::ResponseDisplayMode)),
         );
         picks.extend(
             badge
@@ -15908,13 +15894,13 @@ fn composer_chrome_tone(mode: Option<&ComposerMode>) -> Tone {
 
 /// Widest Vibe badge that fits without clipping its label.
 fn fitting_badge_spans(mode: &ComposerMode, budget: usize) -> Option<BadgeSpans> {
-    [(true, true), (true, false), (false, false)]
+    [true, false]
         .into_iter()
-        .map(|(branch, response)| full_badge_spans(mode, branch, response))
-        .find(|candidate| spans_width(&candidate.spans) + candidate.response_growth <= budget)
+        .map(|branch| full_badge_spans(mode, branch))
+        .find(|candidate| spans_width(&candidate.spans) <= budget)
 }
 
-fn full_badge_spans(mode: &ComposerMode, include_branch: bool, include_response: bool) -> BadgeSpans {
+fn full_badge_spans(mode: &ComposerMode, include_branch: bool) -> BadgeSpans {
     let mut spans = Vec::new();
     if include_branch
         && let Some(branch) = mode.branch.as_deref().filter(|branch| !branch.is_empty())
@@ -15932,24 +15918,6 @@ fn full_badge_spans(mode: &ComposerMode, include_branch: bool, include_response:
         tone: vibe_tone(mode.vibe_tone),
         bold: false,
     });
-    let mut response_growth = 0;
-    let response_index = mode.response.filter(|_| include_response).map(|response| {
-        // 턴 종료 줄의 `Completed`와 헷갈리지 않게 Shell과 Diff 설정의 말을 쓴다.
-        const FOLDED: &str = "Collapse";
-        let (label, tone) = match response {
-            ResponseDisplayMode::All => ("Expand", Tone::Plain),
-            ResponseDisplayMode::Completed => (FOLDED, vibe_tone(VibeTone::On)),
-        };
-        response_growth = FOLDED.len() - label.len();
-        spans.push(display_separator_span());
-        let index = spans.len();
-        spans.push(PaintSpan {
-            text: label.to_owned(),
-            tone,
-            bold: false,
-        });
-        index
-    });
     let auto_knowledge_index = mode.auto_knowledge.then(|| {
         spans.push(PaintSpan {
             text: " · ".to_owned(),
@@ -15966,9 +15934,7 @@ fn full_badge_spans(mode: &ComposerMode, include_branch: bool, include_response:
     });
     BadgeSpans {
         spans,
-        response_growth,
         vibe_mode_index: Some(vibe_mode_index),
-        response_index,
         auto_knowledge_index,
         shell_display_mode_index: None,
         diff_display_mode_index: None,
@@ -15980,11 +15946,7 @@ fn full_badge_spans(mode: &ComposerMode, include_branch: bool, include_response:
 /// that picked the candidate knows which rung it settled on.
 struct BadgeSpans {
     spans: Vec<PaintSpan>,
-    /// Columns the response label gains when clicked. A badge shown without that room
-    /// would drop the very label the click just changed.
-    response_growth: usize,
     vibe_mode_index: Option<usize>,
-    response_index: Option<usize>,
     auto_knowledge_index: Option<usize>,
     shell_display_mode_index: Option<usize>,
     diff_display_mode_index: Option<usize>,
@@ -22607,7 +22569,6 @@ mod tests {
             vibe_mode: "On".to_owned(),
             auto_knowledge: false,
             vibe_tone: VibeTone::On,
-            response: None,
             label: label.to_owned(),
             accent,
             model: "GPT-5.6-Terra".to_owned(),
@@ -22620,7 +22581,6 @@ mod tests {
         let mut mode = test_mode(label, accent, fast_mode);
         mode.vibe_mode = "SuperVibe".to_owned();
         mode.vibe_tone = VibeTone::Super;
-        mode.response = Some(ResponseDisplayMode::Completed);
         mode
     }
 
@@ -23684,7 +23644,6 @@ mod tests {
             assert!(find(&frame, "from diff view") < activity_row);
             assert!(frame.lines[activity_row - 1] == PaintLine::blank());
             assert_eq!(pick_on(&frame.lines[activity_row], "SuperVibe"), Some(Pick::VibeMode));
-            assert_eq!(pick_on(&frame.lines[activity_row], "Collapse"), Some(Pick::ResponseDisplayMode));
             assert_eq!(frame.composer_index, Some(activity_row + 1));
         }
 
@@ -23997,7 +23956,7 @@ mod tests {
     }
 
     #[test]
-    fn super_vibe_composer_shows_only_the_response_value() {
+    fn super_vibe_composer_shows_only_the_vibe_name() {
         let mode = super_vibe_mode("Default", ModeAccent::Safe, false);
         let line = input_top_line(80, "", Some(&mode));
         let texts = line
@@ -24012,8 +23971,6 @@ mod tests {
             [
                 "  ",
                 "SuperVibe",
-                " | ",
-                "Collapse",
                 " ",
                 "──"
             ]
@@ -24031,9 +23988,8 @@ mod tests {
         assert!(!painted(&off).contains(" · "));
         mode.auto_knowledge = true;
         let on = input_top_line(120, "", Some(&mode));
-        assert!(painted(&on).contains("* main | SuperVibe | Collapse · Auto Knowledge"));
+        assert!(painted(&on).contains("* main | SuperVibe · Auto Knowledge"));
         assert_eq!(pick_on(&on, "SuperVibe"), Some(Pick::VibeMode));
-        assert_eq!(pick_on(&on, "Collapse"), Some(Pick::ResponseDisplayMode));
         assert_eq!(pick_on(&on, "Auto Knowledge"), Some(Pick::AutoKnowledge));
         for width in [24, 40, 60, 80, 120] {
             assert_eq!(rule_width(&input_top_line(width, "", Some(&mode))), width);
@@ -24106,33 +24062,12 @@ mod tests {
         assert!(!on.iter().any(|(text, _)| text == "View: Chat"));
         assert!(!on.iter().any(|(text, _)| text.starts_with("Response:")));
         assert!(!on.iter().any(|(text, _)| text.starts_with("Fast:")));
-        assert!(on.contains(&("Collapse".to_owned(), Tone::FastOn)));
-        mode.response = Some(ResponseDisplayMode::All);
-        assert!(tones(&mode).contains(&("Expand".to_owned(), Tone::Plain)));
-        // 좁으면 Response, 브랜치 순서로 빼고 누를 수 있는 Vibe는 남긴다.
+        assert!(!on.iter().any(|(text, _)| text == "Collapse" || text == "Expand"));
+        // 좁으면 브랜치를 빼고 누를 수 있는 Vibe는 남긴다.
         mode.branch = Some("main".to_owned());
-        for (budget, expected) in [(29, "* main | SuperVibe | Expand"), (28, "* main | SuperVibe"), (17, "SuperVibe")] {
+        for (budget, expected) in [(18, "* main | SuperVibe"), (17, "SuperVibe")] {
             let shown = fitting_badge_spans(&mode, budget).unwrap().spans;
             assert_eq!(shown.iter().map(|span| span.text.as_str()).collect::<String>(), expected);
-        }
-    }
-
-    /// 누르면 글자 수가 달라진다. 짧은 Expand만 들어가는 폭에서 보이면 누르자마자 사라져
-    /// 되돌릴 수 없으므로, 두 표시는 같은 폭에서 보이고 숨는다.
-    #[test]
-    fn the_response_badge_never_vanishes_when_clicked() {
-        let mut mode = super_vibe_mode("Default", ModeAccent::Safe, false);
-        for branch in [None, Some("main".to_owned())] {
-            mode.branch = branch;
-            for width in 10..120 {
-                let mut shown = |response, label: &str| {
-                    mode.response = Some(response);
-                    let activity = activity_lines("❖ Completed (6s) · 9:24 PM", None, 0.5, width)[0].clone();
-                    [Some(input_top_line(width.into(), "", Some(&mode))), activity_line_with_composer_controls(activity, &mode, None, width)]
-                        .map(|line| line.and_then(|line| pick_on(&line, label)) == Some(Pick::ResponseDisplayMode))
-                };
-                assert_eq!(shown(ResponseDisplayMode::All, "Expand"), shown(ResponseDisplayMode::Completed, "Collapse"), "{width}");
-            }
         }
     }
 
@@ -24225,8 +24160,6 @@ mod tests {
             [
                 "  ",
                 "SuperVibe",
-                " | ",
-                "Collapse",
                 " ",
                 "──"
             ]
@@ -24943,7 +24876,6 @@ mod tests {
                 vibe_mode: "SuperVibe".to_owned(),
                 auto_knowledge: false,
                 vibe_tone: VibeTone::Super,
-                response: Some(ResponseDisplayMode::Completed),
                 label: String::new(),
                 accent: ModeAccent::Calm,
                 model: "Claude Opus 4.8".to_owned(),
