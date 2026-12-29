@@ -270,9 +270,11 @@ async fn run(cli: &Cli, server: &mut BackendServer) -> Result<()> {
         return Ok(());
     };
     let is_resuming = !resume_id.is_empty();
-    if is_resuming {
-        server.prepare_resume_runtime(&resume_id).await?;
-    }
+    let resume_id = if is_resuming {
+        server.prepare_resume_runtime(&resume_id).await?
+    } else {
+        resume_id
+    };
     // The thread being resumed owns the runtime it was recorded under. Only a launch
     // that starts a new session falls back to the Claude-first default.
     let resumed_codex = is_resuming && server.thread_is_codex(&resume_id) && server.has_codex();
@@ -5474,10 +5476,13 @@ async fn resume_thread(
         }
     };
 
-    if let Err(error) = server.prepare_resume_runtime(&thread_id).await {
-        state.push_notice(BlockKind::Error, "Session resume failed", error.to_string());
-        return Ok(false);
-    }
+    let thread_id = match server.prepare_resume_runtime(&thread_id).await {
+        Ok(thread_id) => thread_id,
+        Err(error) => {
+            state.push_notice(BlockKind::Error, "Session resume failed", error.to_string());
+            return Ok(false);
+        }
+    };
 
     match resume_into_state(server, state, renderer, &thread_id, false).await? {
         Switched::Done(queued) => finish_thread_switch(server, state, renderer, queued).await,

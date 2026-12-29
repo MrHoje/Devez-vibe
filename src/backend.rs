@@ -1353,8 +1353,10 @@ impl BackendServer {
         self.route_kind(visible) == RuntimeKind::Codex
     }
 
-    pub async fn prepare_resume_runtime(&mut self, visible: &str) -> Result<()> {
-        let visible = self.canonical_visible(visible);
+    /// Starts the runtime `target` resumes into and returns the id to resume it by.
+    pub async fn prepare_resume_runtime(&mut self, target: &str) -> Result<String> {
+        let visible = self.canonical_visible(target);
+        let left_claude = self.leave_missing_claude_session(&visible).await;
         match self.route_kind(&visible) {
             RuntimeKind::Codex => self.start_codex().await,
             RuntimeKind::OpenCode => self.ensure_open_code().await.map(|_| ()),
@@ -1370,7 +1372,46 @@ impl BackendServer {
         if self.is_mixed_provider_route(&visible) && self.codex.is_none() {
             let _ = self.start_codex().await;
         }
-        Ok(())
+        // 없는 Claude 세션의 id는 이제 어느 대화도 가리키지 않는다.
+        Ok(if left_claude { visible } else { target.to_owned() })
+    }
+
+    /// 다른 런타임에서 Claude로 옮긴 직후 끊기면 연결 기록은 Claude를 가리키는데 대화는
+    /// 저장되지 않아 방이 열리지 않는다. 이때 마지막으로 쓴 다른 런타임으로 되돌린다.
+    async fn leave_missing_claude_session(&self, visible: &str) -> bool {
+        let Some(mut route) = self.route(visible).filter(|route| route.active == RuntimeKind::Claude) else {
+            return false;
+        };
+        let Some(claude_id) = route.claude_id.take() else { return false };
+        let Some(previous) = latest_stored_runtime(&route) else { return false };
+        // 읽기 오류는 대화가 없다는 뜻이 아니므로 연결을 그대로 둔다.
+        let missing = self
+            .claude
+            .request("session/history", json!({ "sessionId": claude_id, "cwd": route.cwd }))
+            .await
+            .is_ok_and(|history| history["data"].as_array().is_some_and(Vec::is_empty));
+        if !missing {
+            return false;
+        }
+        route.active = previous;
+        // 다음에 Claude로 옮기면 새 세션이므로 앞 대화를 처음부터 넘겨받아야 한다.
+        route.claude_seen_through = 0;
+        route.touch();
+        // 런타임이 하나만 남으면 평소 저장에서 빠지므로 직접 덮어쓴다. 실패해도 다음에 열 때 다시 되돌린다.
+        if let Some(path) = self.route_store_path.as_deref() {
+            let _ = merge_routes(path, [(&visible.to_owned(), &route)]);
+        }
+        self.routes.lock().expect("routes mutex").insert(visible.to_owned(), route);
+        self.refresh_aliases();
+        let previous = previous.label();
+        self.pending_events.lock().expect("pending events mutex").push_back(ServerEvent::Notification {
+            method: "warning".to_owned(),
+            params: json!({ "message": tr(
+                format!("Claude 대화가 저장되기 전에 끊겨 이전 {previous} 대화를 열었습니다. Claude에 보낸 질문은 다시 보내세요."),
+                format!("The Claude conversation ended before it was saved, so the earlier {previous} conversation was opened. Send your Claude prompt again."),
+            ) }),
+        });
+        true
     }
 
     pub async fn provider_catalog(&mut self) -> Result<Value> {
@@ -2475,17 +2516,22 @@ fn id_runtime(visible: &str) -> RuntimeKind {
 fn stored_route(route: &Route) -> Option<Route> {
     let mut route = route.clone();
     if route.active == RuntimeKind::Antigravity {
-        route.active = [
-            (RuntimeKind::OpenCode, route.open_code_id.is_some()),
-            (RuntimeKind::Codex, route.codex_id.is_some()),
-            (RuntimeKind::Claude, route.claude_id.is_some()),
-        ]
-        .into_iter()
-        .filter(|(_, present)| *present)
-        .map(|(kind, _)| kind)
-        .max_by_key(|kind| route.seen_through(*kind))?;
+        route.active = latest_stored_runtime(&route)?;
     }
     Some(route)
+}
+
+/// 기록 파일에 남는 런타임 가운데 이 대화가 마지막으로 쓴 것.
+fn latest_stored_runtime(route: &Route) -> Option<RuntimeKind> {
+    [
+        (RuntimeKind::OpenCode, route.open_code_id.is_some()),
+        (RuntimeKind::Codex, route.codex_id.is_some()),
+        (RuntimeKind::Claude, route.claude_id.is_some()),
+    ]
+    .into_iter()
+    .filter(|(_, present)| *present)
+    .map(|(kind, _)| kind)
+    .max_by_key(|kind| route.seen_through(*kind))
 }
 
 fn load_routes(path: &Path) -> HashMap<String, Route> {
@@ -2504,6 +2550,10 @@ fn load_provider_handoff(visible: &str) -> Option<ProviderHandoff> {
 }
 
 fn save_routes(path: &Path, routes: &HashMap<String, Route>) -> Result<()> {
+    merge_routes(path, routes.iter().filter(|(_, route)| route.is_worth_storing()))
+}
+
+fn merge_routes<'a>(path: &Path, routes: impl IntoIterator<Item = (&'a String, &'a Route)>) -> Result<()> {
     // Every room DevezCode opens runs its own dvz, and each one only knows its own
     // threads. Writing just this process's map would drop the sibling rooms' routes,
     // and a dropped route is a room that resumes into the wrong runtime's session.
@@ -2516,7 +2566,7 @@ fn save_routes(path: &Path, routes: &HashMap<String, Route>) -> Result<()> {
         Err(error) if error.kind() == ErrorKind::NotFound => HashMap::new(),
         Err(error) => return Err(error.into()),
     };
-    for (visible, route) in routes.iter().filter(|(_, route)| route.is_worth_storing()) {
+    for (visible, route) in routes {
         let Some(route) = stored_route(route) else { continue };
         let replace = stored.get(visible).is_none_or(|existing| {
             existing.updated_at == 0 || route.updated_at >= existing.updated_at
@@ -3924,6 +3974,59 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
             Some("busy-backing"),
             "옛 대화는 옛 기록을 가리킨다"
         );
+        server.shutdown().await;
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_claude_switch_that_left_no_conversation_reopens_the_previous_runtime() {
+        let root = env::temp_dir().join(format!("dvz-missing-claude-{}-{}", process::id(), store_timestamp()));
+        let bridge = root.join("npm/bridge/claude-agent-sdk-bridge.mjs");
+        fs::create_dir_all(bridge.parent().unwrap()).unwrap();
+        fs::write(
+            &bridge,
+            r#"
+import readline from 'node:readline';
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'shutdown') process.exit(0);
+  console.log(JSON.stringify(params.sessionId === 'unreadable'
+    ? { id, error: { code: -32000, message: 'EBUSY' } }
+    : { id, result: { data: params.sessionId === 'saved' ? [{ id: 'turn' }] : [] } }));
+});
+"#,
+        )
+        .unwrap();
+        let routes = HashMap::from([
+            ("lost-room".to_owned(), route(RuntimeKind::Claude, Some("codex-backing"), Some("lost"))),
+            ("saved-room".to_owned(), route(RuntimeKind::Claude, Some("codex-saved"), Some("saved"))),
+            ("unreadable-room".to_owned(), route(RuntimeKind::Claude, Some("codex-unreadable"), Some("unreadable"))),
+            ("claude:only".to_owned(), route(RuntimeKind::Claude, None, Some("only"))),
+        ]);
+        let path = root.join("session-routes.json");
+        save_routes(&path, &routes).unwrap();
+        let mut server = backend_with_routes(routes);
+        server.route_store_path = Some(path.clone());
+        server.claude = ClaudeServer::new(Path::new("node"), Path::new("claude"), &root).unwrap();
+
+        for kept in ["saved-room", "unreadable-room", "claude:only"] {
+            assert!(!server.leave_missing_claude_session(kept).await, "{kept}");
+            assert_eq!(server.route_kind(kept), RuntimeKind::Claude, "{kept}");
+        }
+        assert!(server.pending_events.lock().unwrap().is_empty());
+
+        // DevezCode는 방을 Claude id로 기억하므로 그 id로 열어도 같은 대화를 찾아야 한다.
+        let visible = server.canonical_visible("claude:lost");
+        assert_eq!(visible, "lost-room");
+        assert!(server.leave_missing_claude_session(&visible).await);
+        assert_eq!(server.resume_id("lost-room"), "codex-backing");
+        assert!(matches!(server.pending_events.lock().unwrap().back(),
+            Some(ServerEvent::Notification { method, .. }) if method == "warning"));
+
+        let stored = load_routes(&path);
+        assert_eq!(stored["lost-room"].active, RuntimeKind::Codex);
+        assert_eq!((stored["lost-room"].claude_id.as_deref(), stored["lost-room"].claude_seen_through), (None, 0));
+        assert_eq!(stored["saved-room"].claude_id.as_deref(), Some("saved"));
         server.shutdown().await;
         fs::remove_dir_all(root).unwrap();
     }
