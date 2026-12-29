@@ -524,7 +524,7 @@ pub struct ComposerMode {
     pub vibe_mode: String,
     pub auto_knowledge: bool,
     pub vibe_tone: VibeTone,
-    /// Shown only under Super Vibe, the one mode it affects.
+    /// Collapse/Expand of the Vibe mode on screen.
     pub response: Option<ResponseDisplayMode>,
     #[allow(dead_code)]
     pub label: String,
@@ -7311,7 +7311,7 @@ pub enum Pick {
     DismissArtifacts,
     /// The Vibe preset applies its response and transcript display settings.
     VibeMode,
-    /// Vibe 옆의 Fold/All: 누를 때마다 서로 바꾼다.
+    /// Vibe 옆의 Collapse/Expand: 누를 때마다 서로 바꾼다.
     ResponseDisplayMode,
     /// Opens the same service-tier picker as `/fast`.
     FastMode,
@@ -8323,7 +8323,7 @@ fn activity_line_with_composer_controls(
         // Keep the design spacing even after leaving the console discrepancy as
         // trailing room; otherwise drop to the next badge rung instead of
         // clipping the tail. The caller falls back to the composer rule.
-        if gap >= extra_total.saturating_add(COMPOSER_MODE_GAP) {
+        if gap >= extra_total.saturating_add(COMPOSER_MODE_GAP + badge.response_growth) {
             let gap = gap.saturating_sub(extra_total);
             let badge_start = line.tail.len() + 2;
             let mut picks = Vec::new();
@@ -15703,7 +15703,7 @@ fn input_top_line_with_controls(
             let remaining = budget
                 .saturating_sub(candidate_width)
                 .saturating_sub(reserved);
-            if remaining >= extra_total {
+            if remaining >= extra_total + candidate.response_growth {
                 budget = remaining.saturating_sub(extra_total);
                 chosen = Some(candidate);
                 break;
@@ -15892,7 +15892,7 @@ fn fitting_badge_spans(mode: &ComposerMode, budget: usize) -> Option<BadgeSpans>
     [(true, true), (true, false), (false, false)]
         .into_iter()
         .map(|(branch, response)| full_badge_spans(mode, branch, response))
-        .find(|candidate| spans_width(&candidate.spans) <= budget)
+        .find(|candidate| spans_width(&candidate.spans) + candidate.response_growth <= budget)
 }
 
 fn full_badge_spans(mode: &ComposerMode, include_branch: bool, include_response: bool) -> BadgeSpans {
@@ -15913,12 +15913,15 @@ fn full_badge_spans(mode: &ComposerMode, include_branch: bool, include_response:
         tone: vibe_tone(mode.vibe_tone),
         bold: false,
     });
+    let mut response_growth = 0;
     let response_index = mode.response.filter(|_| include_response).map(|response| {
+        // 턴 종료 줄의 `Completed`와 헷갈리지 않게 Shell과 Diff 설정의 말을 쓴다.
+        const FOLDED: &str = "Collapse";
         let (label, tone) = match response {
-            // 턴 종료 줄의 `Completed`와 헷갈리지 않게 Fold라고 쓴다.
-            ResponseDisplayMode::All => ("All", Tone::Plain),
-            ResponseDisplayMode::Completed => ("Fold", vibe_tone(VibeTone::On)),
+            ResponseDisplayMode::All => ("Expand", Tone::Plain),
+            ResponseDisplayMode::Completed => (FOLDED, vibe_tone(VibeTone::On)),
         };
+        response_growth = FOLDED.len() - label.len();
         spans.push(display_separator_span());
         let index = spans.len();
         spans.push(PaintSpan {
@@ -15944,6 +15947,7 @@ fn full_badge_spans(mode: &ComposerMode, include_branch: bool, include_response:
     });
     BadgeSpans {
         spans,
+        response_growth,
         vibe_mode_index: Some(vibe_mode_index),
         response_index,
         auto_knowledge_index,
@@ -15957,6 +15961,9 @@ fn full_badge_spans(mode: &ComposerMode, include_branch: bool, include_response:
 /// that picked the candidate knows which rung it settled on.
 struct BadgeSpans {
     spans: Vec<PaintSpan>,
+    /// Columns the response label gains when clicked. A badge shown without that room
+    /// would drop the very label the click just changed.
+    response_growth: usize,
     vibe_mode_index: Option<usize>,
     response_index: Option<usize>,
     auto_knowledge_index: Option<usize>,
@@ -23658,7 +23665,7 @@ mod tests {
             assert!(find(&frame, "from diff view") < activity_row);
             assert!(frame.lines[activity_row - 1] == PaintLine::blank());
             assert_eq!(pick_on(&frame.lines[activity_row], "SuperVibe"), Some(Pick::VibeMode));
-            assert_eq!(pick_on(&frame.lines[activity_row], "Fold"), Some(Pick::ResponseDisplayMode));
+            assert_eq!(pick_on(&frame.lines[activity_row], "Collapse"), Some(Pick::ResponseDisplayMode));
             assert_eq!(frame.composer_index, Some(activity_row + 1));
         }
 
@@ -23987,7 +23994,7 @@ mod tests {
                 "  ",
                 "SuperVibe",
                 " | ",
-                "Fold",
+                "Collapse",
                 " ",
                 "──"
             ]
@@ -24005,9 +24012,9 @@ mod tests {
         assert!(!painted(&off).contains(" · "));
         mode.auto_knowledge = true;
         let on = input_top_line(120, "", Some(&mode));
-        assert!(painted(&on).contains("* main | SuperVibe | Fold · Auto Knowledge"));
+        assert!(painted(&on).contains("* main | SuperVibe | Collapse · Auto Knowledge"));
         assert_eq!(pick_on(&on, "SuperVibe"), Some(Pick::VibeMode));
-        assert_eq!(pick_on(&on, "Fold"), Some(Pick::ResponseDisplayMode));
+        assert_eq!(pick_on(&on, "Collapse"), Some(Pick::ResponseDisplayMode));
         assert_eq!(pick_on(&on, "Auto Knowledge"), Some(Pick::AutoKnowledge));
         for width in [24, 40, 60, 80, 120] {
             assert_eq!(rule_width(&input_top_line(width, "", Some(&mode))), width);
@@ -24080,14 +24087,33 @@ mod tests {
         assert!(!on.iter().any(|(text, _)| text == "View: Chat"));
         assert!(!on.iter().any(|(text, _)| text.starts_with("Response:")));
         assert!(!on.iter().any(|(text, _)| text.starts_with("Fast:")));
-        assert!(on.contains(&("Fold".to_owned(), Tone::FastOn)));
+        assert!(on.contains(&("Collapse".to_owned(), Tone::FastOn)));
         mode.response = Some(ResponseDisplayMode::All);
-        assert!(tones(&mode).contains(&("All".to_owned(), Tone::Plain)));
+        assert!(tones(&mode).contains(&("Expand".to_owned(), Tone::Plain)));
         // 좁으면 Response, 브랜치 순서로 빼고 누를 수 있는 Vibe는 남긴다.
         mode.branch = Some("main".to_owned());
-        for (budget, expected) in [(24, "* main | SuperVibe | All"), (23, "* main | SuperVibe"), (17, "SuperVibe")] {
+        for (budget, expected) in [(29, "* main | SuperVibe | Expand"), (28, "* main | SuperVibe"), (17, "SuperVibe")] {
             let shown = fitting_badge_spans(&mode, budget).unwrap().spans;
             assert_eq!(shown.iter().map(|span| span.text.as_str()).collect::<String>(), expected);
+        }
+    }
+
+    /// 누르면 글자 수가 달라진다. 짧은 Expand만 들어가는 폭에서 보이면 누르자마자 사라져
+    /// 되돌릴 수 없으므로, 두 표시는 같은 폭에서 보이고 숨는다.
+    #[test]
+    fn the_response_badge_never_vanishes_when_clicked() {
+        let mut mode = super_vibe_mode("Default", ModeAccent::Safe, false);
+        for branch in [None, Some("main".to_owned())] {
+            mode.branch = branch;
+            for width in 10..120 {
+                let mut shown = |response, label: &str| {
+                    mode.response = Some(response);
+                    let activity = activity_lines("❖ Completed (6s) · 9:24 PM", None, 0.5, width)[0].clone();
+                    [Some(input_top_line(width.into(), "", Some(&mode))), activity_line_with_composer_controls(activity, &mode, None, width)]
+                        .map(|line| line.and_then(|line| pick_on(&line, label)) == Some(Pick::ResponseDisplayMode))
+                };
+                assert_eq!(shown(ResponseDisplayMode::All, "Expand"), shown(ResponseDisplayMode::Completed, "Collapse"), "{width}");
+            }
         }
     }
 
@@ -24181,7 +24207,7 @@ mod tests {
                 "  ",
                 "SuperVibe",
                 " | ",
-                "Fold",
+                "Collapse",
                 " ",
                 "──"
             ]

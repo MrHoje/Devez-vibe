@@ -23,15 +23,15 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Response 설정의 Completed를 작업 완료 표시와 헷갈리지 않게 Fold로 바꾸고, 입력창 위의 Fold나 All을 누르면 서로 바뀝니다.",
-    "Vibe On과 Off에서도 Fold를 쓸 수 있습니다. 답변이 끝나면 진행 글과 도구, 명령, 파일 변경을 ▸ Worked for 한 줄로 접고, Fold와 All은 Vibe 모드마다 따로 기억합니다.",
+    "Response 설정의 All과 Completed를 Shell, Diff 설정과 같은 말인 Expand와 Collapse로 바꾸고, 입력창 위에서 누르면 서로 바뀝니다.",
+    "Vibe On과 Off에서도 Collapse를 쓸 수 있습니다. 답변이 끝나면 진행 글과 도구, 명령, 파일 변경을 ▸ Worked for 한 줄로 접고, Collapse와 Expand는 Vibe 모드마다 따로 기억합니다.",
     "Vibe On과 Off에서 답변이 끝나면 진행 글이 도구 줄 위로 몰려 순서가 바뀌던 문제를 고쳤습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "The Response setting's Completed is now called Fold so it no longer reads like a finished-task label, and clicking Fold or All above the input switches between them.",
-    "Fold now works in Vibe On and Off too. When an answer finishes, progress text, tools, commands, and file changes fold into one ▸ Worked for line, and each Vibe mode remembers its own Fold or All.",
+    "The Response setting's All and Completed are now called Expand and Collapse, the same words the Shell and Diff settings use, and clicking either one above the input switches between them.",
+    "Collapse now works in Vibe On and Off too. When an answer finishes, progress text, tools, commands, and file changes fold into one ▸ Worked for line, and each Vibe mode remembers its own Collapse or Expand.",
     "Fixed progress text jumping above the tool rows when an answer finished in Vibe On and Off.",
 ];
 

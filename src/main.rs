@@ -9368,7 +9368,7 @@ mod tests {
     }
 
     #[test]
-    fn clicking_the_response_badge_toggles_and_persists_fold_and_all() {
+    fn clicking_the_response_badge_toggles_and_persists_collapse_and_expand() {
         let mut state = starting_state();
         let before = state.response_display_mode();
 

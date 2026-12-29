@@ -210,7 +210,7 @@ impl VibeMode {
         }
     }
 
-    /// Fold/All을 모드마다 저장하는 키. Super Vibe는 이 모드에서만 접던 때의 키를 이어 쓴다.
+    /// Collapse/Expand를 모드마다 저장하는 키. Super Vibe는 이 모드에서만 접던 때의 키를 이어 쓴다.
     pub const fn response_display_key(self) -> &'static str {
         match self {
             Self::Normal => "response_display_mode_off",
@@ -2000,7 +2000,7 @@ impl DisplaySetting {
 
     fn choices(self) -> &'static [&'static str] {
         match self {
-            Self::Response => &["All", "Fold"],
+            Self::Response => &["Expand", "Collapse"],
             Self::Shell | Self::Diff => &["Hide", "Collapse", "Expand"],
             Self::AutoKnowledge | Self::PromptSuggestions | Self::ClaudeApi => &["On", "Off"],
             Self::Language => &["Korean", "English"],
@@ -4486,7 +4486,7 @@ pub struct AppState {
     activity_notice: Option<(String, Instant, Duration)>,
     status_metadata_refreshed_at: Instant,
     response_length: ResponseLength,
-    /// Fold/All of each Vibe mode, in `PICKER_CHOICES` order.
+    /// Collapse/Expand of each Vibe mode, in `PICKER_CHOICES` order.
     response_display_modes: [ResponseDisplayMode; 3],
     vibe_mode: VibeMode,
     conversation_view: ConversationView,
@@ -12848,8 +12848,8 @@ impl AppState {
                     BlockKind::System,
                     "Commands",
                     tr(
-                        format!("/provider [claude|codex|opencode|antigravity]  provider 선택\n/provider [claude|codex|opencode|antigravity] MODEL  provider와 모델 선택\n/model [MODEL] [EFFORT]  현재 provider의 모델과 effort 선택\n{provider_help}{fast_help}/auto-knowledge [on|off]  지식 자동 기록 켜기·끄기\n{effort_help}/Response [All|Fold]  끝난 턴 접기\n/shell [hide|collapse|expand]  Shell 표시 방식\n/diff [hide|collapse|expand]  Diff 표시 방식\n/vibemode [off|on|super]  응답·Shell·Diff 표시 한 번에 설정\n/theme [minimal|soft|dark|gray|softpink|midnight]  화면 테마\n/language [korean|english]  화면 언어\n/skin  모델 색 스킨\n/agent [builder|planner|goal-runner|reviewer|researcher]  에이전트 역할 선택\n/statusline  하단 상태줄 항목 표시\n/side-panel  우측 사이드패널 열기·닫기\n{integration_help}/btw [MESSAGE]  임시 사이드 대화\n/compact  컨텍스트 압축\n/copy  마지막 답변 복사\n/worktree [NAME]  git 작업 트리에서 대화 이어 가기\n/resume [SESSION]  이전 세션 선택\n/continue  /resume 별칭\n{rename_help}/new  새 대화\n/clear  /new 별칭\n{login_help}/status  현재 설정\n/usage  사용 한도\n/quit  종료\n/exit  /quit 별칭\n\n$  Plugin·Skill·App 검색\n@  Plugin·Skill·파일·폴더 검색\nEsc 또는 Ctrl+C  실행 중단\nCtrl+Enter / Shift+Enter  줄바꿈\nTab  에이전트 역할 전환\nAlt+Enter  응답 중 프롬프트 대기열에 추가\nCtrl+Z / Ctrl+Y  입력 실행 취소·다시 실행\nCtrl+S  입력 초안 보관·되돌리기\nCtrl+R  프롬프트 이력 검색\nShift+Space 또는 Alt+W  작업 단계 접기/펴기\nAlt+P  우측 사이드패널 열기·닫기(폭은 패널 머리글의 [◀][▶])\nShift+Tab  Claude 권한 모드 전환"),
-                        format!("/provider [claude|codex|opencode|antigravity]  Select a provider\n/provider [claude|codex|opencode|antigravity] MODEL  Select a provider and model\n/model [MODEL] [EFFORT]  Select the current provider's model and effort\n{provider_help}{fast_help}/auto-knowledge [on|off]  Turn automatic knowledge recording on or off\n{effort_help}/Response [All|Fold]  Fold finished turns\n/shell [hide|collapse|expand]  Shell display\n/diff [hide|collapse|expand]  Diff display\n/vibemode [off|on|super]  Set response, shell, and diff display at once\n/theme [minimal|soft|dark|gray|softpink|midnight]  Screen theme\n/language [korean|english]  Screen language\n/skin  Model color skin\n/agent [builder|planner|goal-runner|reviewer|researcher]  Choose the agent role\n/statusline  Status line items\n/side-panel  Open or close the right side panel\n{integration_help}/btw [MESSAGE]  Ephemeral side conversation\n/compact  Compact the context\n/copy  Copy the last response\n/worktree [NAME]  Continue the conversation in a git worktree\n/resume [SESSION]  Pick an earlier session\n/continue  Alias for /resume\n{rename_help}/new  New conversation\n/clear  Alias for /new\n{login_help}/status  Current settings\n/usage  Usage limits\n/quit  Quit\n/exit  Alias for /quit\n\n$  Search plugins, skills, and apps\n@  Search plugins, skills, files, and folders\nEsc or Ctrl+C  Stop the run\nCtrl+Enter / Shift+Enter  New line\nTab  Switch the agent role\nAlt+Enter  Queue a prompt while a response runs\nCtrl+Z / Ctrl+Y  Undo or redo input\nCtrl+S  Stash or restore the input draft\nCtrl+R  Search prompt history\nShift+Space or Alt+W  Collapse or expand task steps\nAlt+P  Open or close the right side panel (resize with [◀][▶] in the panel header)\nShift+Tab  Switch the Claude permission mode"),
+                        format!("/provider [claude|codex|opencode|antigravity]  provider 선택\n/provider [claude|codex|opencode|antigravity] MODEL  provider와 모델 선택\n/model [MODEL] [EFFORT]  현재 provider의 모델과 effort 선택\n{provider_help}{fast_help}/auto-knowledge [on|off]  지식 자동 기록 켜기·끄기\n{effort_help}/Response [Expand|Collapse]  끝난 턴 접기\n/shell [hide|collapse|expand]  Shell 표시 방식\n/diff [hide|collapse|expand]  Diff 표시 방식\n/vibemode [off|on|super]  응답·Shell·Diff 표시 한 번에 설정\n/theme [minimal|soft|dark|gray|softpink|midnight]  화면 테마\n/language [korean|english]  화면 언어\n/skin  모델 색 스킨\n/agent [builder|planner|goal-runner|reviewer|researcher]  에이전트 역할 선택\n/statusline  하단 상태줄 항목 표시\n/side-panel  우측 사이드패널 열기·닫기\n{integration_help}/btw [MESSAGE]  임시 사이드 대화\n/compact  컨텍스트 압축\n/copy  마지막 답변 복사\n/worktree [NAME]  git 작업 트리에서 대화 이어 가기\n/resume [SESSION]  이전 세션 선택\n/continue  /resume 별칭\n{rename_help}/new  새 대화\n/clear  /new 별칭\n{login_help}/status  현재 설정\n/usage  사용 한도\n/quit  종료\n/exit  /quit 별칭\n\n$  Plugin·Skill·App 검색\n@  Plugin·Skill·파일·폴더 검색\nEsc 또는 Ctrl+C  실행 중단\nCtrl+Enter / Shift+Enter  줄바꿈\nTab  에이전트 역할 전환\nAlt+Enter  응답 중 프롬프트 대기열에 추가\nCtrl+Z / Ctrl+Y  입력 실행 취소·다시 실행\nCtrl+S  입력 초안 보관·되돌리기\nCtrl+R  프롬프트 이력 검색\nShift+Space 또는 Alt+W  작업 단계 접기/펴기\nAlt+P  우측 사이드패널 열기·닫기(폭은 패널 머리글의 [◀][▶])\nShift+Tab  Claude 권한 모드 전환"),
+                        format!("/provider [claude|codex|opencode|antigravity]  Select a provider\n/provider [claude|codex|opencode|antigravity] MODEL  Select a provider and model\n/model [MODEL] [EFFORT]  Select the current provider's model and effort\n{provider_help}{fast_help}/auto-knowledge [on|off]  Turn automatic knowledge recording on or off\n{effort_help}/Response [Expand|Collapse]  Collapse finished turns\n/shell [hide|collapse|expand]  Shell display\n/diff [hide|collapse|expand]  Diff display\n/vibemode [off|on|super]  Set response, shell, and diff display at once\n/theme [minimal|soft|dark|gray|softpink|midnight]  Screen theme\n/language [korean|english]  Screen language\n/skin  Model color skin\n/agent [builder|planner|goal-runner|reviewer|researcher]  Choose the agent role\n/statusline  Status line items\n/side-panel  Open or close the right side panel\n{integration_help}/btw [MESSAGE]  Ephemeral side conversation\n/compact  Compact the context\n/copy  Copy the last response\n/worktree [NAME]  Continue the conversation in a git worktree\n/resume [SESSION]  Pick an earlier session\n/continue  Alias for /resume\n{rename_help}/new  New conversation\n/clear  Alias for /new\n{login_help}/status  Current settings\n/usage  Usage limits\n/quit  Quit\n/exit  Alias for /quit\n\n$  Search plugins, skills, and apps\n@  Search plugins, skills, files, and folders\nEsc or Ctrl+C  Stop the run\nCtrl+Enter / Shift+Enter  New line\nTab  Switch the agent role\nAlt+Enter  Queue a prompt while a response runs\nCtrl+Z / Ctrl+Y  Undo or redo input\nCtrl+S  Stash or restore the input draft\nCtrl+R  Search prompt history\nShift+Space or Alt+W  Collapse or expand task steps\nAlt+P  Open or close the right side panel (resize with [◀][▶] in the panel header)\nShift+Tab  Switch the Claude permission mode"),
                     ),
                 ));
                 Action::None
@@ -13154,15 +13154,19 @@ impl AppState {
                 Action::None
             }
             "/Response" | "/response" if parts.len() == 2 => {
-                // 이름을 Fold로 바꾸기 전에 쓰던 값도 계속 받는다.
-                let value = if parts[1].eq_ignore_ascii_case("completed") { "Fold" } else { parts[1] };
+                // 이름을 바꾸기 전에 쓰던 값도 계속 받는다.
+                let value = match parts[1].to_ascii_lowercase().as_str() {
+                    "all" => "Expand",
+                    "completed" | "fold" => "Collapse",
+                    _ => parts[1],
+                };
                 self.set_display_setting(DisplaySetting::Response, value)
             }
             "/Response" | "/response" => {
                 self.committed.push(Block::new(
                     BlockKind::Error,
                     "Usage",
-                    "/Response [All|Fold]",
+                    "/Response [Expand|Collapse]",
                 ));
                 Action::None
             }
@@ -17373,7 +17377,7 @@ impl AppState {
         self.response_display_modes[vibe.picker_index()] == ResponseDisplayMode::Completed
     }
 
-    /// 화면에 보이는 Vibe 모드의 Fold/All만 바꾼다.
+    /// 화면에 보이는 Vibe 모드의 Collapse/Expand만 바꾼다.
     fn set_response_display_mode(&mut self, mode: ResponseDisplayMode) -> Action {
         let vibe = self.shown_vibe_mode();
         self.response_display_modes[vibe.picker_index()] = mode;
@@ -24836,7 +24840,7 @@ mod tests {
         assert!(state.view().subagent_view.unwrap().fold_progress_groups);
     }
 
-    /// Fold와 All은 Vibe 모드마다 따로 기억한다.
+    /// Collapse와 Expand는 Vibe 모드마다 따로 기억한다.
     #[test]
     fn each_vibe_mode_keeps_its_own_fold_setting() {
         let mut state = test_state();
@@ -24898,7 +24902,7 @@ mod tests {
         let overlay = state.overlay_view().expect("Response picker");
         let slider = overlay.slider.expect("Response choices");
         assert_eq!(overlay.title, "Response");
-        assert_eq!(slider.efforts, ["All", "Fold"]);
+        assert_eq!(slider.efforts, ["Expand", "Collapse"]);
         assert_eq!(slider.selected, 1);
         assert_eq!(
             slider.detail.as_deref(),
@@ -24916,14 +24920,18 @@ mod tests {
         ));
         assert_eq!(state.response_display_mode(), ResponseDisplayMode::All);
 
-        for command in ["/response fold", "/response Completed"] {
-            state.set_response_display_mode(ResponseDisplayMode::All);
+        let (open, folded) = (ResponseDisplayMode::All, ResponseDisplayMode::Completed);
+        for (command, before, after) in [
+            ("/response collapse", open, folded),
+            ("/response Fold", open, folded),
+            ("/response Completed", open, folded),
+            ("/response expand", folded, open),
+            ("/response All", folded, open),
+        ] {
+            state.set_response_display_mode(before);
             let action = state.run_slash_command(command);
-            assert!(matches!(
-                action,
-                Action::PersistResponseDisplayMode(VibeMode::Vibe, ResponseDisplayMode::Completed)
-            ));
-            assert_eq!(state.response_display_mode(), ResponseDisplayMode::Completed);
+            assert!(matches!(action, Action::PersistResponseDisplayMode(VibeMode::Vibe, mode) if mode == after), "{command}");
+            assert_eq!(state.response_display_mode(), after, "{command}");
         }
     }
 
