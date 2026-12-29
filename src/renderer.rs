@@ -38,7 +38,7 @@ use crate::{
     },
     state::{
         CHECKED_BOX, attachment_labels, COMPLETION_TAB_MARKER, DiffDisplayMode, QUESTION_TAB_CURSOR,
-        QUESTION_TAB_SEPARATOR, ShellDisplayMode, VibeMode,
+        QUESTION_TAB_SEPARATOR, ResponseDisplayMode, ShellDisplayMode, VibeMode,
     },
     syntax::{self, SyntaxKind},
     terminal_width::{
@@ -153,6 +153,7 @@ pub struct Block {
     children: Vec<Block>,
     assistant_phase: AssistantPhase,
     response_duration: Option<Duration>,
+    response_finished_at: Option<chrono::DateTime<chrono::Local>>,
     pub(crate) response_agent: Option<AgentMode>,
 }
 
@@ -163,6 +164,8 @@ pub struct ProviderHandoffBlock {
     pub title: String,
     pub body: String,
     pub response_duration_ms: Option<u64>,
+    /// Unix seconds.
+    pub response_finished_at: Option<i64>,
 }
 
 impl ProviderHandoffBlock {
@@ -191,6 +194,7 @@ impl ProviderHandoffBlock {
             response_duration_ms: block
                 .response_duration
                 .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
+            response_finished_at: block.response_finished_at.map(|at| at.timestamp()),
         })
     }
 }
@@ -258,6 +262,7 @@ impl Block {
             children: Vec::new(),
             assistant_phase: AssistantPhase::Unknown,
             response_duration: None,
+            response_finished_at: None,
             response_agent: None,
         }
     }
@@ -291,6 +296,15 @@ impl Block {
 
     pub const fn response_duration(&self) -> Option<Duration> {
         self.response_duration
+    }
+
+    pub fn set_response_finished_at(&mut self, at: Option<chrono::DateTime<chrono::Local>>) {
+        self.response_finished_at = at;
+    }
+
+    #[cfg(test)]
+    pub const fn response_finished_at(&self) -> Option<chrono::DateTime<chrono::Local>> {
+        self.response_finished_at
     }
 
     pub fn question_answers(answers: Vec<(String, String)>) -> Self {
@@ -512,6 +526,8 @@ pub struct ComposerMode {
     pub vibe_mode: String,
     pub auto_knowledge: bool,
     pub vibe_tone: VibeTone,
+    /// Shown only under Super Vibe, the one mode it affects.
+    pub response: Option<ResponseDisplayMode>,
     #[allow(dead_code)]
     pub label: String,
     #[allow(dead_code)]
@@ -6596,10 +6612,10 @@ fn compact_split_activity_spacer(frame: &mut Frame) {
     frame.activity_index = Some(start);
 }
 
-/// The elapsed time a prompt hands to the fold line of its own answer, asked of
-/// either block. A turn that started without a prompt keeps its time on the group,
+/// The block whose elapsed time goes on the fold line of a prompt's own answer,
+/// asked of either block. A turn that started without a prompt keeps its time on the group,
 /// and that one is never replaced by an earlier prompt's.
-fn folded_prompt_time(history: &[Block], block: &Block) -> Option<Duration> {
+fn folded_time_holder<'a>(history: &'a [Block], block: &'a Block) -> Option<&'a Block> {
     let index = history.iter().position(|other| other.id() == block.id())?;
     let ends = |other: &&Block| {
         matches!(other.kind, BlockKind::User | BlockKind::ProgressGroup)
@@ -6607,18 +6623,16 @@ fn folded_prompt_time(history: &[Block], block: &Block) -> Option<Duration> {
     };
     match block.kind {
         BlockKind::User => {
-            let time = block.response_duration()?;
+            block.response_duration()?;
             let next = history[index + 1..].iter().find(ends)?;
-            (matches!(next.kind, BlockKind::ProgressGroup) && next.response_duration().is_none()).then_some(time)
+            (matches!(next.kind, BlockKind::ProgressGroup) && next.response_duration().is_none()).then_some(block)
         }
         // Only a prompt carries a time, so any other neighbour answers `None`.
-        BlockKind::ProgressGroup => block.response_duration().or_else(|| {
-            history[..index]
-                .iter()
-                .rfind(ends)
-                .filter(|previous| matches!(previous.kind, BlockKind::User))?
-                .response_duration()
-        }),
+        BlockKind::ProgressGroup if block.response_duration().is_some() => Some(block),
+        BlockKind::ProgressGroup => history[..index]
+            .iter()
+            .rfind(ends)
+            .filter(|previous| matches!(previous.kind, BlockKind::User) && previous.response_duration().is_some()),
         _ => None,
     }
 }
@@ -6634,15 +6648,21 @@ fn folded_history_lines(
     fold_progress_groups: bool,
     expanded: bool,
 ) -> Vec<PaintLine> {
-    let time = fold_progress_groups.then(|| folded_prompt_time(history, block)).flatten();
-    if time.is_some() && matches!(block.kind, BlockKind::User) {
+    let holder = fold_progress_groups.then(|| folded_time_holder(history, block)).flatten();
+    if holder.is_some() && matches!(block.kind, BlockKind::User) {
         let mut prompt = block.clone();
         prompt.response_duration = None;
         return block_group_lines(&prompt, width, shell_display_mode, diff_display_mode, expanded);
     }
     let mut lines = block_group_lines(block, width, shell_display_mode, diff_display_mode, expanded);
-    if let Some(time) = time {
-        set_fold_label(&mut lines[0], block.id(), format!("Worked for {}", format_elapsed(time.as_secs())));
+    if let Some(holder) = holder
+        && let Some(time) = holder.response_duration
+    {
+        let mut label = format!("Worked for {}", format_elapsed(time.as_secs()));
+        if let Some(at) = holder.response_finished_at {
+            label.push_str(&format!(" · {}", format_clock_time(at)));
+        }
+        set_fold_label(&mut lines[0], block.id(), label);
     }
     lines
 }
@@ -6938,6 +6958,10 @@ const RESPONSE_BULLET_PREFIX: &str = "• ";
 const QUOTE_PREFIX: &str = "  │ ";
 /// 답변이 인용으로 시작하면 응답 점 바로 뒤에 두는 막대.
 const QUOTE_BAR: &str = "│ ";
+/// 코드 블록의 왼쪽 세로선. 응답 점과 폭이 같아 코드의 위치가 본문과 맞는다.
+const CODE_RAIL_PREFIX: &str = "▎ ";
+/// 코드 블록의 가장 긴 줄 오른쪽에 두는 여백.
+const CODE_BLOCK_RIGHT_GAP: usize = 3;
 /// 답변 끝의 결론 줄 앞에 붙는 막대.
 const CONCLUSION_PREFIX: &str = "  ▌ ";
 /// 결론 줄은 Builder만 쓰므로 막대와 제목도 Builder 색이다.
@@ -7149,6 +7173,8 @@ enum Tone {
     UserPromptHalf,
     AssistantBubble,
     AssistantBubbleHalf,
+    /// 코드 블록 줄의 오른쪽 여백. 이 조각이 있는 줄은 코드 배경으로 칠한다.
+    CodeBlock,
     Model56,
     ModelAstra,
     ModelSol,
@@ -7509,7 +7535,7 @@ fn shimmer_spans_with_band(label: &str, phase: f32, base: Rgb, band: f32) -> Vec
 /// Three dots circling all four braille rows, so the glyph averages out level with
 /// the text beside it. DevezCode's phone view replaces them with its own frames:
 /// every glyph here must be in `activitySpinnerGlyphs` in its `remote.js`.
-const WORKING_SPINNER: [&str; 8] = ["⠙", "⠸", "⢰", "⣠", "⣄", "⡆", "⠇", "⠋"];
+pub(crate) const WORKING_SPINNER: [&str; 8] = ["⠙", "⠸", "⢰", "⣠", "⣄", "⡆", "⠇", "⠋"];
 
 /// Foreground activity labels that carry the loader glyph.
 const SPINNING_ACTIVITY_LABELS: [&str; 3] = ["Working..", "Compacting..", "Restarting.."];
@@ -8346,6 +8372,10 @@ fn selectable_content_columns(line: &PaintLine) -> Option<Range<usize>> {
         let start = UnicodeWidthStr::width(line.prefix.as_str());
         return Some(start..content.end.max(start));
     }
+    if line.prefix == CODE_RAIL_PREFIX {
+        let start = UnicodeWidthStr::width(CODE_RAIL_PREFIX);
+        return Some(start..content.end.max(start));
+    }
     // 결론과 인용 막대는 장식이라 복사하지 않는다. 두 막대와 응답 점 뒤의 막대는 폭이 같다.
     if matches!(
         (line.prefix.as_str(), line.prefix_tone),
@@ -8412,7 +8442,8 @@ fn bubble_content_columns(line: &PaintLine) -> Range<usize> {
         .iter()
         .rev()
         .take_while(|span| {
-            span.tone == Tone::AssistantBubble && span.text.chars().all(|ch| ch == ' ')
+            matches!(span.tone, Tone::AssistantBubble | Tone::CodeBlock)
+                && span.text.chars().all(|ch| ch == ' ')
         })
         .map(|span| UnicodeWidthStr::width(span.text.as_str()))
         .sum();
@@ -12852,7 +12883,9 @@ fn progress_group_body_lines(block: &Block, width: u16) -> Vec<PaintLine> {
     }
     if !chat_layout() {
         for line in &mut body {
-            if UnicodeWidthStr::width(line.prefix.as_str()) <= UnicodeWidthStr::width(FOLD_RAIL_PREFIX) {
+            if line.prefix != CODE_RAIL_PREFIX
+                && UnicodeWidthStr::width(line.prefix.as_str()) <= UnicodeWidthStr::width(FOLD_RAIL_PREFIX)
+            {
                 line.prefix = FOLD_RAIL_PREFIX.to_owned();
                 line.prefix_tone = FOLD_RAIL_TONE;
             }
@@ -13134,6 +13167,7 @@ fn block_lines_with_mode_at(
     }
 
     let mut fence = 0;
+    let mut code_start = 0;
     let mut code_language = String::new();
     let body = if conversational {
         without_stray_leading_spaces(without_leading_english_filler(&block.body, streaming))
@@ -13173,6 +13207,11 @@ fn block_lines_with_mode_at(
         if let Some(next) = next_code_fence(fence, trimmed) {
             // 닫는 울타리에는 언어 이름이 없어 이전 언어도 함께 지워진다.
             code_language = trimmed.trim_start_matches('`').trim().to_ascii_lowercase();
+            if fence == 0 {
+                code_start = lines.len();
+            } else if next == 0 {
+                frame_code_block(&mut lines, code_start, conversational_width);
+            }
             fence = next;
             line_index += 1;
             continue;
@@ -13187,44 +13226,45 @@ fn block_lines_with_mode_at(
         };
 
         if fence > 0 {
-            let (prefix, prefix_tone) =
-                body_prefix(&mut first_content, marker, tone, "  ", Tone::Muted);
+            // 말풍선 배치에는 응답 점이 없으므로 첫 줄에도 선을 긋는다.
+            let bullet = std::mem::take(&mut first_content) && !chat_layout;
             let path = raw_line.trim();
             // 경로만 담은 코드 블록 줄도 백틱 경로처럼 누르면 연다. 셸 블록의 명령 줄과 프롬프트(`C:\>`)는 링크하지 않는다.
-            if matches!(code_language.as_str(), "" | "text")
+            let is_path = matches!(code_language.as_str(), "" | "text")
                 && is_windows_drive_path(path)
-                && !path.contains(|ch: char| ch.is_control() || "<>|\"*?".contains(ch))
-            {
-                let mut path_lines = styled_lines(
-                    &prefix,
-                    prefix_tone,
-                    vec![PaintSpan {
-                        text: path.to_owned(),
-                        tone: Tone::MarkdownLink,
-                        bold: false,
-                    }],
-                    Tone::Code,
-                    false,
-                    conversational_width,
-                    false,
-                );
-                attach_markdown_link_picks(
-                    &mut path_lines,
-                    &[(path.to_owned(), markdown_link_open_target(path))],
-                );
-                lines.extend(path_lines);
-                line_index += 1;
-                continue;
-            }
-            lines.extend(styled_lines(
-                &prefix,
-                prefix_tone,
-                highlight_code(raw_line, &code_language),
+                && !path.contains(|ch: char| ch.is_control() || "<>|\"*?".contains(ch));
+            let spans = if is_path {
+                vec![PaintSpan {
+                    text: path.to_owned(),
+                    tone: Tone::MarkdownLink,
+                    bold: false,
+                }]
+            } else {
+                highlight_code(raw_line, &code_language)
+            };
+            let mut rows = styled_lines(
+                CODE_RAIL_PREFIX,
+                Tone::Border,
+                spans,
                 Tone::Code,
                 false,
                 conversational_width,
                 expand_circled && code_language == "text" && allows_decimal_expansion(raw_line),
-            ));
+            );
+            if is_path {
+                attach_markdown_link_picks(
+                    &mut rows,
+                    &[(path.to_owned(), markdown_link_open_target(path))],
+                );
+            }
+            for row in &mut rows {
+                row.prefix = CODE_RAIL_PREFIX.to_owned();
+            }
+            if bullet {
+                rows[0].prefix = marker.to_owned();
+                rows[0].prefix_tone = tone;
+            }
+            lines.extend(rows);
         } else if let Some(separator) = raw_lines.get(line_index + 1)
             && let Some(alignments) = markdown_table_alignments(separator)
             && let Some(header) = markdown_table_row(raw_line, alignments.len())
@@ -13412,12 +13452,45 @@ fn block_lines_with_mode_at(
         }
         line_index += 1;
     }
+    if fence > 0 {
+        frame_code_block(&mut lines, code_start, conversational_width);
+    }
 
     if chat_layout {
         assistant_chat_bubble_lines(lines)
     } else {
         lines.push(PaintLine::blank());
         lines
+    }
+}
+
+/// `start`부터의 코드 줄을 가장 긴 줄에 맞춘 한 상자로 만들고 위아래에 여백 줄을 둔다.
+fn frame_code_block(lines: &mut Vec<PaintLine>, start: usize, width: u16) {
+    let Some(longest) = lines[start..].iter().map(painted_line_width).max() else {
+        return;
+    };
+    let right = (longest + CODE_BLOCK_RIGHT_GAP)
+        .min(usize::from(width).saturating_sub(1))
+        .max(longest);
+    let padding = || PaintLine {
+        prefix: CODE_RAIL_PREFIX.to_owned(),
+        prefix_tone: Tone::Border,
+        text: String::new(),
+        tone: Tone::Code,
+        bold: false,
+        tool_heading: None,
+        pick: None,
+        // 다음 줄과 이어 두어, 복사한 글에 여백이 빈 줄로 들어가지 않게 한다.
+        tail: vec![copy_join_span(0)],
+    };
+    lines.insert(start, padding());
+    lines.push(padding());
+    for line in &mut lines[start..] {
+        line.tail.push(PaintSpan {
+            text: " ".repeat(right.saturating_sub(painted_line_width(line))),
+            tone: Tone::CodeBlock,
+            bold: false,
+        });
     }
 }
 
@@ -15751,14 +15824,13 @@ fn composer_chrome_tone(mode: Option<&ComposerMode>) -> Tone {
 
 /// Widest Vibe badge that fits without clipping its label.
 fn fitting_badge_spans(mode: &ComposerMode, budget: usize) -> Option<BadgeSpans> {
-    let combined = full_badge_spans(mode, true);
-    let vibe_only = full_badge_spans(mode, false);
-    [combined, vibe_only]
+    [(true, true), (true, false), (false, false)]
         .into_iter()
+        .map(|(branch, response)| full_badge_spans(mode, branch, response))
         .find(|candidate| spans_width(&candidate.spans) <= budget)
 }
 
-fn full_badge_spans(mode: &ComposerMode, include_branch: bool) -> BadgeSpans {
+fn full_badge_spans(mode: &ComposerMode, include_branch: bool, include_response: bool) -> BadgeSpans {
     let mut spans = Vec::new();
     if include_branch
         && let Some(branch) = mode.branch.as_deref().filter(|branch| !branch.is_empty())
@@ -15776,6 +15848,18 @@ fn full_badge_spans(mode: &ComposerMode, include_branch: bool) -> BadgeSpans {
         tone: vibe_tone(mode.vibe_tone),
         bold: false,
     });
+    if let Some(response) = mode.response.filter(|_| include_response) {
+        let (label, tone) = match response {
+            ResponseDisplayMode::All => ("All", Tone::Plain),
+            ResponseDisplayMode::Completed => ("Completed", vibe_tone(VibeTone::On)),
+        };
+        spans.push(display_separator_span());
+        spans.push(PaintSpan {
+            text: label.to_owned(),
+            tone,
+            bold: false,
+        });
+    }
     let auto_knowledge_index = mode.auto_knowledge.then(|| {
         spans.push(PaintSpan {
             text: " · ".to_owned(),
@@ -15977,6 +16061,10 @@ fn fade_stream_tail_into_frame(frame: &mut CellFrame, fade: StreamFade) {
             if cell.continuation || cell.glyph.trim().is_empty() {
                 continue;
             }
+            // 코드 블록의 아래 여백에도 선이 있어, 여기서 멈추면 코드 글자가 흐려지지 않는다.
+            if CODE_RAIL_PREFIX.starts_with(cell.glyph.as_str()) {
+                continue;
+            }
             if is_box_drawing(&cell.glyph) {
                 return;
             }
@@ -16083,8 +16171,13 @@ fn assistant_bubble_background() -> Rgb {
 }
 
 /// Assistant rows carry a zero-width sentinel so every colored span keeps the
-/// same bubble band without changing its foreground theme color.
+/// same bubble band without changing its foreground theme color. Code rows do the
+/// same with their right padding.
 fn bubble_background(line: &PaintLine) -> Option<Rgb> {
+    if line.tail.iter().any(|span| span.tone == Tone::CodeBlock) {
+        // 말풍선은 이미 이 색이라 그 안의 코드는 화면 바탕색으로 구분한다.
+        return Some(if chat_layout() { theme::palette().background } else { assistant_bubble_background() });
+    }
     line.tail
         .iter()
         .any(|span| span.tone == Tone::AssistantBubble && span.text.is_empty())
@@ -16436,7 +16529,7 @@ fn tone_rgb(tone: Tone) -> Option<Rgb> {
         Tone::Success => palette.success,
         Tone::Warning => palette.warning,
         Tone::Error => palette.error,
-        Tone::Code => palette.code,
+        Tone::Code | Tone::CodeBlock => palette.code,
         Tone::EffortLow => palette.status.effort_low,
         Tone::EffortMedium => palette.status.effort_medium,
         Tone::EffortHigh => palette.status.effort_high,
@@ -18085,7 +18178,7 @@ mod tests {
                 .expect("badge fits beside a short activity label");
             let text = painted(&line);
             assert!(
-                text.contains("* main | Vibe: Super Vibe"),
+                text.contains("* main | SuperVibe"),
                 "badge tail must survive layout, got {text:?}"
             );
             assert!(
@@ -18099,7 +18192,7 @@ mod tests {
             emit_row_sequential(&mut output, &frame, 0, 0).expect("row emits");
             let emitted = String::from_utf8(output).expect("terminal bytes are UTF-8");
             assert!(
-                emitted.contains("Vibe: Super Vibe"),
+                emitted.contains("SuperVibe"),
                 "the safety cut must remove blanks instead of the badge tail"
             );
         });
@@ -18113,7 +18206,7 @@ mod tests {
             let line = input_top_line(120, "", Some(&mode));
             let text = painted(&line);
             assert!(
-                text.contains("* main | Vibe: Super Vibe"),
+                text.contains("* main | SuperVibe"),
                 "composer badge tail must survive layout, got {text:?}"
             );
             assert!(
@@ -18127,7 +18220,7 @@ mod tests {
             emit_row_sequential(&mut output, &frame, 0, 0).expect("row emits");
             let emitted = String::from_utf8(output).expect("terminal bytes are UTF-8");
             assert!(
-                emitted.contains("Vibe: Super Vibe"),
+                emitted.contains("SuperVibe"),
                 "the safety cut must remove rule cells instead of the badge tail"
             );
         });
@@ -20811,7 +20904,7 @@ mod tests {
     fn a_code_block_closes_only_on_its_own_fence() {
         assert_eq!(
             answer_rows("앞\n````md\n```js\na**b**\n```\n# 글\n````\n뒤 **굵게**\n```npm i```\n끝"),
-            ["• 앞", "  ```js", "  a**b**", "  ```", "  # 글", "  뒤 굵게", "  npm i", "  끝"],
+            ["• 앞", "▎", "▎ ```js", "▎ a**b**", "▎ ```", "▎ # 글", "▎", "  뒤 굵게", "  npm i", "  끝"],
         );
         assert_eq!(next_code_fence(0, "  ```rust"), Some(3));
         assert_eq!(next_code_fence(3, "````"), Some(0));
@@ -20940,12 +21033,12 @@ mod tests {
         assert!(
             rendered
                 .iter()
-                .any(|line| line.trim_end() == "  cargo run --release")
+                .any(|line| line.trim_end() == "▎ cargo run --release")
         );
         assert!(
             rendered
                 .iter()
-                .all(|line| !line.contains(['┌', '┐', '└', '┘', '│']))
+                .all(|line| !line.contains(['┌', '┐', '└', '┘']))
         );
     }
 
@@ -22190,7 +22283,7 @@ mod tests {
         assert!(!painted(&frame.lines[activity]).contains("View: Chat"));
         assert!(!painted(&frame.lines[activity]).contains("Response:"));
         assert!(!painted(&frame.lines[activity]).contains("Fast:"));
-        assert!(painted(&frame.lines[activity]).contains("Vibe: On"));
+        assert!(painted(&frame.lines[activity]).contains("On"));
         assert!(!painted(&frame.lines[activity]).contains("Knowledge:"));
         assert!(!painted(&frame.lines[activity + 1]).contains("View: Chat"));
         assert_eq!(painted_width(&frame.lines[activity]), 158);
@@ -22257,7 +22350,7 @@ mod tests {
             .expect("activity row");
         assert!(painted(notice).contains("• Copied to clipboard"));
         assert!(!painted(notice).contains("feature/copy-notice"));
-        assert!(!painted(notice).contains("Vibe: On"));
+        assert!(!painted(notice).contains("On"));
         assert!(!painted(notice).contains("Fast: On"));
         assert!(!painted(notice).contains("Response: Completed"));
         assert!(
@@ -22415,9 +22508,10 @@ mod tests {
             shell_mode: false,
             branch: None,
             is_worktree: false,
-            vibe_mode: "Vibe: On".to_owned(),
+            vibe_mode: "On".to_owned(),
             auto_knowledge: false,
             vibe_tone: VibeTone::On,
+            response: None,
             label: label.to_owned(),
             accent,
             model: "GPT-5.6-Terra".to_owned(),
@@ -22428,8 +22522,9 @@ mod tests {
 
     fn super_vibe_mode(label: &str, accent: ModeAccent, fast_mode: bool) -> ComposerMode {
         let mut mode = test_mode(label, accent, fast_mode);
-        mode.vibe_mode = "Vibe: Super Vibe".to_owned();
+        mode.vibe_mode = "SuperVibe".to_owned();
         mode.vibe_tone = VibeTone::Super;
+        mode.response = Some(ResponseDisplayMode::Completed);
         mode
     }
 
@@ -22901,6 +22996,42 @@ mod tests {
     }
 
     #[test]
+    fn a_code_block_is_one_box_whose_chrome_is_not_copied() {
+        let code = "let long_name = some_function(argument, other);\n\n    \"a\" │";
+        let source = format!("앞\n```rust\n{code}\n```\n뒤\n```\nnpm install\n```\n끝");
+        for chat in [false, true] {
+            set_chat_layout(chat);
+            let render = |source: &str, width| {
+                block_lines_with_expansion(&Block::new(BlockKind::Assistant, "Claude", source), width, false)
+            };
+            let code_end = |line: &PaintLine| {
+                let bubble = line.tail.iter().filter(|span| span.tone == Tone::AssistantBubble).map(|span| span.text.len()).sum::<usize>();
+                painted_line_width(line) - bubble
+            };
+            for width in [24, 30, 80] {
+                let lines = render(&source, width);
+                let boxed = lines.iter().filter(|line| line.prefix == CODE_RAIL_PREFIX).collect::<Vec<_>>();
+                assert!(boxed.iter().all(|line| bubble_background(line).is_some_and(|color| Some(color) != chat.then(assistant_bubble_background))));
+                assert!(boxed.iter().all(|line| code_end(line) < usize::from(width)));
+                let single = &boxed[boxed.len() - 3..];
+                assert_eq!(single.iter().map(|line| code_end(line)).collect::<Vec<_>>(), [2 + "npm install".len() + CODE_BLOCK_RIGHT_GAP; 3]);
+                assert!([single[0], single[2]].iter().all(|line| painted(line).trim_end() == "▎"));
+                let first = code_end(boxed[0]);
+                assert!(boxed[..boxed.len() - 3].iter().all(|line| code_end(line) == first), "한 상자의 오른쪽 끝은 같다");
+                assert!(lines.iter().filter(|line| painted(line).contains(['앞', '뒤', '끝'])).all(|line| line.prefix != CODE_RAIL_PREFIX));
+                assert_eq!(copied_text(lines).trim_end().trim_start_matches("• "), format!("앞\n{code}\n뒤\nnpm install\n끝"));
+            }
+
+            // 코드로 시작하는 답변은 첫 코드 줄에 응답 점을 지킨다.
+            let first = render("```\na\nb\n```", 30);
+            let prefix = |text: &str| first.iter().find(|line| line.text == text).expect("코드 줄").prefix.clone();
+            assert_eq!(prefix("a"), if chat { CODE_RAIL_PREFIX } else { RESPONSE_BULLET_PREFIX });
+            assert_eq!(prefix("b"), CODE_RAIL_PREFIX);
+        }
+        set_chat_layout(true);
+    }
+
+    #[test]
     fn code_block_preserves_leading_spaces() {
         let lines = block_lines(
             &Block::new(
@@ -22917,9 +23048,9 @@ mod tests {
         assert!(
             rendered
                 .iter()
-                .any(|line| line == "      ActivateWindow(pro.MainWindowHandle);")
+                .any(|line| line == "▎     ActivateWindow(pro.MainWindowHandle);")
         );
-        assert!(rendered.iter().any(|line| line == "      return;"));
+        assert!(rendered.iter().any(|line| line == "▎     return;"));
     }
 
     #[test]
@@ -23463,12 +23594,12 @@ mod tests {
             assert!(find(&frame, "Queue :") < find(&frame, "from diff view"));
             assert!(find(&frame, "from diff view") < activity_row);
             assert!(frame.lines[activity_row - 1] == PaintLine::blank());
-            assert!(painted(&frame.lines[activity_row]).contains("Vibe"));
+            assert_eq!(pick_on(&frame.lines[activity_row], "On"), Some(Pick::VibeMode));
             assert_eq!(frame.composer_index, Some(activity_row + 1));
         }
 
         let idle = frame(None);
-        let controls = find(&idle, "Vibe");
+        let controls = find(&idle, " On ");
         assert!(find(&idle, "from diff view") < controls);
         assert_eq!(idle.composer_index, Some(controls + 1));
     }
@@ -23574,7 +23705,7 @@ mod tests {
             texts,
             [
                 "  ",
-                "Vibe: On",
+                "On",
                 " ",
                 "──"
             ]
@@ -23604,7 +23735,7 @@ mod tests {
 
         assert!(!painted(&line).contains("auto mode"));
         assert!(!painted(&line).contains("Response:"));
-        assert_eq!(pick_on(&line, "Vibe: On"), Some(Pick::VibeMode));
+        assert_eq!(pick_on(&line, "On"), Some(Pick::VibeMode));
     }
 
     #[test]
@@ -23614,7 +23745,7 @@ mod tests {
 
         let line = input_top_line(120, "", Some(&mode));
 
-        assert!(painted(&line).contains("Vibe: Super Vibe"));
+        assert!(painted(&line).contains("SuperVibe"));
         assert!(!painted(&line).contains("Knowledge:"));
         assert!(!painted(&line).contains("mode"));
         assert_eq!(pick_on(&line, "Response: Completed"), None);
@@ -23645,7 +23776,7 @@ mod tests {
         assert!(!painted(&frame.lines[composer - 1]).contains("View: Chat"));
         assert!(!painted(&frame.lines[composer - 1]).contains("Response:"));
         assert!(!painted(&frame.lines[composer - 1]).contains("Fast:"));
-        assert!(painted(&frame.lines[composer - 1]).contains("Vibe: On"));
+        assert!(painted(&frame.lines[composer - 1]).contains("On"));
         assert!(!painted(&frame.lines[composer - 1]).contains("Knowledge:"));
         assert!(!painted(&frame.lines[composer]).contains("View: Chat"));
     }
@@ -23656,7 +23787,7 @@ mod tests {
 
         let line = input_top_line_with_controls(120, "", Some(&mode), None);
 
-        assert!(!painted(&line).contains("Vibe:"));
+        assert!(!painted(&line).contains("SuperVibe"));
         assert!(!painted(&line).contains("Knowledge:"));
         assert_eq!(painted(&line), "─".repeat(120));
     }
@@ -23700,7 +23831,7 @@ mod tests {
             frame
                 .lines
                 .iter()
-                .any(|line| painted(line).contains("Vibe:"))
+                .any(|line| painted(line).contains("SuperVibe"))
         );
     }
 
@@ -23728,7 +23859,7 @@ mod tests {
         let mode = super_vibe_mode("Full Access", ModeAccent::Danger, true);
         let line = input_top_line(120, "", Some(&mode));
         assert_eq!(pick_on(&line, "View: Chat"), None);
-        assert_eq!(pick_on(&line, "Vibe: Super Vibe"), Some(Pick::VibeMode));
+        assert_eq!(pick_on(&line, "SuperVibe"), Some(Pick::VibeMode));
         assert_eq!(pick_on(&line, "Response: Completed"), None);
         assert_eq!(pick_on(&line, "Fast: On"), None);
         // The rule, and the middle of the separator between the badges, are not
@@ -23755,7 +23886,7 @@ mod tests {
         mode.cost = Some("$0.95".to_owned());
         let line = input_top_line(120, "3/12", Some(&mode));
 
-        assert_eq!(pick_on(&line, "Vibe: Super Vibe"), Some(Pick::VibeMode));
+        assert_eq!(pick_on(&line, "SuperVibe"), Some(Pick::VibeMode));
         assert!(!painted(&line).contains("Knowledge:"));
         assert_eq!(pick_on(&line, "Response: Completed"), None);
         assert_eq!(pick_on(&line, "Fast: On"), None);
@@ -23772,11 +23903,11 @@ mod tests {
         assert!(!painted(&line).contains("Knowledge:"));
         assert!(!painted(&line).contains("Response:"));
         assert!(!painted(&line).contains("Fast:"));
-        assert_eq!(pick_on(&line, "Vibe: Super Vibe"), Some(Pick::VibeMode));
+        assert_eq!(pick_on(&line, "SuperVibe"), Some(Pick::VibeMode));
     }
 
     #[test]
-    fn composer_omits_response_and_fast_regardless_of_vibe_mode() {
+    fn super_vibe_composer_shows_only_the_response_value() {
         let mode = super_vibe_mode("Default", ModeAccent::Safe, false);
         let line = input_top_line(80, "", Some(&mode));
         let texts = line
@@ -23790,7 +23921,9 @@ mod tests {
             texts,
             [
                 "  ",
-                "Vibe: Super Vibe",
+                "SuperVibe",
+                " | ",
+                "Completed",
                 " ",
                 "──"
             ]
@@ -23808,8 +23941,8 @@ mod tests {
         assert!(!painted(&off).contains(" · "));
         mode.auto_knowledge = true;
         let on = input_top_line(120, "", Some(&mode));
-        assert!(painted(&on).contains("* main | Vibe: Super Vibe · Auto Knowledge"));
-        assert_eq!(pick_on(&on, "Vibe: Super Vibe"), Some(Pick::VibeMode));
+        assert!(painted(&on).contains("* main | SuperVibe | Completed · Auto Knowledge"));
+        assert_eq!(pick_on(&on, "SuperVibe"), Some(Pick::VibeMode));
         assert_eq!(pick_on(&on, "Auto Knowledge"), Some(Pick::AutoKnowledge));
         for width in [24, 40, 60, 80, 120] {
             assert_eq!(rule_width(&input_top_line(width, "", Some(&mode))), width);
@@ -23825,7 +23958,7 @@ mod tests {
         let line = input_top_line(80, "", Some(&mode));
         assert_eq!(rule_width(&line), 80);
         assert!(!painted(&line).contains("$0.95"));
-        assert_eq!(pick_on(&line, "Vibe: On"), Some(Pick::VibeMode));
+        assert_eq!(pick_on(&line, "On"), Some(Pick::VibeMode));
     }
 
     #[test]
@@ -23837,7 +23970,7 @@ mod tests {
         let line = input_top_line(120, "", Some(&mode));
 
         assert!(painted(&line).contains(
-            "* main | Vibe: Super Vibe"
+            "* main | SuperVibe"
         ));
         assert!(!painted(&line).contains("$0.95"));
     }
@@ -23849,7 +23982,7 @@ mod tests {
         mode.is_worktree = true;
 
         let line = input_top_line(120, "", Some(&mode));
-        assert!(painted(&line).contains("feature/task | Vibe: On"));
+        assert!(painted(&line).contains("feature/task | On"));
         assert!(!painted(&line).contains('*'));
     }
 
@@ -23861,12 +23994,12 @@ mod tests {
             Some(&test_mode("Full Access", ModeAccent::Danger, false)),
         );
 
-        assert_eq!(pick_on(&line, "Vibe: On"), Some(Pick::VibeMode));
+        assert_eq!(pick_on(&line, "On"), Some(Pick::VibeMode));
     }
 
     #[test]
     fn vibe_badge_uses_its_role_tone() {
-        let mode = super_vibe_mode("Full Access", ModeAccent::Danger, true);
+        let mut mode = super_vibe_mode("Full Access", ModeAccent::Danger, true);
         let tones = |mode: &ComposerMode| {
             fitting_badge_spans(mode, 120)
                 .unwrap()
@@ -23877,12 +24010,20 @@ mod tests {
         };
 
         let on = tones(&mode);
-        assert!(on.contains(&("Vibe: Super Vibe".to_owned(), Tone::VibeSuper)));
+        assert!(on.contains(&("SuperVibe".to_owned(), Tone::VibeSuper)));
         assert!(!on.iter().any(|(text, _)| text.starts_with("Knowledge:")));
         assert!(!on.iter().any(|(text, _)| text == "View: Chat"));
         assert!(!on.iter().any(|(text, _)| text.starts_with("Response:")));
         assert!(!on.iter().any(|(text, _)| text.starts_with("Fast:")));
-
+        assert!(on.contains(&("Completed".to_owned(), Tone::FastOn)));
+        mode.response = Some(ResponseDisplayMode::All);
+        assert!(tones(&mode).contains(&("All".to_owned(), Tone::Plain)));
+        // 좁으면 Response, 브랜치 순서로 빼고 누를 수 있는 Vibe는 남긴다.
+        mode.branch = Some("main".to_owned());
+        for (budget, expected) in [(24, "* main | SuperVibe | All"), (23, "* main | SuperVibe"), (17, "SuperVibe")] {
+            let shown = fitting_badge_spans(&mode, budget).unwrap().spans;
+            assert_eq!(shown.iter().map(|span| span.text.as_str()).collect::<String>(), expected);
+        }
     }
 
     #[test]
@@ -23941,7 +24082,7 @@ mod tests {
         let line = input_top_line(80, "", Some(&mode));
 
         assert_eq!(pick_on(&line, "View: Chat"), None);
-        assert_eq!(pick_on(&line, "Vibe: On"), Some(Pick::VibeMode));
+        assert_eq!(pick_on(&line, "On"), Some(Pick::VibeMode));
         assert_eq!(pick_on(&line, "Shell: Collapse"), None);
     }
 
@@ -23952,7 +24093,7 @@ mod tests {
         let line = input_top_line(66, "", Some(&mode));
         assert_eq!(rule_width(&line), 66);
         assert!(!painted(&line).contains("$0.95"));
-        assert!(painted(&line).contains("Vibe: Super Vibe"));
+        assert!(painted(&line).contains("SuperVibe"));
         assert!(!painted(&line).contains("Knowledge:"));
         assert!(!painted(&line).contains("Response:"));
         assert!(!painted(&line).contains("Fast:"));
@@ -23973,7 +24114,9 @@ mod tests {
             texts,
             [
                 "  ",
-                "Vibe: Super Vibe",
+                "SuperVibe",
+                " | ",
+                "Completed",
                 " ",
                 "──"
             ]
@@ -24687,9 +24830,10 @@ mod tests {
                 shell_mode: false,
                 branch: Some("main".to_owned()),
                 is_worktree: false,
-                vibe_mode: "Super Vibe".to_owned(),
+                vibe_mode: "SuperVibe".to_owned(),
                 auto_knowledge: false,
                 vibe_tone: VibeTone::Super,
+                response: Some(ResponseDisplayMode::Completed),
                 label: String::new(),
                 accent: ModeAccent::Calm,
                 model: "Claude Opus 4.8".to_owned(),
@@ -31543,12 +31687,12 @@ mod tests {
         let mode = test_mode("Full Access", ModeAccent::Danger, true);
         let line = input_top_line(80, "", Some(&mode));
         let text = painted(&line);
-        let start = UnicodeWidthStr::width(&text[..text.find("Vibe: On").unwrap()]);
+        let start = UnicodeWidthStr::width(&text[..text.find("On").unwrap()]);
 
         // The target is the label itself, with no column to spare either side.
         assert_eq!(
             Renderer::hover_columns(&line, None, Some(&Pick::VibeMode)),
-            Some(start..start + 8)
+            Some(start..start + 2)
         );
         // Nothing on the rule answers for a pick it does not carry.
         assert_eq!(
@@ -31566,12 +31710,12 @@ mod tests {
         theme::set_current(ThemeKind::Dark);
         let mode = test_mode("Full Access", ModeAccent::Danger, true);
         let mut crowded = PaintLine::blank();
-        crowded.text = "x".repeat(110);
+        crowded.text = "x".repeat(116);
 
         assert!(activity_line_with_composer_controls(crowded, &mode, None, 120).is_none());
 
         let rule = input_top_line(120, "", Some(&mode));
-        assert_eq!(pick_on(&rule, "Vibe: On"), Some(Pick::VibeMode));
+        assert_eq!(pick_on(&rule, "On"), Some(Pick::VibeMode));
     }
 
     /// A selectable picker entry owns the whole row between its borders.
@@ -33424,15 +33568,20 @@ mod tests {
     fn a_follow_up_turn_does_not_borrow_the_prompts_time() {
         let answer = |text: &str| Block::new(BlockKind::Assistant, "Claude", text);
         let group = || Block::progress_group(vec![answer("진행")]);
+        let clock = |hour, minute| chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2026, 12, 29, hour, minute, 0).unwrap();
         for (first_group, waiting, own_time) in [(true, true, false), (false, true, false), (true, true, true), (false, true, true), (false, false, true)] {
             let (prompt_time, worked) = if first_group { (0, 1) } else { (1, 0) };
             let mut prompt = Block::new(BlockKind::User, "Claude", "프롬프트");
             prompt.set_response_duration(Duration::from_secs(112));
+            prompt.set_response_finished_at(Some(clock(16, 7)));
             let mut history = vec![prompt];
             if first_group { history.push(group()); }
             if waiting { history.push(answer("결과를 기다립니다.")); }
             let mut follow_up = group();
-            if own_time { follow_up.set_response_duration(Duration::from_secs(27)); }
+            if own_time {
+                follow_up.set_response_duration(Duration::from_secs(27));
+                follow_up.set_response_finished_at(Some(clock(9, 5)));
+            }
             history.extend([follow_up, answer("최종 답변")]);
             let split = split_history_lines(&history, 80, &HashSet::new(), ShellDisplayMode::Hide, DiffDisplayMode::Hide, true);
             let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
@@ -33444,9 +33593,9 @@ mod tests {
             for lines in [&renderer.wrapped, &split, &moved] {
                 let rows = lines.iter().map(painted).collect::<Vec<_>>();
                 let count = |text: &str| rows.iter().filter(|row| row.contains(text)).count();
-                assert_eq!(count("▸ Worked for 1m 52s"), worked, "{rows:?}");
+                assert_eq!(count("▸ Worked for 1m 52s · 4:07 PM"), worked, "{rows:?}");
                 assert_eq!(count("▸ 1 earlier update"), usize::from(!own_time), "{rows:?}");
-                assert_eq!(count("▸ Worked for 27s"), usize::from(own_time), "{rows:?}");
+                assert_eq!(count("▸ Worked for 27s · 9:05 AM"), usize::from(own_time), "{rows:?}");
                 assert_eq!(count("1m 52s"), prompt_time + worked, "{rows:?}");
             }
         }

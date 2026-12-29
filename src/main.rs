@@ -2136,8 +2136,10 @@ async fn event_loop(
         stream_tick_armed = stream_active;
         let unseen = renderer.unseen(state.phone_view());
         // Motion goes on at the ordinary tick while unseen: stopping it saved next to
-        // nothing and showed a frozen frame each time DevezCode switched rooms.
+        // nothing and showed a frozen frame each time DevezCode switched rooms. A phone
+        // moves these parts by itself, and every extra frame would be sent to it.
         let shimmer_active = !unseen
+            && !state.phone_view()
             && (state.smooth_motion() || btw_state.as_ref().is_some_and(AppState::smooth_motion));
         let action = tokio::select! {
             terminal_event = input_hub::next_event() => {

@@ -5579,7 +5579,8 @@ function historyState(messages, { turns = [], tools = new Map(), tasks = new Map
   // 새 메시지는 마지막 턴과 늦게 끝난 도구의 원래 턴을 바꿀 수 있다.
   if (turn) snapshots?.delete(turn);
   for (const message of messages) {
-    const humanSteer = turn?.peerResponse && message.type === "attachment"
+    // A prompt sent while the turn runs is saved only as this attachment, never as a user record.
+    const humanSteer = message.type === "attachment"
       && message.attachment?.type === "queued_command" && message.attachment.origin?.kind === "human";
     const userMessage = message.type === "user" || humanSteer;
     const blocks = contentBlocks(humanSteer ? { content: message.attachment.prompt } : message.message);
@@ -5609,15 +5610,23 @@ function historyState(messages, { turns = [], tools = new Map(), tasks = new Map
           body = body.slice(0, -text.length).trimEnd();
         }
       }
-      turn = {
-        id: `claude-turn-${message.uuid}`,
-        status: "completed",
-        ...(peerResponse ? { peerResponse } : {}),
-        items: peerResponse ? [] : [{ id: `claude-user-${message.uuid}`, type: "userMessage", content: [{ type: "text", text: body }, ...attachments.reverse()] }],
-      };
-      const startedAt = messageTime(message);
-      if (startedAt != null) turn.startedAt = Math.floor(startedAt / 1000);
-      turns.push(turn);
+      const prompt = { id: `claude-user-${message.uuid}`, type: "userMessage", content: [{ type: "text", text: body }, ...attachments.reverse()] };
+      const time = messageTime(message);
+      const startedAt = time == null ? undefined : Math.floor(time / 1000);
+      if (humanSteer && turn && !turn.peerResponse) {
+        // 진행 중 화면처럼 돌던 턴에 잇는다. 턴을 나누면 글 없이 도구만 쓰다 끊긴 앞 질문이
+        // 답을 받기 전에 취소한 요청으로 분류돼 사라진다.
+        turn.items.push({ ...prompt, startedAt });
+      } else {
+        turn = {
+          id: `claude-turn-${message.uuid}`,
+          status: "completed",
+          ...(peerResponse ? { peerResponse } : {}),
+          items: peerResponse ? [] : [prompt],
+          ...(startedAt == null ? {} : { startedAt }),
+        };
+        turns.push(turn);
+      }
     }
     if (!turn) continue;
     const completedAt = messageTime(message);
@@ -5736,6 +5745,14 @@ function historyState(messages, { turns = [], tools = new Map(), tasks = new Map
       // 모델이나 도구 결과가 나중에 채워져도 직전에 보낸 항목은 비교용으로 보존한다.
       if (snapshots) candidate.items = source.items.map((item) => ({ ...item }));
       if (source === turn && plan) candidate.items.push(plan);
+      // 질문을 더 보낸 턴은 진행 중 화면처럼 걸린 시간을 질문마다 나눠 싣는다.
+      const prompts = candidate.items.filter((item) => item.type === "userMessage");
+      if (prompts.length > 1) {
+        prompts[0].startedAt = candidate.startedAt;
+        prompts.forEach((prompt, index) => {
+          prompt.completedAt = prompts[index + 1]?.startedAt ?? candidate.completedAt;
+        });
+      }
       const answered = candidate.items.some((item) =>
         item.type === "agentMessage" && String(item.text || "").trim());
       // Claude persists the user record before an immediate interrupt. Native
@@ -8121,6 +8138,26 @@ async function runSelfTest() {
     || peerHistory[1].items[0].text !== "peer answer"
     || peerHistory[2].peerResponse || peerHistory[2].items.at(-1).text !== "steer answer") {
     throw new Error("Claude history did not separate peer and human responses");
+  }
+  // 작업 중에 보낸 질문은 돌던 턴에 되살아난다. 글 없이 끊긴 앞 질문도 남고 시간은 질문마다 나뉜다.
+  const queued = (kind, prompt) => ({
+    type: "attachment", uuid: `${kind}-${prompt.length}`,
+    attachment: { type: "queued_command", origin: { kind }, prompt },
+  });
+  const steeredHistory = historyTurns(transcriptEntries([
+    [0, user("steered", "빌드해 줘")],
+    [10, queued("human", [{ type: "text", text: "테스트도" }, { type: "image", source: { data: "AAAA" } }])],
+    [11, queued("task-notification", "작업 통지")],
+    [12, assistant("steered-reply", "claude-opus-5", "테스트도 돌립니다.")],
+    [15, queued("human", "배포는?")],
+    [21, assistant("steered-answer", "claude-opus-5", "배포는 하지 않습니다.")],
+  ].map(([second, entry]) => JSON.stringify({ ...entry, timestamp: new Date(second * 1000).toISOString() })).join("\n")));
+  const steeredItems = steeredHistory.flatMap((turn) => turn.items).map((item) => item.type === "userMessage"
+    ? [item.content.map((part) => part.text ?? part.type).join("+"), item.startedAt, item.completedAt].join(" ")
+    : item.text);
+  if (steeredHistory.length !== 1 || steeredHistory[0].status !== "completed" || steeredHistory[0].completedAt !== 21
+    || steeredItems.join(" | ") !== "빌드해 줘 0 10 | 테스트도+image 10 15 | 테스트도 돌립니다. | 배포는? 15 21 | 배포는 하지 않습니다.") {
+    throw new Error(`작업 중에 보낸 질문이 재개 기록에서 달라졌습니다: ${JSON.stringify(steeredHistory)}`);
   }
   const interrupted = historyTurns([user("cancelled", "취소한 요청")]);
   if (interrupted.length !== 1 || interrupted[0].status !== "interrupted") {

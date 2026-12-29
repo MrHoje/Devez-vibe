@@ -23,12 +23,18 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "답변의 핵심 결론을 굵은 글씨 대신 테마 강조색으로만 표시합니다.",
+    "답변의 코드 블록을 회색 배경과 왼쪽 선으로 묶어 본문과 쉽게 구분합니다.",
+    "작업 중에 질문을 더 보내도 질문마다 마지막 답변을 남기고, 그 앞의 진행 글만 ▸ Worked for 줄로 접습니다.",
+    "Worked for 줄과 다시 연 대화의 Completed 줄에 답변이 끝난 시각을 보여 줍니다.",
+    "입력창 위 Vibe 표시를 On, Off, SuperVibe로 줄이고, SuperVibe일 때는 Response 설정도 함께 보여 줍니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Key conclusions are now marked only by the theme's highlight color, no longer in bold.",
+    "Code blocks in answers now sit on a gray background with a line on the left, so they stand apart from the text.",
+    "When you send more prompts mid-task, the last answer to each one stays visible and only the progress before it folds into a ▸ Worked for line.",
+    "The Worked for line, and the Completed line of a reopened conversation, now show when the answer finished.",
+    "The Vibe label above the input is shortened to On, Off, or SuperVibe, and SuperVibe also shows the Response setting.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

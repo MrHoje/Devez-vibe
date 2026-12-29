@@ -44,8 +44,8 @@ mod windows {
         core::BOOL,
     };
 
-    /// Unknown hosts (SSH, a daemon without a window) count as shown: a frozen
-    /// animation on a visible screen is worse than a few wasted frames.
+    /// Unknown hosts (SSH, a daemon without a window) count as shown: text arriving
+    /// in jumps on a visible screen is worse than a few wasted frames.
     pub fn visibility() -> Visibility {
         unsafe {
             // Windows Terminal owns the pseudo console's window, and a classic

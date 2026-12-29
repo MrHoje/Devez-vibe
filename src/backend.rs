@@ -2727,6 +2727,7 @@ fn provider_handoff_history_page(snapshot: &ProviderHandoff) -> Value {
                 "status": "completed",
                 "model": (entry.kind == "user").then_some(entry.title.clone()),
                 "durationMs": entry.response_duration_ms,
+                "completedAt": entry.response_finished_at,
                 "items": [item]
             }));
             current_turn = Some(turns.len() - 1);
@@ -2956,6 +2957,8 @@ struct ProviderHandoffEntry {
     body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     response_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    response_finished_at: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2979,6 +2982,7 @@ impl ProviderHandoff {
                 title: block.title,
                 body: block.body,
                 response_duration_ms: block.response_duration_ms,
+                response_finished_at: block.response_finished_at,
             }).collect(),
         }
     }
@@ -3005,6 +3009,7 @@ impl ProviderHandoff {
                         .unwrap_or_default()
                         .to_owned(),
                     response_duration_ms: entry.get("responseDurationMs").and_then(Value::as_u64),
+                    response_finished_at: entry.get("responseFinishedAt").and_then(Value::as_i64),
                 })
             })
             .collect();
@@ -4206,7 +4211,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
             "lastBlockId": 4,
             "cwd": "C:/repo",
             "entries": [
-                { "id": 1, "kind": "user", "title": "claude:sonnet", "body": "Claude 질문", "responseDurationMs": 65000 },
+                { "id": 1, "kind": "user", "title": "claude:sonnet", "body": "Claude 질문", "responseDurationMs": 65000, "responseFinishedAt": 1_784_992_165 },
                 { "id": 2, "kind": "assistant", "title": "Claude", "body": "Claude 답변" },
                 { "id": 3, "kind": "user", "title": "gpt-5", "body": "Codex 질문" },
                 { "id": 4, "kind": "assistant", "title": "Codex", "body": "Codex 답변" }
@@ -4219,6 +4224,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0]["durationMs"], json!(65_000));
+        assert_eq!(turns[0]["completedAt"], json!(1_784_992_165));
         assert_eq!(turns[0]["items"][0]["type"], json!("userMessage"));
         assert_eq!(turns[0]["items"][1]["text"], json!("Claude 답변"));
         assert_eq!(
