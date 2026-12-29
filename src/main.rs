@@ -2888,7 +2888,8 @@ const SIDE_EXIT_KEY_SETTLE: Duration = Duration::from_millis(250);
 /// the refresh rate. A tick well below one frame lets that spacing land where the
 /// pace asks for it instead of on the nearest refresh boundary.
 const STREAM_FRAME: Duration = Duration::from_millis(4);
-/// The stock Codex status line repaints its shimmer at the same pace.
+/// The stock Codex status line repaints its shimmer at the same pace. Spinners
+/// follow it so each glyph stays up for about as long as the next.
 const SHIMMER_FRAME: Duration = Duration::from_millis(32);
 /// How far behind its text an unseen terminal may fall, so the host still finds
 /// recent rows in it without a paint per revealed cluster.

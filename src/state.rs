@@ -49,8 +49,9 @@ const SPINNER: [&str; 8] = ["✢", "✳", "✶", "✻", "✽", "✻", "✶", "�
 
 /// How long one shimmer sweep across the `Working` label takes.
 const SHIMMER_PERIOD: Duration = Duration::from_millis(1_100);
-/// One sweep and the rest that follows it, as the stock Codex status line paces it.
-const SHIMMER_CYCLE: Duration = Duration::from_secs(4);
+/// One sweep and the half-second rest that follows it. DevezCode's phone view keeps
+/// the same beat on its own clock (`shimmerCycleMs` in its `remote.js`).
+const SHIMMER_CYCLE: Duration = Duration::from_millis(1_600);
 /// Compaction is a separate wait state, so its activity animation advances at a
 /// calmer pace than the ordinary response shimmer.
 const COMPACTION_ACTIVITY_PERIOD: Duration = Duration::from_secs(2);
@@ -17030,20 +17031,21 @@ impl AppState {
             .map_or(1.0, |started| shimmer_phase(started.elapsed()))
     }
 
-    /// A shimmer, pulse or progress bar is moving right now, so frames between
-    /// the ordinary animation ticks are worth painting. Spinners are not: they
-    /// change glyph more slowly than those ticks come.
+    /// Something is moving right now, so frames between the ordinary animation
+    /// ticks are worth painting. Spinners too: those ticks fall unevenly on their
+    /// glyphs, holding one for 80ms and the next for 160ms.
     pub fn smooth_motion(&self) -> bool {
         !self.buffers_pending_text_input()
             && (self.waiting_for_response()
                 || (self.plan_shimmer_phase().is_some() && self.visible_plan_summary().is_some())
                 || self.ultracode_badge_shimmering()
-                || (self.activity_effect_phase() < 1.0
-                    && self.activity().is_some_and(|label| {
-                        ["Working..", "Restarting..", "Compacting.."]
-                            .iter()
-                            .any(|moving| label.starts_with(moving))
-                    })))
+                || (self.busy && self.plan_is_active())
+                || (self.idle_row_spinner && !self.busy && self.running_task_activity().is_some())
+                || self.activity().is_some_and(|label| {
+                    ["Working..", "Restarting..", "Compacting.."]
+                        .iter()
+                        .any(|moving| label.starts_with(moving))
+                }))
     }
 
     /// The turn is active, but its first assistant text has not appeared yet.
@@ -27394,19 +27396,23 @@ mod tests {
         assert_eq!(at(0), 0.0);
         assert_eq!(at(550), 0.5);
         assert_eq!(at(1_100), 1.0);
-        assert_eq!(at(3_999), 1.0);
-        assert_eq!(at(4_550), 0.5);
+        assert_eq!(at(1_599), 1.0);
+        assert_eq!(at(2_150), 0.5);
     }
 
     #[test]
-    fn smooth_frames_run_only_while_something_glides() {
+    fn smooth_frames_run_only_while_something_moves() {
         let mut state = test_state();
         assert!(!state.smooth_motion(), "쉬는 화면");
         state.busy = true;
         state.turn_started_at = Some(Instant::now());
         assert!(state.smooth_motion(), "시머가 지나가는 중");
-        state.turn_started_at = Some(Instant::now() - Duration::from_secs(2));
-        assert!(!state.smooth_motion(), "시머가 쉬는 중");
+        state.turn_started_at = Some(Instant::now() - Duration::from_millis(1_200));
+        assert!(state.smooth_motion(), "시머가 쉬어도 스피너는 돈다");
+        assert_eq!(state.activity_effect_phase(), 1.0);
+        state.claude_usage_limit_reset = Some(i64::MAX);
+        assert!(!state.smooth_motion(), "한도 초기화를 기다리는 줄에는 스피너가 없다");
+        state.claude_usage_limit_reset = None;
         state.compacting_started_at = Some(Instant::now());
         assert!(state.smooth_motion(), "압축 막대");
     }

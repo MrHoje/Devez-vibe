@@ -4544,6 +4544,12 @@ impl Renderer {
                 || wide_row_needs_sequential_repaint(&previous, &current);
             rows.push((*screen_row, previous, current, repaint_sequential));
         }
+        // Most smooth frames land between two spinner glyphs.
+        if rows.iter().all(|(_, previous, current, _)| previous.cells == current.cells) {
+            self.painted_hovered_tool = self.hovered_tool;
+            self.painted_hovered_pick = self.hovered_pick.clone();
+            return Ok(());
+        }
 
         queue!(self.out, Print("\x1b[?2026h"))?;
         let restore_cursor = self.cursor_shown;
