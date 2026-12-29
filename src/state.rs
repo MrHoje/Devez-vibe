@@ -4677,8 +4677,7 @@ impl AppState {
                 _ => ResponseLength::Short,
             })
             .unwrap_or(default_response_length);
-        let response_display_choice = read_vibe_config_value(RESPONSE_DISPLAY_KEY)
-            .and_then(|value| ResponseDisplayMode::from_config_value(&value));
+        let response_display_choice = read_response_display_choice();
         let shell_display_mode = read_vibe_config_value("shell_display_mode")
             .and_then(|value| ShellDisplayMode::from_config_value(&value))
             .unwrap_or(default_shell_display_mode);
@@ -8514,6 +8513,13 @@ impl AppState {
     }
 
     pub fn prepare_resume(&mut self) {
+        // 이 창을 켠 뒤 다른 창에서 고른 값도 새로 여는 대화부터 따른다. 저장을 기다리는 설정이
+        // 있으면 이 창에서 고른 값이 더 새것이다.
+        if self.deferred_startup_actions.is_empty()
+            && let Some(mode) = read_response_display_choice()
+        {
+            self.response_display_choice = Some(mode);
+        }
         self.reads = Default::default();
         self.finished_stream = None;
         self.held_notifications.clear();
@@ -22135,6 +22141,10 @@ const SUBAGENT_VIBE_KEY: &str = "subagent_vibe";
 /// 1.11.138까지 Vibe 모드마다 저장한 `response_display_mode*`에는 고르지 않은 기본값도 섞여
 /// 있어, 직접 고른 값은 따로 저장한다.
 pub(crate) const RESPONSE_DISPLAY_KEY: &str = "response_display_choice";
+
+fn read_response_display_choice() -> Option<ResponseDisplayMode> {
+    read_vibe_config_value(RESPONSE_DISPLAY_KEY).and_then(|value| ResponseDisplayMode::from_config_value(&value))
+}
 
 /// 1.11.103까지는 켜짐/꺼짐만 있어 `true`/`false`로 저장했다.
 fn subagent_vibe_from_config(value: &str) -> VibeMode {
