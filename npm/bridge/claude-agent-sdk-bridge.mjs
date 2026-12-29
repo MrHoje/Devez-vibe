@@ -1169,7 +1169,7 @@ function useStartedQuery(warm, prompt) {
 // One Haiku reply. It reads no settings, hooks or project files, runs no tools,
 // keeps no transcript, and leaves the DevezCode room out so the host never
 // takes it for the room's session.
-async function haikuReply(prompt, params) {
+async function haikuReply(prompt, params, format = {}) {
   await ensureClaudeExecutableChoice(params);
   const env = sanitizedEnvironment();
   delete env.DEVEZCODE_ROOM_ID;
@@ -1182,14 +1182,33 @@ async function haikuReply(prompt, params) {
     settingSources: [],
     tools: [],
     env,
+    ...format,
   };
   applyClaudeExecutable(options, params);
   let reply = "";
   for await (const message of await startAgentQuery(prompt, options)) {
-    if (message.type === "result") reply = message.result || "";
+    if (message.type === "result") {
+      reply = (format.outputFormat ? message.structured_output?.title : message.result) || "";
+    }
   }
   return reply;
 }
+
+// A plain reply to a vague request is sometimes an answer or a stray tag instead
+// of a title. A named field keeps those out, and a reply without one leaves the
+// session to Claude Code's own title. Filling the field takes a turn of its own.
+const TITLE_FORMAT = {
+  maxTurns: 3,
+  outputFormat: {
+    type: "json_schema",
+    schema: {
+      type: "object",
+      properties: { title: { type: "string" } },
+      required: ["title"],
+      additionalProperties: false,
+    },
+  },
+};
 
 function permissionSuggestionLabel(suggestions) {
   if (!Array.isArray(suggestions) || !suggestions.length) return null;
@@ -6518,7 +6537,7 @@ async function dispatch(method, params = {}) {
   }
   // dvz titles a new session with one Haiku reply.
   if (method === "session/title") {
-    return { reply: await haikuReply(String(params.prompt ?? ""), params) };
+    return { reply: await haikuReply(String(params.prompt ?? ""), params, TITLE_FORMAT) };
   }
   if (method === "session/fork") {
     const source = liveSessionId(params.sessionId);

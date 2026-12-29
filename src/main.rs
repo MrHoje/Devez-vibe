@@ -7207,6 +7207,7 @@ async fn start_turn(
     // Fixed before a session is built for it: the screen stays live while it
     // opens, and nothing typed meanwhile may reach this prompt's attachments.
     let Some(input) = state.checked_turn_input(text.clone(), false) else { return Ok(()) };
+    let title_prompt = state.last_sent_display().unwrap_or_else(|| text.clone());
     // A session that does not exist yet is built here, by the prompt that needs
     // it, so it is named after the runtime this prompt runs on.
     if state.thread_pending() && (!open_pending_thread(server, state, renderer).await? || !state.busy) {
@@ -7217,7 +7218,7 @@ async fn start_turn(
     let first_turn = state.take_untitled_thread();
     if first_turn {
         let title_model = state.codex_title_model().unwrap_or(&model);
-        server.title_new_thread(&state.thread_id, title_model, &text);
+        server.title_new_thread(&state.thread_id, title_model, &title_prompt);
     }
     state.note_pending_turn_model(&model);
     state.note_pending_turn_effort(&effort);

@@ -6389,6 +6389,12 @@ impl AppState {
         Some(input)
     }
 
+    /// The prompt `turn_input` just took, with `[Image #1]` where each attachment
+    /// stood. "What is this?" cannot be titled without knowing it came with one.
+    pub fn last_sent_display(&self) -> Option<String> {
+        self.unsent_prompt.last().map(Prompt::display)
+    }
+
     pub fn turn_input(&mut self, text: String) -> Vec<Value> {
         // 인용문은 사람이 쓴 글자가 아니다. 순정처럼 사용자 글자와 다른 조각으로
         // 앞에 서야 @나 $가 멘션으로 읽히지 않고, 컴포저에서 고른 첨부의 글자
@@ -38670,6 +38676,7 @@ mod tests {
             input[1].get("path").and_then(Value::as_str),
             Some(r"C:\Temp\clipboard-image.bmp")
         );
+        assert_eq!(state.last_sent_display().as_deref(), Some("[Image #1] describe this"));
     }
 
     #[test]
