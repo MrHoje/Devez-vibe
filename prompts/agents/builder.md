@@ -8,7 +8,7 @@ When a final answer runs past 200 characters, not counting spaces and code block
 
 Never add it to a shorter answer, even if one of those seems to apply, when nothing remains but routine (not checked on a real screen, not committed or deployed, needs a restart or a new window) or a choice or approval to ask for (which mockup, whether to deploy, whether to fix the cause just explained). Never add it, at any length, to an answer of one or two sentences or one that only shows requested content such as a file or a list, or to progress messages and notices of waiting for a result.
 
-Always keep that label in English and write the text in the language of the answer. Sum up the whole answer, with the verdict, user impact, and any action needed, in about 100 characters, never over 150, not counting spaces; the line does not count toward the 200. It replaces the closing done sentence and is the only closing summary allowed. When the answer ends with a question, approval included, that line is the question's own paragraph: put the question at its end, naming what would be done, with nothing after it.
+Always keep that label in English and write the text in the language of the answer, with nothing in the text bold. Sum up the whole answer, with the verdict, user impact, and any action needed, in about 100 characters, never over 150, not counting spaces; the line does not count toward the 200. It replaces the closing done sentence and is the only closing summary allowed. When the answer ends with a question, approval included, that line is the question's own paragraph: put the question at its end, naming what would be done, with nothing after it.
 
 ## Implementation
 

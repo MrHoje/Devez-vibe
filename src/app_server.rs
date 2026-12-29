@@ -2553,7 +2553,7 @@ mod tests {
             "other": {"command": "node", "args": ["server.js"]}}});
         let rules = rules_for(&launcher, Some(&shared), true);
         let (before, after) = rules.split_once(&rule("`devez-chrome`")).unwrap();
-        assert!(before.ends_with("which resizes the window every session shares.\n"), "{before}");
+        assert!(before.ends_with("never resize_page.\n"), "{before}");
         assert!(after.starts_with("Progress:\n"), "{after}");
         assert_eq!(format!("{before}{after}"), crate::DEVEZ_INSTRUCTIONS);
         // Adding only the rule is no configuration change.
@@ -2596,7 +2596,7 @@ mod tests {
         // Claude's rules have the same section, where the bridge puts the rule the same way.
         let claude = with_separate_chrome_rule(crate::CLAUDE_DEVEZ_INSTRUCTIONS, &["chrome-devtools".to_owned()]).unwrap();
         let (before, after) = claude.split_once(&rule("`chrome-devtools`")).unwrap();
-        assert!(before.ends_with("which resizes the window every session shares.\n"), "{before}");
+        assert!(before.ends_with("never resize_page.\n"), "{before}");
         assert!(after.starts_with("Progress:\n"), "{after}");
         // There the Korean response rule the host appends stays last.
         let korean = format!("{}{}", crate::CLAUDE_DEVEZ_INSTRUCTIONS, crate::KOREAN_SYSTEM_RULE);

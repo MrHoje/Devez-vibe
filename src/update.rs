@@ -23,12 +23,16 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Claude Computer Use의 주황 커서가 마우스를 움직여도 제자리에 남던 문제를 고쳐, 마우스를 계속 따라다니도록 했습니다.",
+    "답변의 핵심 결론을 굵은 분홍색으로 강조해 한눈에 찾을 수 있습니다.",
+    "Super Vibe에서 `/response`를 `Completed`로 쓰면 진행 문장을 작업이 끝날 때까지 모두 보여 주고, 끝나면 `▸ Worked for 1m 52s` 한 줄로 접습니다. 이 줄을 눌러 펴고 접어도 화면이 밀리지 않습니다.",
+    "진행 문장을 접고 펼 때 클릭이 잘 먹지 않고 글자가 복사되거나, 펼친 문장 사이가 두 줄씩 벌어지던 문제를 고쳤습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Fixed the orange Claude Computer Use pointer staying in place when the mouse moved; it now follows the mouse.",
+    "The key conclusion of an answer now stands out in bold pink, so it is easy to spot.",
+    "In Super Vibe with `/response` set to `Completed`, progress messages now stay visible until the work ends, then fold into one line such as `▸ Worked for 1m 52s`. Clicking that line to open or close it no longer moves the screen.",
+    "Fixed clicks that failed to fold or unfold progress messages and copied text instead, and the double blank rows between unfolded messages.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

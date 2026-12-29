@@ -217,6 +217,8 @@ pub struct ResponsePalette {
     pub link: Rgb,
     /// Short technical identifiers surrounded by backticks.
     pub inline_code: Rgb,
+    /// Bold text in the answer body, so the key phrase stands out from the prose.
+    pub strong: Rgb,
 }
 
 /// Status line colors, kept apart from the rest of the palette because they are
@@ -277,6 +279,7 @@ pub const MINIMAL: ThemePalette = ThemePalette {
         heading: Rgb(0x25, 0x63, 0xEB),
         link: Rgb(0x34, 0x76, 0x9E),
         inline_code: Rgb(0x7C, 0x3A, 0xED),
+        strong: Rgb(0xBE, 0x18, 0x5D),
     },
     model_gpt56: Rgb(0x25, 0x63, 0xEB),
     model_gpt55: Rgb(0x25, 0x63, 0xEB),
@@ -350,6 +353,7 @@ pub const SOFT: ThemePalette = ThemePalette {
         heading: Rgb(0x42, 0x63, 0x8F),
         link: Rgb(0x3D, 0x6E, 0x8E),
         inline_code: Rgb(0x68, 0x4B, 0x8A),
+        strong: Rgb(0xA8, 0x32, 0x5A),
     },
     model_gpt56: Rgb(0x25, 0x63, 0xEB),
     model_gpt55: Rgb(0x4A, 0x69, 0x84),
@@ -423,6 +427,7 @@ pub const DARK: ThemePalette = ThemePalette {
         heading: Rgb(0x78, 0xB2, 0xD2),
         link: Rgb(0x60, 0xA5, 0xFA),
         inline_code: Rgb(0xFF, 0xA5, 0x58),
+        strong: Rgb(0xF5, 0x8C, 0xAE),
     },
     model_gpt56: Rgb(0x00, 0xF0, 0xFF),
     model_gpt55: Rgb(0x60, 0xA5, 0xFA),
@@ -499,6 +504,7 @@ pub const GRAY: ThemePalette = ThemePalette {
         heading: Rgb(0x37, 0x41, 0x51),
         link: Rgb(0x1E, 0x5F, 0xAB),
         inline_code: Rgb(0x77, 0x30, 0xA8),
+        strong: Rgb(0xB4, 0x23, 0x5F),
     },
     model_gpt56: Rgb(0x1E, 0x5F, 0xAB),
     model_gpt55: Rgb(0x4B, 0x55, 0x63),
@@ -574,6 +580,7 @@ pub const SOFT_PINK: ThemePalette = ThemePalette {
         heading: Rgb(0xB5, 0x4A, 0x6B),
         link: Rgb(0x32, 0x6A, 0x9F),
         inline_code: Rgb(0x84, 0x58, 0x8F),
+        strong: Rgb(0xB4, 0x12, 0x8A),
     },
     model_gpt56: Rgb(0x32, 0x6A, 0x9F),
     model_gpt55: Rgb(0x2F, 0x6B, 0x8C),
@@ -649,6 +656,7 @@ pub const MIDNIGHT: ThemePalette = ThemePalette {
         heading: Rgb(0x93, 0xC5, 0xFD),
         link: Rgb(0x60, 0xA5, 0xFA),
         inline_code: Rgb(0xA7, 0x8B, 0xFA),
+        strong: Rgb(0xF7, 0x8F, 0xB3),
     },
     model_gpt56: Rgb(0x00, 0xF0, 0xFF),
     model_gpt55: Rgb(0x60, 0xA5, 0xFA),
@@ -967,6 +975,7 @@ mod tests {
                 ("response.heading", palette.response.heading),
                 ("response.link", palette.response.link),
                 ("response.inline_code", palette.response.inline_code),
+                ("response.strong", palette.response.strong),
                 ("code", palette.code),
                 ("syntax_comment", palette.syntax_comment),
                 ("syntax_string", palette.syntax_string),

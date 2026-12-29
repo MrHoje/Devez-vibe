@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>진행 응답 접기 표시 시안</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:24px;background:#e9eaec;color:#1d2126;font:15px/1.6 "Malgun Gothic",sans-serif}
+main{max-width:1840px;margin:auto}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:28px 0 2px}p{margin:0 0 10px;color:#4b525b}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+h3{font-size:14px;margin:0 0 6px;color:#4b525b}
+.t{background:#1F1F1E;color:#E8E8E8;padding:12px 15px;font:16px/20px "D2Coding","Cascadia Mono",Consolas,"Malgun Gothic",monospace;word-break:keep-all;overflow-wrap:anywhere}
+.t button{font:inherit;color:inherit;border:0;background:none;padding:0;text-align:left;cursor:pointer}
+.t button:focus-visible{outline:2px solid #82ACDA;outline-offset:2px}
+.u{display:block;width:100%;background:#363636;border-left:4px solid #D76564;padding:20px 16px 20px 12px;position:relative;margin-bottom:20px}
+.t button.u{background:#363636;border-left:4px solid #D76564;padding:20px 16px 20px 12px}
+.t button.u:hover{background:#545453}
+.foot{position:absolute;right:16px;bottom:0;color:#CBCBCB;white-space:pre}
+.fold{margin-bottom:20px;color:#AAA}.t .fold button{color:#AAA;padding:0 8px 0 0}.t .fold button:hover{color:#E8E8E8;background:#363636}
+.a{padding-left:18px;position:relative;margin-bottom:20px}.a:last-child{margin:0}.a::before{content:"•";position:absolute;left:0;color:#AAA}
+.a b{color:#F58CAE}
+.rail .a.old{margin:0;padding:0 0 20px 34px}.rail .a.old::before{content:"";left:22px;top:0;bottom:0;width:1px;background:#777}.rail .a.old+.a:not(.old){margin-top:20px}
+.rail .a.old:has(+.a:not(.old)){padding-bottom:0}
+.chip{background:#5A5A59;color:#FFF;padding:0 8px}.open .chip{background:#82ACDA;color:#1F1F1E}
+@media(max-width:900px){body{padding:14px}.pair{grid-template-columns:1fr}}
+</style>
+</head>
+<body><main>
+<h1>진행 응답 접기 표시 시안</h1>
+<p>왼쪽은 접힌 상태, 오른쪽은 펼친 상태입니다. 표시를 누르면 실제처럼 접히고 펼쳐집니다.</p>
+<div id="list"></div>
+</main>
+<script>
+const time='1m 52s',ask='진짜 중복되는내용이면 지워버려 검증도안해도대';
+const old=['정말 겹치는 문장만 지우겠습니다. 지우기 전에 원문 전체와, 코드가 기준점으로 쓰는 문장이 있는지 봅니다.','원문을 보니 예상보다 진짜 중복이 적습니다. 애매한 Codex 계획 규칙만 확인하고 정리하겠습니다.'];
+const last='<b>진짜 겹치는 문장만 지워 Claude와 Codex 지침을 각각 37토큰, 38토큰 줄였습니다.</b> 이번에 추가한 50토큰을 대부분 상쇄합니다.';
+// foot: 질문 상자 오른쪽 아래 글, line: 상자 아래에 따로 두는 줄
+const V=[
+{n:'지금 모습',d:'접히면 +2 Response, 펼치면 Hide로 글자가 바뀝니다.',foot:o=>(o?'Hide':'+2 Response')+'  '+time},
+{n:'시안 A, 화살표',d:'자리는 그대로 두고 화살표 방향으로만 상태를 알립니다. 펼쳐도 개수가 남고 글자가 흔들리지 않습니다.',foot:o=>(o?'▾':'▸')+' 2 earlier  '+time},
+{n:'시안 B, 답변 위 접기 줄',d:'질문 상자에는 시간만 두고, 숨은 문장이 나올 자리에 접기 줄을 둡니다. 펼치면 세로선으로 묶입니다. 세로로 두 줄을 더 씁니다.',foot:()=>time,line:o=>(o?'▾':'▸')+' 2 earlier updates',rail:1},
+{n:'시안 C, 버튼',d:'누를 수 있다는 것이 가장 잘 보입니다. 접히면 회색, 펼치면 파란 버튼입니다.',foot:o=>`<span class="chip">${o?'Hide 2':'Show 2'}</span>  ${time}`}];
+function draw(el,v,o){
+ const box=v.line?'div':'button type="button" aria-expanded="'+o+'"',end=v.line?'div':'button';
+ el.className='t'+(o?' open':'')+(v.rail?' rail':'');
+ el.innerHTML=`<${box} class="u">${ask}<span class="foot">${v.foot(o)}</span></${end}>`
+ +(v.line?`<div class="fold"><button type="button" aria-expanded="${o}">${v.line(o)}</button></div>`:'')
+ +(o?old.map(x=>`<div class="a old">${x}</div>`).join(''):'')+`<div class="a">${last}</div>`;
+ el.querySelector('button').onclick=()=>{draw(el,v,!o);el.querySelector('button').focus()};
+}
+for(const v of V){
+ const s=document.createElement('section');
+ s.innerHTML=`<h2>${v.n}</h2><p>${v.d}</p><div class="pair"><div><h3>접힘</h3><div></div></div><div><h3>펼침</h3><div></div></div></div>`;
+ s.querySelectorAll('.pair>div>div').forEach((el,i)=>draw(el,v,i===1));
+ document.querySelector('#list').append(s);
+}
+</script>
+</body></html>

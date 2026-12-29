@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>굵은 글씨 색 시안</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:28px;background:#e9eaec;color:#1d2126;font:15px/1.6 "Malgun Gothic","Apple SD Gothic Neo",sans-serif}
+main{max-width:1840px;margin:auto}
+h1{font-size:24px;margin:0 0 4px}h2{font-size:18px;margin:36px 0 12px}
+p{margin:0 0 16px;color:#4b525b}
+.bar{position:sticky;top:0;z-index:1;display:flex;flex-wrap:wrap;gap:8px;padding:12px 0;background:#e9eaec}
+.bar button{font:inherit;padding:6px 14px;border:1px solid #9aa1aa;border-radius:6px;background:#fff;color:#1d2126;cursor:pointer}
+.bar button[aria-pressed=true]{background:#1d2126;color:#fff;border-color:#1d2126}
+.bar button:focus-visible{outline:3px solid #2563eb;outline-offset:2px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:20px}
+.name{display:flex;align-items:center;gap:10px;margin:0 0 8px;font-size:16px;font-weight:700}
+.sw{width:18px;height:18px;border-radius:4px;border:1px solid #0003}
+.name code{font-weight:400;color:#4b525b}
+.term{background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:8px;padding:16px 18px;font:14px/1.55 "D2Coding","Cascadia Mono",Consolas,"Malgun Gothic",monospace;word-break:keep-all;overflow-wrap:anywhere}
+.term div{margin-bottom:1.1em}.term div:last-child{margin:0}
+.u{background:var(--up);padding:8px 12px;margin-inline:-6px}
+.a{padding-left:1.4em;position:relative}.a::before{content:"•";position:absolute;left:0;color:var(--mu)}
+.i{padding-left:1.4em}
+.term b{color:var(--st)}.c{color:var(--cd)}.l{color:var(--lk);text-decoration:underline}.h{color:var(--hd);font-weight:700}.m{color:var(--mu)}
+table{border-collapse:separate;border-spacing:6px;width:100%;table-layout:fixed}
+th{text-align:left;font-size:14px}th:first-child{width:120px}
+td{padding:10px 12px;border-radius:6px;border:1px solid #0002;font:14px/1.5 "D2Coding","Cascadia Mono",Consolas,"Malgun Gothic",monospace;word-break:keep-all}
+@media(max-width:1300px){.grid{grid-template-columns:1fr 1fr}.scroll{overflow-x:auto}table{min-width:1240px}}
+@media(max-width:900px){body{padding:16px}.grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body><main>
+<h1>굵은 글씨 색 시안</h1>
+<p>여섯 색을 비교합니다. 본문, 코드, 링크, 제목 색은 지금 테마 그대로이고 굵은 글씨 색만 다릅니다. 테마를 바꿔 가며 비교해 보세요.</p>
+<div class="bar" role="group" aria-label="테마"></div>
+<div class="grid"></div>
+<h2>여섯 테마 한눈에 보기</h2>
+<div class="scroll"><table><thead></thead><tbody></tbody></table></div>
+</main>
+<script>
+// 테마 값은 src/theme.rs와 같다. st는 시안 A~E와 지금 적용한 파랑(Point 색)의 굵은 글씨 색이다.
+const T={
+Dark:{bg:'#1F1F1E',fg:'#E8E8E8',mu:'#AAAAAA',bd:'#777777',hd:'#78B2D2',lk:'#60A5FA',cd:'#FFA558',up:'#363636',st:['#F58CAE','#F2D06B','#7EDC9A','#5FD9C4','#CDA9F7','#82ACDA']},
+'Midnight Blue':{bg:'#111827',fg:'#E5E7EB',mu:'#9CA3AF',bd:'#4B5D75',hd:'#93C5FD',lk:'#60A5FA',cd:'#A78BFA',up:'#1E3A5F',st:['#F78FB3','#F5D06F','#6EE7A8','#5EDCC8','#DDA6F5','#82ACDA']},
+Minimal:{bg:'#F8FAFC',fg:'#0F172A',mu:'#475569',bd:'#94A3B8',hd:'#2563EB',lk:'#34769E',cd:'#7C3AED',up:'#EEF4FF',st:['#BE185D','#8A5A00','#15773A','#0F766E','#9A25AE','#34769E']},
+Soft:{bg:'#F2EDE6',fg:'#2A2620',mu:'#5A5448',bd:'#9A917F',hd:'#42638F',lk:'#3D6E8E',cd:'#684B8A',up:'#E6F0DE',st:['#A8325A','#85550A','#2F6B2A','#17686B','#8A3A9A','#3D6E8E']},
+Gray:{bg:'#F3F4F6',fg:'#1F2937',mu:'#5F6774',bd:'#9CA3AF',hd:'#374151',lk:'#1E5FAB',cd:'#7730A8',up:'#E2E5E9',st:['#B4235F','#855300','#0B7A35','#0F706B','#A0209A','#0E6B94']},
+'Soft Pink':{bg:'#FFF7FA',fg:'#3B2931',mu:'#735763',bd:'#D2A8BA',hd:'#B54A6B',lk:'#326A9F',cd:'#84588F',up:'#F8DCE6',st:['#B4128A','#8A5200','#25723C','#14706F','#8E2BB0','#2F6B8C']}};
+const N=['시안 A, 분홍','시안 B, 금색','시안 C, 초록','시안 D, 청록','시안 E, 보라','지금 적용한 파랑'];
+const body=`<div class="u">❯ 스킬 변경사항 적용됐나</div>
+<div class="a">설치된 스킬과 현재 세션의 연결 상태를 확인하겠습니다.</div>
+<div class="a">설치는 끝났고, <b>세션 하나가 이전 버전을 쓰고 있습니다.</b> 다시 연결해 보겠습니다.</div>
+<div class="a">네. <b>변경된 스킬이 설치됐고, 현재 세션에도 적용됐습니다.</b> 1번 결과가 먼저 도착해도 다음 작업을 받을 수 있을 때까지 기다립니다.</div>
+<div class="i h">확인한 내용</div>
+<div class="i"><b>순차 실행:</b> <span class="c">TC-00001</span>, <span class="c">TC-01074</span>가 겹치지 않고 실행됐습니다.</div>
+<div class="i"><b>남은 확인:</b> 상태 조회가 <span class="c">unknown</span>을 반환해 실환경은 아직 미검증입니다. <span class="l">SKILL.md</span></div>
+<div class="m">❖ Completed (1m 13s)</div>`;
+const q=s=>document.querySelector(s),vars=(t,st)=>Object.entries({...t,st}).map(([k,v])=>`--${k}:${v}`).join(';');
+function show(name){const t=T[name];
+q('.bar').innerHTML=Object.keys(T).map(n=>`<button type="button" aria-pressed="${n===name}">${n}</button>`).join('');
+document.querySelectorAll('.bar button').forEach(b=>b.onclick=()=>{show(b.textContent);q('.bar [aria-pressed=true]').focus()});
+q('.grid').innerHTML=N.map((n,i)=>[n,t.st[i]]).map(([n,c])=>`<section><div class="name"><span class="sw" style="background:${c}"></span>${n}<code>${c}</code></div><div class="term" style="${vars(t,c)}">${body}</div></section>`).join('')}
+q('thead').innerHTML='<tr><th>테마</th>'+N.map(n=>`<th>${n}</th>`).join('')+'</tr>';
+q('tbody').innerHTML=Object.entries(T).map(([n,t])=>`<tr><th>${n}</th>`+t.st.map(c=>`<td style="background:${t.bg};color:${t.fg}"><b style="color:${c}">적용됐습니다.</b> 상태는 <span style="color:${t.cd}">unknown</span>입니다.</td>`).join('')+'</tr>').join('');
+show('Dark');
+</script>
+</body></html>

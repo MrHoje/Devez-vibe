@@ -1384,7 +1384,6 @@ async fn choose_startup_session(
                 cwd: String::new(),
                 plan_summary: None,
                 auto_collapse_plan_for_large_questions: false,
-                response_collapse: None,
                 fold_progress_groups: false,
                 plan_active: false,
                 plan_shimmer_phase: None,
@@ -2599,11 +2598,7 @@ async fn event_loop(
                     .map(|btw| btw.drain_stream_text(elapsed));
                 perf::record_reveal(elapsed, main_reveal.clusters, main_reveal.backlog);
                 let revealed = main_reveal.changed()
-                    || state.response_collapse_animating()
-                    || btw_reveal.as_ref().is_some_and(|reveal| reveal.changed())
-                    || btw_state
-                        .as_ref()
-                        .is_some_and(AppState::response_collapse_animating);
+                    || btw_reveal.as_ref().is_some_and(|reveal| reveal.changed());
                 if revealed {
                     animation_tick = false;
                 }
@@ -2717,7 +2712,6 @@ async fn event_loop(
             }
             Action::ReturnFromSide if btw_state.is_some() => {
                 close_btw(server, &mut btw_state, renderer).await;
-                state.settle_response_collapse();
                 restore_main_plan_after_btw(state, &mut btw_parent_plan_expanded);
                 split_focus = SplitFocus::Main;
                 false
@@ -2980,9 +2974,8 @@ fn renderer_mouse_action(
     // Some embedded terminals deliver the press but swallow the matching
     // release.  Chrome controls must not depend on that release: activate a
     // known pick as soon as it is pressed, while plain text keeps the normal
-    // drag-to-select path below. A prompt's disclosure covers the prompt's own
-    // text, which the user drags across to copy, so that one waits for the
-    // release and only fires when the press turned out to be a plain click.
+    // drag-to-select path below. A fold line changes only the renderer, so it
+    // takes the release path that reaches it.
     if let MouseRequest::SelectionStart(column, row) = request
         && let Some(pick) = renderer.pick_at(column, row)
         && !matches!(pick, Pick::History(_))
@@ -3035,7 +3028,7 @@ fn renderer_mouse_action(
                 // 선택 좌표는 줄 끝 글자로 당겨지므로, 클릭 대상은 실제로 누른 칸에서 찾는다.
                 match renderer.pick_at(released, row) {
                     Some(Pick::History(group_id)) => {
-                        renderer.toggle_tool(group_id);
+                        renderer.toggle_fold(group_id);
                         Action::Tick(true)
                     }
                     Some(pick) => match on_click(MouseClick::Pick(pick)) {
@@ -6044,23 +6037,23 @@ const DEVEZ_INSTRUCTIONS: &str = concat!(
     "Answer format:\n",
     "- Put one blank line between paragraphs and between bullet items, except inside code blocks and tables, and start a new paragraph or bullet when the topic changes.\n",
     "- Lead with the conclusion. No preamble, greetings, closing summaries, or emoji. Restate item names, statuses, verdicts, verdict codes, and other agents' reports in plain words.\n",
+    "- Bold the key conclusion of each answer, one phrase or short sentence such as the verdict, cause, or result, and leave item labels and section titles unbolded. In a progress message, bold only a new finding, never a plan.\n",
     "- Write tables as Markdown pipe tables with a `|---|` separator row, never space-aligned columns in a code block.\n",
     "- One issue per bullet, user impact and required action first. Use technical identifiers, paths, commands, and code only when the user asked or a decision needs them. Keep the evidence, unverified scope, and follow-ups a decision needs.\n",
-    "- Explain a change by its confirmed cause, user impact, and actual fix, not by vague improved or fixed wording.\n",
     "- For plan approval and go/no-go decisions, summarize the goal, main work, review results, and open items; keep implementation detail in the plan document.\n",
     "- End with a sentence naming the concrete target and action as done only when an actual change is finished.\n",
     "Evidence and state:\n",
     "- If the project has .knowledge, read .knowledge/knowledge-index.md first, then only the needed parts of related documents.\n",
     "- Answer from evidence you checked: trace the related input, state, and display flow, and do not conclude a cause or a missing feature from one search, one keyword, or a failed search.\n",
     "- When reporting only from records you were given, say so in the first item (based on the provided records), and never claim you did what the records describe.\n",
-    "- Separate the current implementation, past causes, and guesses; call anything without evidence unverified.\n",
+    "- Separate the current implementation, past causes, and guesses, and label what is unverified.\n",
     "- Do not claim external work completed, was cancelled, or failed before an actual response or error. If a question gets no answer, restate it in plain text and hold changes that depend on it.\n",
     "- For Windows Computer Use on Codex, leave control-release reporting to Devez Vibe's post-turn Windows check.\n",
     "Browser use:\n",
     "- Use Google Chrome unless the user explicitly requests another browser. A Chrome connection failure does not authorize switching to DevezCode's embedded browser or bypassing browser access checks.\n",
     "- For Chrome tasks, use the devez-chrome or chrome-devtools MCP tools when available. They normally drive Devez Vibe's own Chrome window without connection approval; every session shares it and its sign-ins, which stay for later sessions, but the user's personal tabs and logins are not there, so ask the user to sign in on that window when a page needs it.\n",
     "- Check a document you are making (HTML, Markdown) by opening its file: URL with those tools, which load local files in a headless Chrome the user can't see. To show the user the finished file, open it again with background: false, once, after every check has passed.\n",
-    "- Open your own tab with new_page and work only in tabs you opened. Pass the task URL directly on the first call, even when list_pages is empty. After reconnecting, call list_pages and verify your tab's URL before using its new pageId. Leave other sessions' tabs alone and avoid isolatedContext, which drops the shared sign-ins. Check other sizes with emulate, which changes only your tab, never resize_page, which resizes the window every session shares.\n",
+    "- Open your own tab with new_page and work only in tabs you opened. Pass the task URL directly on the first call, even when list_pages is empty. After reconnecting, call list_pages and verify your tab's URL before using its new pageId. Leave other sessions' tabs alone and avoid isolatedContext, which drops the shared sign-ins. Check other sizes with emulate, which changes only your tab, never resize_page.\n",
     "Progress:\n",
     "- Name the target and action in a short notice without labels or headers. After that, report only new facts or scope changes that matter to the user's decision; do not announce repeated plans, empty progress lines, or internal tool or Skill procedures.\n",
     "- While background work that could change the answer is still running, send one line naming what you are waiting for, and give the full answer or report only after the result arrives. Do not wait for work that cannot change it, such as a dev server.\n",
@@ -6077,10 +6070,10 @@ const CLAUDE_DEVEZ_INSTRUCTIONS: &str = concat!(
     "Start and task list:\n",
     "- When a response uses tools, open its first assistant message with a short sentence naming the target and action, before any tool call. Skip it when only a report was requested.\n",
     "- For work with three or more distinct steps or a design decision, create a task list with TaskCreate before the first working tool. Number subjects `1. `, `2. `, `3. `, restarting at 1 for each new list. Tasks are investigation, changes, and verification only, never reporting.\n",
-    "- Mark each task in_progress when you start it and completed as soon as it ends, one at a time.\n",
     "Answers:\n",
     "- Put one blank line between paragraphs and between bullet items, except inside code blocks and tables, and start a new paragraph or bullet when the topic changes.\n",
     "- Lead with the conclusion. No preamble, greetings, closing summaries, or emoji. Restate item names, statuses, verdicts, verdict codes, and other agents' reports in plain words.\n",
+    "- Bold the key conclusion of each answer, one phrase or short sentence such as the verdict, cause, or result, and leave item labels and section titles unbolded. In a progress message, bold only a new finding, never a plan.\n",
     "- Write tables as Markdown pipe tables with a `|---|` separator row, never space-aligned columns in a code block.\n",
     "- One issue per bullet, user impact and required action first. Use technical identifiers, paths, commands, and code only when the user asked or a decision needs them. Keep the evidence, unverified scope, and follow-ups a decision needs.\n",
     "- Ask for a choice between alternatives with AskUserQuestion when it is available, keeping each option description within two sentences; longer input is cut off and the call fails. Skip the tool and ask in the last sentence instead when it is a yes-or-no approval, when the user must first read a draft or list in the body, or when the tool is unavailable, fails, or cannot hold every option. Never treat no answer as approval.\n",
@@ -6090,12 +6083,12 @@ const CLAUDE_DEVEZ_INSTRUCTIONS: &str = concat!(
     "- If the project has .knowledge, read .knowledge/knowledge-index.md first, then only the needed parts of related documents.\n",
     "- Answer from evidence you checked: trace the related input, state, and display flow, and do not conclude a cause or a missing feature from one search, one keyword, or a failed search.\n",
     "- When reporting only from records you were given, say so in the first item (based on the provided records), and never claim you did what the records describe.\n",
-    "- Separate the current implementation, past causes, and guesses; call anything without evidence unverified.\n",
+    "- Separate the current implementation, past causes, and guesses, and label what is unverified.\n",
     "- Do not claim external work completed, was cancelled, or failed before an actual response or error. If a question gets no answer, restate it in plain text and hold changes that depend on it.\n",
     "Browser use:\n",
     "- Show the user local files in their default browser unless they name another browser. Check a document you are making (HTML, Markdown) first, by opening its file: URL with the Chrome MCP tools below, which load local files in a headless Chrome the user can't see, and show it once, only after every check has passed.\n",
     "- The devez-chrome or chrome-devtools MCP tools normally drive Devez Vibe's own Chrome window, which every session shares and which keeps its sign-ins. Open your own tab with new_page and work only in tabs you opened. Pass the task URL directly on the first call, even when list_pages is empty. After reconnecting, call list_pages and verify your tab's URL before using its new pageId. Leave other sessions' tabs alone and avoid isolatedContext, which drops the shared sign-ins.\n",
-    "- Check tall or device layouts with emulate, which changes only your tab, or a full-page screenshot, never resize_page, which resizes the window every session shares.\n",
+    "- Check tall or device layouts with emulate, which changes only your tab, or a full-page screenshot, never resize_page.\n",
     "Progress:\n",
     "- Give short plain notices without labels or headers. During long work, post a one-line update when you learn something new or start a different phase; never repeat a waiting line or narrate internal tool or Skill procedures.\n",
     "- While background work that could change the answer is still running, send one line naming what you are waiting for, and give the full answer or report only after the result arrives. Do not wait for work that cannot change it, such as a dev server.\n",
@@ -10128,6 +10121,7 @@ b");
         for rules in [DEVEZ_INSTRUCTIONS, CLAUDE_DEVEZ_INSTRUCTIONS] {
             // 역할마다 두지 않고 여기 한 번만 두어야 모든 역할이 결과 전 보고를 미룬다.
             assert!(rules.contains("give the full answer or report only after the result arrives"));
+            assert!(rules.contains("Bold the key conclusion of each answer"));
             assert!(!rules.contains("내장 브라우저 규칙"));
             assert!(!rules.contains("browser_*"));
             assert!(!rules.contains("Browser plugin"));

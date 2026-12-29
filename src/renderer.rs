@@ -331,7 +331,7 @@ impl Block {
         let child_id = children.first().map(Block::id);
         let mut block = Self::new(
             BlockKind::ProgressGroup,
-            format!("+{count} {HISTORY_TITLE}"),
+            format!("{count} earlier update{}", if count == 1 { "" } else { "s" }),
             "",
         );
         if let Some(child_id) = child_id {
@@ -672,8 +672,6 @@ pub struct View<'a> {
     pub plan_summary: Option<&'a PlanSummary>,
     /// Claude 질문 패널이 화면의 절반을 차지할 때 펼친 계획을 한 프레임 동안만 접는다.
     pub auto_collapse_plan_for_large_questions: bool,
-    /// The newly folded progress group and the share of its rows still visible.
-    pub response_collapse: Option<(u64, f32)>,
     /// Progress records are disclosure rows only in Super Vibe. Other presets
     /// render their child responses exactly as ordinary transcript blocks.
     pub fold_progress_groups: bool,
@@ -977,6 +975,15 @@ struct RowsExport {
 /// further back through the overlay is asked for (the TUI still scrolls it all).
 const ROWS_EXPORT_MAX: usize = 2000;
 
+struct FoldAnchor {
+    id: u64,
+    /// Rows between the top of the view and the fold line.
+    screen_row: usize,
+    /// Empty rows closing the fold left below the transcript, once a frame has
+    /// measured them. They only ever shrink.
+    gap: Option<usize>,
+}
+
 pub struct Renderer {
     out: BufWriter<ScreenLog>,
     rex_activity: crate::rex_activity::Reporter,
@@ -1003,13 +1010,13 @@ pub struct Renderer {
     last_transcript_start: usize,
     /// Screen row where that transcript window begins, below any fixed plan.
     last_transcript_screen_start: usize,
-    /// Transcript height held across a History disclosure toggle. A short
-    /// transcript would otherwise claim newly available rows when expanded and
-    /// make its final line jump down even though the composer stayed fixed.
-    history_view_rows_anchor: Option<usize>,
-    /// Transcript start held for the render immediately after a prompt-hosted
-    /// History toggle, keeping that prompt on the pointer's screen row.
+    /// Transcript start the next render has to show, whatever the length is by then.
     history_view_start_anchor: Option<usize>,
+    /// The fold line last clicked, held on its screen row until the reader scrolls.
+    fold_anchor: Option<FoldAnchor>,
+    /// Progress that finished while the reader was scrolled up. It stays open until
+    /// the view is back at the bottom, so the text being read does not disappear.
+    deferred_folds: Vec<u64>,
     /// Whether the last frame showed a blocking question. Closing one replaces
     /// a wide highlighted picker with transcript and composer rows in a single
     /// frame, so that transition must not reuse the picker's painted cells.
@@ -1067,7 +1074,6 @@ pub struct Renderer {
     /// 본문에 띄운 하위 에이전트 기록을 감싼 줄과, 그 줄을 만든 id·제목·판·폭·펼친 도구 수.
     subagent_view_lines: Option<Vec<PaintLine>>,
     subagent_view_key: Option<(String, String, u64, u16, usize, VibeMode, bool)>,
-    response_collapse: Option<(u64, f32)>,
     fold_progress_groups: bool,
     /// Wrapped transcript rows owned by folded progress records. Double-click
     /// word selection is intentionally disabled only inside these rows.
@@ -1938,8 +1944,9 @@ impl Renderer {
             last_transcript_rows: 0,
             last_transcript_start: 0,
             last_transcript_screen_start: 0,
-            history_view_rows_anchor: None,
             history_view_start_anchor: None,
+            fold_anchor: None,
+            deferred_folds: Vec::new(),
             question_overlay_open: false,
             painted_busy: false,
             theme: selected_theme,
@@ -1971,7 +1978,6 @@ impl Renderer {
             expanded_tools: HashSet::new(),
             subagent_view_lines: None,
             subagent_view_key: None,
-            response_collapse: None,
             fold_progress_groups: false,
             progress_group_rows: Vec::new(),
             hovered_tool: None,
@@ -2124,8 +2130,7 @@ impl Renderer {
         self.wrapped_width = 0;
         self.live_frame_cache = None;
         self.streamed_frame_cache = None;
-        self.history_view_rows_anchor = None;
-        self.history_view_start_anchor = None;
+        self.release_view_anchors();
         if self.mode == RenderMode::Inline {
             self.relayout()?;
         }
@@ -2150,6 +2155,24 @@ impl Renderer {
         if self.split_active {
             return self.scroll_split_pane(self.split_focus, delta);
         }
+        let mut delta = delta;
+        let gap = self.fold_gap();
+        if delta > 0 && gap > 0 && let Some(anchor) = &mut self.fold_anchor {
+            // The empty rows a fold left scroll away before older rows come in.
+            let used = gap.min(delta.unsigned_abs());
+            anchor.screen_row += used;
+            anchor.gap = Some(gap - used);
+            if used == gap {
+                self.fold_anchor = None;
+            }
+            delta -= used as isize;
+            if delta == 0 {
+                if !(self.selection_in_transcript && self.selection.is_dragging()) {
+                    self.clear_selection();
+                }
+                return true;
+            }
+        }
         let target = self
             .scroll_back
             .saturating_add_signed(delta)
@@ -2157,8 +2180,7 @@ impl Renderer {
         let moved = target != self.scroll_back;
         self.scroll_back = target;
         if moved {
-            self.history_view_rows_anchor = None;
-            self.history_view_start_anchor = None;
+            self.release_view_anchors();
         }
         let preserve_drag = self.selection_in_transcript && self.selection.is_dragging();
         let cleared = !preserve_drag && self.clear_selection();
@@ -2297,9 +2319,10 @@ impl Renderer {
 
     /// Every offset a wheel can move. A scroll also reports a repaint when it
     /// only clears a selection, so this is what tells the glide it hit an end.
-    fn scroll_offsets(&self) -> [usize; 5] {
+    fn scroll_offsets(&self) -> [usize; 6] {
         [
             self.scroll_back,
+            self.fold_gap(),
             self.split_main_scroll_back,
             self.split_btw_scroll_back,
             self.side_panel_scroll,
@@ -2316,7 +2339,7 @@ impl Renderer {
             return false;
         }
         self.wheel_drain = None;
-        self.history_view_rows_anchor = None;
+        self.release_view_anchors();
         self.history_view_start_anchor = Some(row);
         self.clear_selection();
         true
@@ -2468,12 +2491,11 @@ impl Renderer {
             let cleared = moved && self.clear_selection();
             return moved || cleared;
         }
-        if self.scroll_back == 0 {
+        if self.scroll_back == 0 && self.fold_gap() == 0 {
             return false;
         }
         self.scroll_back = 0;
-        self.history_view_rows_anchor = None;
-        self.history_view_start_anchor = None;
+        self.release_view_anchors();
         self.clear_selection();
         true
     }
@@ -2535,11 +2557,10 @@ impl Renderer {
             .fullscreen_transcript_len()
             .saturating_sub(self.last_transcript_rows);
         let target = max_back.saturating_sub(target_start.min(max_back));
-        let moved = target != self.scroll_back;
+        let moved = target != self.scroll_back || self.fold_gap() > 0;
         self.scroll_back = target;
         if moved {
-            self.history_view_rows_anchor = None;
-            self.history_view_start_anchor = None;
+            self.release_view_anchors();
             self.clear_selection();
         }
         moved
@@ -2590,7 +2611,7 @@ impl Renderer {
         self.scroll_back = 0;
         self.wheel_drain = None;
         self.expanded_tools.clear();
-        self.response_collapse = None;
+        self.deferred_folds.clear();
         self.progress_group_rows.clear();
         self.hovered_tool = None;
         self.painted_hovered_tool = None;
@@ -2610,8 +2631,7 @@ impl Renderer {
         self.animation_response_bullet_row = None;
         self.animation_plan_rows = 0;
         self.last_transcript_rows = 0;
-        self.history_view_rows_anchor = None;
-        self.history_view_start_anchor = None;
+        self.release_view_anchors();
         self.apply_terminal_theme()?;
         self.reset_screen()
     }
@@ -2630,6 +2650,7 @@ impl Renderer {
         self.split_btw_max_scroll = 0;
         self.split_btw_view_rows = 0;
         self.split_selection_focus = None;
+        self.release_view_anchors();
         self.previous_lines.clear();
         self.painted_frame = None;
         self.wrapped_width = 0;
@@ -2657,45 +2678,124 @@ impl Renderer {
             return false;
         }
 
-        let history_toggle = self
-            .history
-            .iter()
-            .any(|block| block.id() == id && matches!(block.kind, BlockKind::ProgressGroup));
-        let hosted_prompt = history_toggle
-            .then(|| self.prompt_for_progress_group(id))
-            .flatten();
-        let hosted_history_toggle = hosted_prompt.is_some();
-        let expanding = !self.expanded_tools.contains(&id);
-        let latest_prompt = self
-            .history
-            .iter()
-            .rev()
-            .find(|block| matches!(block.kind, BlockKind::User))
-            .map(Block::id);
-        let expanding_latest_prompt_history =
-            expanding && hosted_prompt.is_some() && hosted_prompt == latest_prompt;
-        self.history_view_rows_anchor =
-            (history_toggle && !hosted_history_toggle && self.scroll_back == 0)
-                .then_some(self.last_transcript_rows);
-        self.history_view_start_anchor = (hosted_history_toggle
-            && !expanding_latest_prompt_history)
-            .then_some(self.last_transcript_start);
-
+        self.release_view_anchors();
         if !self.expanded_tools.remove(&id) {
             self.expanded_tools.insert(id);
         }
         let old_len = self.wrapped.len();
         self.rewrap(self.last_width.max(20));
         let delta = self.wrapped.len() as isize - old_len as isize;
-        if expanding_latest_prompt_history {
-            self.scroll_back = 0;
-            self.history_view_rows_anchor = None;
-            self.history_view_start_anchor = None;
-            self.clear_selection();
-        } else if self.scroll_back > 0 {
+        if self.scroll_back > 0 {
             self.scroll_back = self.scroll_back.saturating_add_signed(delta);
         }
         true
+    }
+
+    /// Opens or closes a fold line. The line and everything above it keep their
+    /// screen rows; only the rows below it move.
+    pub fn toggle_fold(&mut self, id: u64) -> bool {
+        if self.mode != RenderMode::Fullscreen {
+            return false;
+        }
+        self.wheel_drain = None;
+        self.clear_selection();
+        self.deferred_folds.retain(|deferred| *deferred != id);
+        if !self.expanded_tools.remove(&id) {
+            self.expanded_tools.insert(id);
+        }
+        if self.split_active {
+            self.hold_split_pane(id);
+            return true;
+        }
+        self.rewrap(self.last_width.max(20));
+        self.release_view_anchors();
+        self.fold_anchor = fold_line_row(&self.fullscreen_display_lines, id).map(|row| FoldAnchor {
+            id,
+            screen_row: row.saturating_sub(self.last_transcript_start),
+            gap: None,
+        });
+        true
+    }
+
+    /// A pane scrolled up keeps its first row while its rows change. One at the
+    /// bottom is put a row above it, measured from a view one row longer, which is
+    /// the row it already starts on.
+    /// shortcut: closing a fold near a pane's end moves to that end, add the empty
+    /// rows of `FoldAnchor` if split panes need them.
+    fn hold_split_pane(&mut self, id: u64) {
+        let (scroll_back, max_scroll) = if self.split_history.iter().any(|block| block.id() == id) {
+            (&mut self.split_btw_scroll_back, &mut self.split_btw_max_scroll)
+        } else {
+            (&mut self.split_main_scroll_back, &mut self.split_main_max_scroll)
+        };
+        if *scroll_back == 0 {
+            *scroll_back = 1;
+            *max_scroll += 1;
+        }
+    }
+
+    fn release_view_anchors(&mut self) {
+        self.history_view_start_anchor = None;
+        self.fold_anchor = None;
+    }
+
+    /// Empty rows a fold left between the transcript's end and the composer.
+    fn fold_gap(&self) -> usize {
+        self.fold_anchor.as_ref().and_then(|anchor| anchor.gap).unwrap_or(0)
+    }
+
+    /// The transcript start that keeps the held fold line on its screen row, or
+    /// `None` once a view of `view_rows` at the bottom has filled the gap and scrolls.
+    fn fold_anchor_start(&self, lines: &[PaintLine], view_rows: usize) -> Option<usize> {
+        let anchor = self.fold_anchor.as_ref()?;
+        let start = fold_line_row(lines, anchor.id)?.saturating_sub(anchor.screen_row);
+        let holds = anchor.gap.is_none() || self.scroll_back > 0 || start + view_rows >= lines.len();
+        holds.then_some(start)
+    }
+
+    /// Runs before a frame's blocks are committed: folds what waited for the reader
+    /// to come back down, and drops the anchors new output outdates.
+    fn settle_viewport_anchors(&mut self, committing: bool) {
+        if self.scroll_back == 0 && !self.deferred_folds.is_empty() {
+            for id in std::mem::take(&mut self.deferred_folds) {
+                self.expanded_tools.remove(&id);
+            }
+            self.wrapped_width = 0;
+            // Folding is what may leave rows empty, so a held line measures them again.
+            if let Some(anchor) = &mut self.fold_anchor {
+                anchor.gap = None;
+            }
+        }
+        if committing {
+            self.history_view_start_anchor = None;
+        }
+    }
+
+    /// The transcript row at the top of this frame's view.
+    fn resolve_transcript_start(&mut self, lines: &[PaintLine], view_rows: usize, plan_visible: bool) -> usize {
+        let max_back = lines.len().saturating_sub(view_rows);
+        let fold_start = self.fold_anchor_start(lines, view_rows);
+        if let Some((mut anchor, held)) = self.fold_anchor.take().zip(fold_start) {
+            // Folding may leave rows empty below. Nothing else may add to them: a
+            // taller view or a shorter transcript shows older rows instead.
+            let past_end = held.saturating_sub(max_back);
+            let gap = anchor.gap.map_or(past_end, |gap| gap.min(past_end));
+            // At the bottom, new rows fill the gap first and then scroll again.
+            if anchor.gap.is_none() || self.scroll_back > 0 || gap > 0 {
+                let start = held.min(max_back + gap);
+                self.scroll_back = max_back.saturating_sub(start);
+                if start != max_back {
+                    anchor.gap = Some(gap);
+                    self.fold_anchor = Some(anchor);
+                }
+                return start;
+            }
+        }
+        self.scroll_back = self.history_view_start_anchor.take().map_or_else(
+            || self.scroll_back.min(max_back),
+            |start| scroll_back_for_transcript_start(lines.len(), view_rows, start),
+        );
+        transcript_start_with_plan(lines, max_back - self.scroll_back, plan_visible, self.scroll_back)
     }
 
     /// What the cell under a click stands for, if anything: the mode and fast
@@ -2810,14 +2910,7 @@ impl Renderer {
                 start = end;
             }
         }
-        // History owns the prompt's whole painted background, including the
-        // trailing padding that contains no glyphs. Other controls still stop
-        // at their last painted character.
-        if matches!(hovered_pick, Pick::History(_)) {
-            Some(columns)
-        } else {
-            Some(columns.start..columns.end.min(painted_line_width(line)))
-        }
+        Some(columns.start..columns.end.min(painted_line_width(line)))
     }
 
     /// A live drag keeps the surface it began on, so leaving the transcript for
@@ -2871,8 +2964,13 @@ impl Renderer {
             SelectionFinish::Copy(range) => {
                 // A drag that stays inside one row of a fold's own target is the
                 // pointer sliding over its text, not a selection: the row answers
-                // a click by expanding, so it keeps doing that here.
-                if !in_panel && self.row_drag_is_on_one_fold(&range) {
+                // a click by expanding, so it keeps doing that here. The caller
+                // expands what the released cell shows, so that cell must be on
+                // the fold too; otherwise the drag would neither expand nor copy.
+                if !in_panel
+                    && self.row_drag_is_on_one_fold(&range)
+                    && matches!(self.pick_at(column, row), Some(Pick::History(_)))
+                {
                     // The highlight the drag painted belongs to a selection that
                     // is not being made, so it goes before the row is expanded.
                     self.selection.clear();
@@ -2902,8 +3000,13 @@ impl Renderer {
         if range.start.row != range.end.row {
             return false;
         }
-        let Some(regions) = self
-            .previous_lines
+        // 대화 안의 선택은 화면 줄이 아니라 전체 대화의 줄 번호를 쓴다.
+        let lines = if self.selection_in_transcript {
+            &self.fullscreen_display_lines
+        } else {
+            &self.previous_lines
+        };
+        let Some(regions) = lines
             .get(range.start.row)
             .and_then(|line| line.pick.as_ref())
         else {
@@ -3469,6 +3572,8 @@ impl Renderer {
     fn drag_row_snap(&self, row: u16) -> RowSnap {
         match self.selection_anchor_screen_row {
             Some(anchor) if usize::from(row) > anchor => RowSnap::Up,
+            // 누른 줄에 그대로 있으면 누를 때와 같은 칸이어야 클릭으로 끝난다.
+            Some(anchor) if usize::from(row) == anchor => RowSnap::Interior,
             _ => RowSnap::Down,
         }
     }
@@ -3537,7 +3642,7 @@ impl Renderer {
         for block in
             visible_transcript_blocks(&history, self.shell_display_mode, self.diff_display_mode)
         {
-            let lines = self.history_block_lines(block, width);
+            let lines = self.history_block_lines_in(&history, block, width);
             if let Err(error) = self.print_permanent(block, &lines) {
                 outcome = Err(error);
                 break;
@@ -3575,127 +3680,43 @@ impl Renderer {
             self.selection.clear();
             self.selection_in_transcript = false;
         }
-        self.history_view_rows_anchor = None;
-        self.history_view_start_anchor = None;
+        self.release_view_anchors();
         self.reusable_display_prefix = 0;
         self.live_frame_cache = None;
         self.streamed_frame_cache = None;
         true
     }
 
-    fn response_reveal_for(&self, block_id: u64) -> Option<f32> {
-        self.response_collapse
-            .filter(|(group_id, _)| *group_id == block_id)
-            .map(|(_, reveal)| reveal)
-    }
-
-    fn update_response_collapse(&mut self, next: Option<(u64, f32)>) -> bool {
-        if self.response_collapse == next {
-            return false;
-        }
-
-        let started = self.response_collapse.is_none() && next.is_some();
-        let finished = self.response_collapse.is_some() && next.is_none();
-        if started
-            && self.mode == RenderMode::Fullscreen
-            && self.scroll_back == 0
-            && self.last_transcript_rows > 0
-        {
-            // Streaming assistant rows already live in the transcript viewport.
-            // Folding progress therefore preserves exactly that allocation;
-            // there is no second live-frame height to add during completion.
-            self.history_view_rows_anchor = Some(self.last_transcript_rows);
-        } else if finished {
-            // The anchor exists only to hold the answer steady while rows fold.
-            // Releasing it on the final frame lets the shortened transcript
-            // reclaim the empty rows instead of leaving a permanent gap.
-            self.history_view_rows_anchor = None;
-        }
-        self.response_collapse = next;
-        self.wrapped_width = 0;
-        self.live_frame_cache = None;
-        self.streamed_frame_cache = None;
-        self.history_view_start_anchor = None;
-        true
-    }
-
-    fn progress_group_for_prompt(&self, prompt_id: u64) -> Option<&Block> {
-        let mut current_prompt = None;
-        for block in &self.history {
-            if matches!(block.kind, BlockKind::User) {
-                current_prompt = Some(block.id());
-            } else if matches!(block.kind, BlockKind::ProgressGroup)
-                && current_prompt == Some(prompt_id)
-            {
-                return Some(block);
-            }
-        }
-        None
-    }
-
-    fn prompt_for_progress_group(&self, group_id: u64) -> Option<u64> {
-        let mut prompt_id = None;
-        for block in &self.history {
-            if matches!(block.kind, BlockKind::User) {
-                prompt_id = Some(block.id());
-            } else if matches!(block.kind, BlockKind::ProgressGroup) && block.id() == group_id {
-                return prompt_id;
-            }
-        }
-        None
-    }
-
     fn history_block_lines(&self, block: &Block, width: u16) -> Vec<PaintLine> {
-        if matches!(block.kind, BlockKind::User)
-            && self.fold_progress_groups
-            && let Some(group) = self.progress_group_for_prompt(block.id())
-        {
-            let reveal = self.response_reveal_for(group.id());
-            let expanded = self.expanded_tools.contains(&group.id())
-                || reveal.is_some_and(|value| value > f32::EPSILON);
-            return user_prompt_lines_with_history(
-                block,
-                width,
-                Some((group.id(), &group.title, expanded)),
-                self.chat_layout,
-            );
-        }
+        self.history_block_lines_in(&self.history, block, width)
+    }
+
+    /// `history_block_lines` for a block of `history`, which a relayout has moved out.
+    fn history_block_lines_in(&self, history: &[Block], block: &Block, width: u16) -> Vec<PaintLine> {
         if matches!(block.kind, BlockKind::ProgressGroup) && !self.fold_progress_groups {
             let mut lines = Vec::new();
             let mut previous = None;
             for child in block.children() {
-                let child_lines = block_group_lines_at(
+                let child_lines = block_group_lines(
                     child,
                     width,
                     self.shell_display_mode,
                     self.diff_display_mode,
                     self.expanded_tools.contains(&child.id()),
-                    None,
-                    false,
                 );
                 append_compact_open_code_response(&mut lines, previous, child, child_lines);
                 previous = Some(child);
             }
             return lines;
         }
-        if matches!(block.kind, BlockKind::ProgressGroup)
-            && self.prompt_for_progress_group(block.id()).is_some()
-        {
-            return embedded_progress_group_lines(
-                block,
-                width,
-                self.expanded_tools.contains(&block.id()),
-                self.response_reveal_for(block.id()),
-            );
-        }
-        block_group_lines_at(
+        folded_history_lines(
+            history,
             block,
             width,
             self.shell_display_mode,
             self.diff_display_mode,
+            self.fold_progress_groups,
             self.expanded_tools.contains(&block.id()),
-            self.response_reveal_for(block.id()),
-            false,
         )
     }
 
@@ -3769,7 +3790,6 @@ impl Renderer {
         set_chat_layout(view.chat_layout);
         self.observe_question_overlay(view.overlay.as_ref().map(|overlay| overlay.style));
         self.observe_turn_boundary(view.busy);
-        let response_collapse_changed = self.update_response_collapse(view.response_collapse);
         // The welcome masthead survives until the first plan. The first prompt
         // removes the release notes.
         let drop_welcome = view.plan_summary.is_some();
@@ -3802,22 +3822,19 @@ impl Renderer {
             self.chat_layout = view.chat_layout;
             self.fold_progress_groups = view.fold_progress_groups;
             self.wrapped_width = 0;
-            self.history_view_rows_anchor = None;
-            self.history_view_start_anchor = None;
+            self.release_view_anchors();
         }
         let startup_update_removed =
             drop_tip && self.remove_startup_update_from_history(drop_welcome);
         if self.mode == RenderMode::Inline
             && (mode_changed || startup_update_removed)
-            && !response_collapse_changed
         {
             self.relayout()?;
         }
         let (total_width, height) = self.terminal_size;
         let total_width = total_width.max(20);
         if total_width != self.last_total_width || height != self.last_height {
-            self.history_view_rows_anchor = None;
-            self.history_view_start_anchor = None;
+            self.release_view_anchors();
         }
         // The panel is docked, not overlaid: every conversation row is laid out
         // against the narrowed main width so nothing runs under the panel.
@@ -3985,11 +4002,10 @@ impl Renderer {
             || self.last_height != height
             || !committed.is_empty()
             || mode_changed
-            || hidden_thinking_merge
-            || response_collapse_changed;
+            || hidden_thinking_merge;
         if needs_full_repaint {
             self.erase_live()?;
-            if hidden_thinking_merge || inline_history_replacement || response_collapse_changed {
+            if hidden_thinking_merge || inline_history_replacement {
                 self.record_inline_history(committed);
                 self.relayout()?;
             } else {
@@ -4052,8 +4068,7 @@ impl Renderer {
         if key.as_ref().map(|key| &key.0) != self.subagent_view_key.as_ref().map(|key| &key.0) {
             self.scroll_back = 0;
             self.wheel_drain = None;
-            self.history_view_rows_anchor = None;
-            self.history_view_start_anchor = None;
+            self.release_view_anchors();
             self.selection.clear();
             self.reusable_display_prefix = 0;
         }
@@ -4068,7 +4083,7 @@ impl Renderer {
             Some(VibeMode::Normal) | None => (ShellDisplayMode::Expand, DiffDisplayMode::Expand),
         };
         self.fold_progress_groups = view.is_some_and(|view| view.fold_progress_groups);
-        // 접은 진행 묶음은 `history`에서 제 프롬프트를 찾아 그 카드에 붙는다.
+        // 접기 줄은 `history`에서 제 프롬프트를 찾아 소요 시간을 가져온다.
         let main_history = view
             .filter(|view| view.fold_progress_groups)
             .map(|view| std::mem::replace(&mut self.history, view.blocks.to_vec()));
@@ -4622,10 +4637,7 @@ impl Renderer {
         };
         let plan_rows = plan_lines.len().min(rows.saturating_sub(1));
         let content_rows = rows.saturating_sub(plan_rows).max(1);
-        if !committed.is_empty() && self.response_collapse.is_none() {
-            self.history_view_rows_anchor = None;
-            self.history_view_start_anchor = None;
-        }
+        self.settle_viewport_anchors(!committed.is_empty());
         let old_view_rows = split_rows(content_rows, frame.lines.len(), self.wrapped.len()).0;
         let already_visible = self.fullscreen_stream_rows.clone();
         self.commit_fullscreen_blocks_with_visible(
@@ -4678,7 +4690,6 @@ impl Renderer {
             self.reusable_display_prefix = self.wrapped.len();
             display_wrapped.extend(streamed_lines);
         }
-        let anchored_view_rows = self.history_view_rows_anchor;
         let live_rows_after_absorb = frame.lines.len().saturating_sub(1);
         // Scrolled above the bottom the dock keeps its spacer, so the scroll
         // overlay is told about the dock as it stands before lending that row.
@@ -4692,9 +4703,8 @@ impl Renderer {
                 content_rows,
                 live_rows_after_absorb,
                 display_wrapped.len(),
-                anchored_view_rows,
                 self.scroll_back,
-                self.history_view_start_anchor,
+                self.history_view_start_anchor.or_else(|| self.fold_anchor_start(&display_wrapped, content_rows.saturating_sub(live_rows_after_absorb))),
             )
         {
             frame.absorb_leading_spacer();
@@ -4755,38 +4765,29 @@ impl Renderer {
             self.selection.clear();
         }
         self.side_panel_content = panel_content;
-        let provisional_view_rows = split_rows_with_transcript_anchor(
+        let provisional_view_rows = split_rows(
             content_rows,
             frame.lines.len(),
             display_wrapped.len(),
-            anchored_view_rows,
         )
         .0;
         self.scroll_back = self
             .scroll_back
             .min(display_wrapped.len().saturating_sub(provisional_view_rows));
-        let (view_rows, live_rows) = split_rows_with_transcript_anchor(
+        let (view_rows, live_rows) = split_rows(
             content_rows,
             frame.lines.len(),
             display_wrapped.len(),
-            anchored_view_rows,
         );
         self.last_transcript_rows = view_rows;
         // Until the conversation fills the screen, its unused height stays
         // above the pinned activity/composer dock. Once full, only the reserved
         // activity spacer remains visible.
         fit_frame(&mut frame, live_rows);
-        let max_back = display_wrapped.len().saturating_sub(view_rows);
-        self.scroll_back = self.history_view_start_anchor.take().map_or_else(
-            || self.scroll_back.min(max_back),
-            |start| scroll_back_for_transcript_start(display_wrapped.len(), view_rows, start),
-        );
-        let start = max_back - self.scroll_back;
-        let start = transcript_start_with_plan(
+        let start = self.resolve_transcript_start(
             &display_wrapped,
-            start,
+            view_rows,
             plan_summary.is_some() && !plan_in_panel,
-            self.scroll_back,
         );
         // Fade only the newest visible transcript tail. A user reading older
         // history must never see unrelated rows restyled by a hidden stream.
@@ -4895,7 +4896,7 @@ impl Renderer {
             );
             let control = control_row.map(|row| (plan_rows + row, scroll_to_bottom_line(width)));
             // Rows the bottom view shows below those: at the bottom this view's
-            // own extra row (none while a held height keeps it short), above it
+            // own extra row, above it
             // the spacer a blank last row takes back once at the bottom.
             let bottom_extra = if scrolled_rows == 0 {
                 0
@@ -4957,6 +4958,13 @@ impl Renderer {
         already_visible: &HashMap<u64, usize>,
     ) {
         self.record_handoff_history(committed);
+        if self.scroll_back > 0 && self.fold_progress_groups {
+            for block in committed {
+                if matches!(block.kind, BlockKind::ProgressGroup) && self.expanded_tools.insert(block.id()) {
+                    self.deferred_folds.push(block.id());
+                }
+            }
+        }
         if committed.is_empty() && self.wrapped_width == width {
             return;
         }
@@ -5047,12 +5055,8 @@ impl Renderer {
                     let row_delta = self.wrapped.len() as isize - before as isize;
                     self.scroll_back = self.scroll_back.saturating_add_signed(row_delta);
                 }
-            } else if matches!(block.kind, BlockKind::ProgressGroup)
-                && self.fold_progress_groups
-                && self.prompt_for_progress_group(block.id()).is_some()
-            {
-                // The new control lives in the already-wrapped prompt, so the
-                // prompt and the hidden group must be rebuilt together.
+            } else if matches!(block.kind, BlockKind::ProgressGroup) && self.fold_progress_groups {
+                // The elapsed time moves from the already wrapped prompt to the fold line.
                 self.rewrap(width);
                 if self.scroll_back > 0 {
                     let row_delta = self.wrapped.len() as isize - before as isize;
@@ -5085,12 +5089,6 @@ impl Renderer {
                 // 붙이면서 직전 블록의 꼬리 줄을 다듬을 수 있으므로 그 지점부터는
                 // 지난 프레임 줄을 믿지 않는다.
                 self.reusable_display_prefix = self.reusable_display_prefix.min(range.start);
-                if matches!(block.kind, BlockKind::ProgressGroup) && self.fold_progress_groups {
-                    let content_end = range.end.saturating_sub(usize::from(
-                        self.wrapped.get(range.end.saturating_sub(1)) == Some(&PaintLine::blank()),
-                    ));
-                    self.progress_group_rows.push(range.start..content_end);
-                }
                 if self.scroll_back > 0 {
                     let row_delta = self.wrapped.len() as isize
                         - before as isize
@@ -5589,28 +5587,6 @@ fn split_rows(rows: usize, live_natural: usize, transcript_len: usize) -> (usize
     (view_rows, rows - view_rows)
 }
 
-/// A History disclosure changes only which transcript rows are visible. Keep
-/// the transcript's previous allocation until new output, scrolling, or a
-/// geometry change gives the viewport a new reason to move.
-fn split_rows_with_transcript_anchor(
-    rows: usize,
-    live_natural: usize,
-    transcript_len: usize,
-    anchored_view_rows: Option<usize>,
-) -> (usize, usize) {
-    let rows = rows.max(1);
-    let Some(anchored_view_rows) = anchored_view_rows else {
-        return split_rows(rows, live_natural, transcript_len);
-    };
-    let capacity = rows.saturating_sub(live_natural);
-    // An automatic response fold can make the transcript shorter than the
-    // viewport it occupied one frame earlier. Keep that allocation until new
-    // output arrives; `compose_screen` fills the missing rows above the
-    // transcript so the completed answer does not jump upward.
-    let view_rows = anchored_view_rows.min(capacity);
-    (view_rows, rows - view_rows)
-}
-
 fn scroll_back_for_transcript_start(
     transcript_len: usize,
     view_rows: usize,
@@ -5621,22 +5597,20 @@ fn scroll_back_for_transcript_start(
 }
 
 /// Whether the transcript's own trailing separator will actually occupy the
-/// spacer above the pinned activity row after a History toggle applies its
-/// one-frame viewport anchor. Looking only at the previous `scroll_back` can
+/// spacer above the pinned activity row after a fold line holds the view's
+/// start. Looking only at the previous `scroll_back` can
 /// remove the live spacer before that anchor turns the view into scrollback.
 fn trailing_transcript_spacer_will_be_visible(
     rows: usize,
     live_rows_after_absorb: usize,
     transcript_len: usize,
-    anchored_view_rows: Option<usize>,
     current_scroll_back: usize,
     anchored_start: Option<usize>,
 ) -> bool {
-    let view_rows = split_rows_with_transcript_anchor(
+    let view_rows = split_rows(
         rows,
         live_rows_after_absorb,
         transcript_len,
-        anchored_view_rows,
     )
     .0;
     let max_back = transcript_len.saturating_sub(view_rows);
@@ -5823,12 +5797,12 @@ fn paint_line_into_frame(
     } else {
         (line, hovered_columns)
     };
-    // 단계 선택 줄은 배경 대신 밝고 굵은 글자로 마우스가 올라간 단계를 가리킨다.
+    // 단계 선택 줄과 접기 줄은 배경 대신 밝고 굵은 글자로 마우스가 올라간 곳을 가리킨다.
     let bold_hover = line.pick.as_ref().is_some_and(|regions| {
         regions
             .0
             .iter()
-            .any(|(_, _, pick)| matches!(pick, Pick::Effort(_) | Pick::Ultracode))
+            .any(|(_, _, pick)| matches!(pick, Pick::Effort(_) | Pick::Ultracode | Pick::History(_)))
     });
     let question_card = is_question_card_line(line);
     let background = if question_card { Some(theme::palette().user_prompt_bg) } else { row_background(line.tone) };
@@ -5881,53 +5855,14 @@ fn paint_line_into_frame(
             },
         );
     }
-    let history_columns = line.pick.as_ref().and_then(|regions| {
-        regions
-            .0
-            .iter()
-            .find_map(|(start, end, pick)| matches!(pick, Pick::History(_)).then_some(*start..*end))
-    });
-    let history_hovered = hovered_columns.as_ref().is_some_and(|hovered| {
-        history_columns
-            .as_ref()
-            .is_some_and(|columns| range_overlaps(Some(hovered), columns.start, columns.end))
-    });
-    let history_background = history_columns.as_ref().map(|_| {
-        if history_hovered {
-            scroll_to_bottom_background(true)
-        } else {
-            theme::palette().user_prompt_bg
-        }
-    });
-    if let (Some(columns), Some(background)) = (history_columns.as_ref(), history_background) {
-        frame.fill(
-            columns.start,
-            row,
-            columns.end.min(frame.width),
-            row + 1,
-            CellStyle {
-                background: Some(background),
-                ..CellStyle::plain()
-            },
-        );
-    }
-    let text_hovered_columns = (!history_hovered)
-        .then_some(hovered_columns.as_ref())
-        .flatten();
+    let text_hovered_columns = hovered_columns.as_ref();
     let mut column = 0;
-    let prefix_width = UnicodeWidthStr::width(line.prefix.as_str());
-    let history_prefix_background = history_columns
-        .as_ref()
-        .filter(|columns| columns.start < prefix_width)
-        .and(history_background);
     let prefix_background = if boxed_content.is_some() || question_card {
         word_background(line.prefix_tone)
     } else {
-        history_prefix_background.or_else(|| {
-            word_background(line.prefix_tone)
-                .or(bubble_background)
-                .or(background)
-        })
+        word_background(line.prefix_tone)
+            .or(bubble_background)
+            .or(background)
     };
     let half_question = line.tone == Tone::UserPromptHalf;
     let prefix_split = if question_card {
@@ -5952,14 +5887,6 @@ fn paint_line_into_frame(
         bold_hover,
     );
     }
-    // 기록 띠는 집기 영역 안에서만 칠한다. 질문 줄처럼 오른쪽 라벨만 집는
-    // 줄은 본문까지 프롬프트 배경으로 물들면 안 된다.
-    let within_history = |column: usize| {
-        history_columns
-            .as_ref()
-            .is_some_and(|columns| column >= columns.start && column < columns.end)
-    };
-    let text_start = column;
     paint_text_into_frame(
         frame,
         row,
@@ -5967,11 +5894,9 @@ fn paint_line_into_frame(
         &mut column,
         line.tone,
         line.bold,
-        history_background.filter(|_| within_history(text_start)).or_else(|| {
-            word_background(line.tone)
-                .or(bubble_background)
-                .or(background)
-        }),
+        word_background(line.tone)
+            .or(bubble_background)
+            .or(background),
         selected_columns.as_ref(),
         text_hovered_columns,
         bold_hover,
@@ -5980,7 +5905,6 @@ fn paint_line_into_frame(
         if matches!(span.tone, Tone::CopyJoin(_)) {
             continue;
         }
-        let span_start = column;
         let is_outer_right = boxed_content.is_some() && index + 1 == line.tail.len();
         let span_background = if is_outer_right {
             word_background(span.tone)
@@ -5996,7 +5920,7 @@ fn paint_line_into_frame(
             &mut column,
             span.tone,
             span.bold,
-            history_background.filter(|_| within_history(span_start)).or(span_background),
+            span_background,
             selected_columns.as_ref(),
             text_hovered_columns,
             bold_hover,
@@ -6645,6 +6569,54 @@ fn compact_split_activity_spacer(frame: &mut Frame) {
     frame.activity_index = Some(start);
 }
 
+/// The elapsed time a prompt hands to the fold line of its own answer, asked of
+/// either block. A turn that follows a finished answer without a prompt has none.
+fn folded_prompt_time(history: &[Block], block: &Block) -> Option<Duration> {
+    let index = history.iter().position(|other| other.id() == block.id())?;
+    let ends = |other: &&Block| {
+        matches!(other.kind, BlockKind::User | BlockKind::ProgressGroup)
+            || (matches!(other.kind, BlockKind::Assistant) && !other.body.trim().is_empty())
+    };
+    match block.kind {
+        BlockKind::User => {
+            let time = block.response_duration()?;
+            let next = history[index + 1..].iter().find(ends)?;
+            matches!(next.kind, BlockKind::ProgressGroup).then_some(time)
+        }
+        // Only a prompt carries a time, so any other neighbour answers `None`.
+        BlockKind::ProgressGroup => history[..index]
+            .iter()
+            .rfind(ends)
+            .filter(|previous| matches!(previous.kind, BlockKind::User))?
+            .response_duration(),
+        _ => None,
+    }
+}
+
+/// One transcript block, with a folded answer's elapsed time on its fold line
+/// instead of its prompt.
+fn folded_history_lines(
+    history: &[Block],
+    block: &Block,
+    width: u16,
+    shell_display_mode: ShellDisplayMode,
+    diff_display_mode: DiffDisplayMode,
+    fold_progress_groups: bool,
+    expanded: bool,
+) -> Vec<PaintLine> {
+    let time = fold_progress_groups.then(|| folded_prompt_time(history, block)).flatten();
+    if time.is_some() && matches!(block.kind, BlockKind::User) {
+        let mut prompt = block.clone();
+        prompt.response_duration = None;
+        return block_group_lines(&prompt, width, shell_display_mode, diff_display_mode, expanded);
+    }
+    let mut lines = block_group_lines(block, width, shell_display_mode, diff_display_mode, expanded);
+    if let Some(time) = time {
+        set_fold_label(&mut lines[0], block.id(), format!("Worked for {}", format_elapsed(time.as_secs())));
+    }
+    lines
+}
+
 fn split_history_lines(
     history: &[Block],
     width: u16,
@@ -6678,11 +6650,13 @@ fn split_history_lines(
             }
             child_lines
         } else {
-            block_group_lines(
+            folded_history_lines(
+                history,
                 block,
                 width,
                 shell_display_mode,
                 diff_display_mode,
+                fold_progress_groups,
                 expanded_tools.contains(&block.id()),
             )
         };
@@ -6713,6 +6687,15 @@ fn split_pane_frame(
         0,
         0,
     )
+}
+
+/// A pane scrolled up keeps its first row as its transcript changes length.
+fn split_scroll_back(scroll_back: usize, previous_max_scroll: usize, max_scroll: usize) -> usize {
+    if scroll_back == 0 {
+        return 0;
+    }
+    let max_delta = max_scroll as isize - previous_max_scroll as isize;
+    scroll_back.saturating_add_signed(max_delta).min(max_scroll)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6841,12 +6824,7 @@ fn split_pane_frame_scrolled(
         }
     }
     let max_scroll = transcript.len().saturating_sub(view_rows);
-    let scroll_back = if scroll_back == 0 {
-        0
-    } else {
-        let max_delta = max_scroll as isize - previous_max_scroll as isize;
-        scroll_back.saturating_add_signed(max_delta).min(max_scroll)
-    };
+    let scroll_back = split_scroll_back(scroll_back, previous_max_scroll, max_scroll);
     let start = max_scroll - scroll_back;
     let composer_selection =
         frame
@@ -6916,11 +6894,9 @@ fn compose_screen(
     let start = start.min(wrapped.len());
     let end = (start + view_rows).min(wrapped.len());
     let mut screen = Vec::with_capacity(view_rows + live.len());
-    screen.extend((0..view_rows.saturating_sub(wrapped.len())).map(|_| PaintLine::blank()));
     screen.extend(wrapped[start..end].iter().cloned());
-    // A plan can skip separator rows at the start of its transcript window.
-    // Any remaining shortfall stays below that slice; only a genuinely short
-    // anchored transcript receives the leading padding above.
+    // A plan can skip separator rows at the start of its transcript window, and a
+    // closed fold can leave rows empty. The shortfall stays below that slice.
     screen.resize(view_rows, PaintLine::blank());
     let cursor_line = screen.len() + live_cursor_line;
     screen.extend(live);
@@ -6986,9 +6962,8 @@ fn scroll_to_bottom_overlay_row(view_rows: usize, composer_index: Option<usize>)
 
 /// The transcript height and scroll-to-bottom row of the view above the
 /// bottom. At the bottom a blank last transcript row can stand in for the
-/// dock's spacer; scrolled back the dock takes that spacer back, and
-/// `scroll_to_row` drops a held viewport height, so the view comes from the
-/// dock before it lent that row. With no transcript rows left there is
+/// dock's spacer; scrolled back the dock takes that spacer back, so the view
+/// comes from the dock before it lent that row. With no transcript rows left there is
 /// nothing for the scroll overlay to show, so there is no button either.
 fn scrolled_view_geometry(
     content_rows: usize,
@@ -7206,6 +7181,7 @@ enum Tone {
     MarkdownHeading,
     MarkdownLink,
     InlineCode,
+    MarkdownStrong,
     DiffAdded,
     DiffRemoved,
     /// The words a `+`/`-` row actually changed against its counterpart. Same
@@ -7218,8 +7194,6 @@ enum Tone {
     /// One character of a plan border shimmer, blended from the normal border
     /// colour toward the current effort colour.
     PlanShimmer(Rgb, u8),
-    /// The oldest row still visible while progress messages fold upward.
-    ResponseTransition(Rgb, u8),
     /// 화면 폭 때문에 접힌 줄 끝의 빈 표시. 복사할 때 되살릴, 접힌 자리에서 빠진 공백의 수를 담는다.
     CopyJoin(u16),
 }
@@ -8356,6 +8330,9 @@ fn selectable_content_columns(line: &PaintLine) -> Option<Range<usize>> {
             let end = content.end.saturating_sub(1);
             return (start < end).then_some(start..end);
         }
+        if line.prefix == FOLD_RAIL_PREFIX && line.prefix_tone == FOLD_RAIL_TONE {
+            return Some(UnicodeWidthStr::width(FOLD_RAIL_PREFIX)..content.end);
+        }
         if let Some(indentation) = line
             .prefix
             .strip_suffix("• ")
@@ -8523,7 +8500,6 @@ fn render_live_block_lines(
             shell_display_mode,
             diff_display_mode,
             expanded_tools.contains(&block.id()),
-            None,
             true,
         );
         append_compact_open_code_response(&mut lines, previous, block, block_lines);
@@ -8558,7 +8534,6 @@ fn render_streamed_transcript_lines(
             shell_display_mode,
             diff_display_mode,
             expanded_tools.contains(&block.id()),
-            None,
             true,
         );
         // 활성 응답과 완료 기록이 같은 꼬리 행을 가져야 턴 종료 순간 답변이 한 행
@@ -11625,7 +11600,6 @@ fn hunk_start(row: &str) -> Option<(usize, usize)> {
 /// that renders as a bare thought instead of a labelled section.
 const THINKING_TITLE: &str = "Thinking…";
 const UPDATED_PLAN_TITLE: &str = "Updated Plan";
-const HISTORY_TITLE: &str = "Response";
 
 /// Codex paints a plan update as `- 작업 단계`, the explanation hanging off
 /// a `└`, then one checkbox row per step indented four columns: `✔` for done,
@@ -12785,96 +12759,73 @@ fn block_lines(block: &Block, width: u16) -> Vec<PaintLine> {
     block_lines_with_expansion(block, width, false)
 }
 
+/// 펼친 진행 글을 묶는 세로선. 응답 점과 폭이 같아 접어도 펼쳐도 줄바꿈이 그대로다.
+const FOLD_RAIL_PREFIX: &str = "│ ";
+const FOLD_RAIL_TONE: Tone = Tone::Border;
+
 fn progress_group_lines(
     block: &Block,
     width: u16,
     expanded: bool,
-    reveal: Option<f32>,
 ) -> Vec<PaintLine> {
-    let showing_body = expanded || reveal.is_some_and(|value| value > f32::EPSILON);
-    let marker = if showing_body { "▾ " } else { "▸ " };
-    let mut lines = vec![PaintLine {
+    let marker = if expanded { "▾ " } else { "▸ " };
+    let mut heading = PaintLine {
         prefix: marker.to_owned(),
-        prefix_tone: Tone::FastOff,
-        text: block.title.clone(),
+        prefix_tone: Tone::Muted,
+        text: String::new(),
         tone: Tone::Muted,
         bold: false,
-        tool_heading: Some(block.id()),
+        tool_heading: None,
         pick: None,
         tail: Vec::new(),
-    }];
-    if !showing_body {
+    };
+    set_fold_label(&mut heading, block.id(), block.title.clone());
+    let mut lines = vec![heading];
+    if !expanded {
         return lines;
     }
     lines.push(PaintLine::blank());
-    lines.extend(progress_group_body_lines(block, width, reveal));
+    lines.extend(progress_group_body_lines(block, width));
     lines
 }
 
-fn embedded_progress_group_lines(
-    block: &Block,
-    width: u16,
-    expanded: bool,
-    reveal: Option<f32>,
-) -> Vec<PaintLine> {
-    if !expanded && reveal.is_none_or(|value| value <= f32::EPSILON) {
-        return Vec::new();
-    }
-    let mut lines = progress_group_body_lines(block, width, reveal);
-    if !lines.is_empty() {
-        lines.push(PaintLine::blank());
-    }
-    lines
+fn fold_line_row(lines: &[PaintLine], id: u64) -> Option<usize> {
+    lines.iter().position(|line| {
+        line.pick.as_ref().is_some_and(|regions| regions.0.iter().any(|(_, _, pick)| *pick == Pick::History(id)))
+    })
 }
 
-fn progress_group_body_lines(block: &Block, width: u16, reveal: Option<f32>) -> Vec<PaintLine> {
-    let mut body = block
-        .children()
-        .iter()
-        .flat_map(|child| {
-            block_lines_with_mode(
-                child,
-                width,
-                ShellDisplayMode::Collapse,
-                DiffDisplayMode::Expand,
-                false,
-            )
-        })
-        .collect::<Vec<_>>();
-    while matches!(body.last(), Some(line) if line == &PaintLine::blank()) {
+fn set_fold_label(line: &mut PaintLine, id: u64, label: String) {
+    line.text = label;
+    line.pick = Some(PickRegions::span(0, painted_line_width(line), Pick::History(id)));
+}
+
+fn progress_group_body_lines(block: &Block, width: u16) -> Vec<PaintLine> {
+    let mut body = Vec::new();
+    let mut previous = None;
+    for child in block.children() {
+        let lines = block_lines_with_mode(
+            child,
+            width,
+            ShellDisplayMode::Collapse,
+            DiffDisplayMode::Expand,
+            false,
+        );
+        append_compact_open_code_response(&mut body, previous, child, lines);
+        previous = Some(child);
+    }
+    while body.last().is_some_and(paint_line_is_visually_blank) {
         body.pop();
     }
-    if let Some(reveal) = reveal {
-        let reveal = reveal.clamp(0.0, 1.0);
-        let scaled = reveal * body.len() as f32;
-        let visible = scaled.ceil() as usize;
-        let start = body.len().saturating_sub(visible);
-        body = body.split_off(start);
-        if let Some(edge) = body.first_mut() {
-            let fraction = scaled - scaled.floor();
-            let opacity = if fraction <= f32::EPSILON {
-                u8::MAX
-            } else {
-                (fraction.max(0.12) * 255.0).round() as u8
-            };
-            fade_response_line(edge, opacity);
+    if !chat_layout() {
+        for line in &mut body {
+            if matches!(line.prefix.as_str(), "" | "  " | RESPONSE_BULLET_PREFIX) {
+                line.prefix = FOLD_RAIL_PREFIX.to_owned();
+                line.prefix_tone = FOLD_RAIL_TONE;
+            }
         }
     }
     body
-}
-
-fn fade_response_line(line: &mut PaintLine, opacity: u8) {
-    let fade = |tone| {
-        Tone::ResponseTransition(
-            tone_rgb(tone).unwrap_or_else(|| theme::palette().foreground),
-            opacity,
-        )
-    };
-    line.prefix_tone = fade(line.prefix_tone);
-    line.tone = fade(line.tone);
-    for span in &mut line.tail {
-        span.tone = fade(span.tone);
-    }
 }
 
 fn block_group_lines(
@@ -12890,7 +12841,6 @@ fn block_group_lines(
         shell_display_mode,
         diff_display_mode,
         expanded,
-        None,
         false,
     )
 }
@@ -12901,7 +12851,6 @@ fn block_group_lines_at(
     shell_display_mode: ShellDisplayMode,
     diff_display_mode: DiffDisplayMode,
     expanded: bool,
-    response_reveal: Option<f32>,
     streaming: bool,
 ) -> Vec<PaintLine> {
     let mut lines = block_lines_with_mode_at(
@@ -12910,7 +12859,6 @@ fn block_group_lines_at(
         shell_display_mode,
         diff_display_mode,
         expanded,
-        response_reveal,
         streaming,
     );
     while matches!(lines.last(), Some(line) if line == &PaintLine::blank()) {
@@ -12987,7 +12935,6 @@ fn block_lines_with_mode(
         shell_display_mode,
         diff_display_mode,
         expanded,
-        None,
         false,
     )
 }
@@ -12998,7 +12945,6 @@ fn block_lines_with_mode_at(
     shell_display_mode: ShellDisplayMode,
     diff_display_mode: DiffDisplayMode,
     expanded: bool,
-    response_reveal: Option<f32>,
     streaming: bool,
 ) -> Vec<PaintLine> {
     if is_bash_block(block) {
@@ -13027,7 +12973,7 @@ fn block_lines_with_mode_at(
         return user_prompt_lines(block, width);
     }
     if matches!(block.kind, BlockKind::ProgressGroup | BlockKind::PeerResponse) {
-        return progress_group_lines(block, width, expanded, response_reveal);
+        return progress_group_lines(block, width, expanded);
     }
     if matches!(block.kind, BlockKind::Reasoning) {
         return reasoning_lines(block, width);
@@ -13763,7 +13709,7 @@ fn block_lines_with_expansion(block: &Block, width: u16, expanded: bool) -> Vec<
 }
 
 fn user_prompt_lines(block: &Block, width: u16) -> Vec<PaintLine> {
-    user_prompt_lines_with_history(block, width, None, chat_layout())
+    user_prompt_lines_in_layout(block, width, chat_layout())
 }
 
 fn has_prompt_model_border(line: &PaintLine) -> bool {
@@ -13772,14 +13718,13 @@ fn has_prompt_model_border(line: &PaintLine) -> bool {
         && !is_question_card_line(line)
 }
 
-fn user_prompt_lines_with_history(
+fn user_prompt_lines_in_layout(
     block: &Block,
     width: u16,
-    history: Option<(u64, &str, bool)>,
     chat_layout: bool,
 ) -> Vec<PaintLine> {
     if !block.children.is_empty() && width >= 12 {
-        return question_answer_lines(block, width, history);
+        return question_answer_lines(block, width);
     }
     let marker_tone = chrome_model_tone(&block.title).unwrap_or(Tone::User);
     if !chat_layout {
@@ -13811,17 +13756,7 @@ fn user_prompt_lines_with_history(
         let mut lines = lines;
         lines.insert(0, top);
         lines.push(bottom);
-        attach_prompt_footer(
-            &mut lines,
-            width,
-            history,
-            block.response_duration(),
-            block.response_agent,
-            false,
-        );
-        if history.is_some() {
-            lines.push(PaintLine::blank());
-        }
+        attach_prompt_footer(&mut lines, block.response_duration(), block.response_agent);
         return lines;
     }
     const RIGHT_GAP: usize = 0;
@@ -13860,7 +13795,6 @@ fn user_prompt_lines_with_history(
         );
     }
     let footer_width = prompt_footer_spans(
-        history,
         block.response_duration(),
         block.response_agent,
     )
@@ -13895,31 +13829,19 @@ fn user_prompt_lines_with_history(
     bottom.prefix = half_prefix;
     lines.insert(0, top);
     lines.push(bottom);
-    attach_prompt_footer(
-        &mut lines,
-        width,
-        history,
-        block.response_duration(),
-        block.response_agent,
-        true,
-    );
-    if history.is_some() {
-        lines.push(PaintLine::blank());
-    }
+    attach_prompt_footer(&mut lines, block.response_duration(), block.response_agent);
     lines
 }
 
-fn question_answer_lines(block: &Block, width: u16, history: Option<(u64, &str, bool)>) -> Vec<PaintLine> {
+fn question_answer_lines(block: &Block, width: u16) -> Vec<PaintLine> {
     let mut lines = Vec::new();
     let indent = usize::from(width.saturating_sub(8)).min(6);
     let branch_left = " ".repeat(indent - 4);
     for (index, pair) in block.children.iter().enumerate() {
         if index > 0 { lines.push(PaintLine::blank()); }
-        let last = index + 1 == block.children.len();
-        // 질문 줄은 배경도 테두리도 없이 응답 줄과 같은 불릿으로 시작하고, 기록
-        // 라벨은 줄을 늘리지 않도록 마지막 질문 줄의 오른쪽 끝에 얹는다.
-        let history = history.filter(|_| last);
-        let mut question_lines = pair
+        // 질문 줄은 배경도 테두리도 없이 응답 줄과 같은 불릿으로 시작한다. 소요 시간과
+        // 역할 이름은 띄우지 않는다.
+        let question_lines = pair
             .title
             .lines()
             .enumerate()
@@ -13928,26 +13850,10 @@ fn question_answer_lines(block: &Block, width: u16, history: Option<(u64, &str, 
                 wrapped_line(prefix, Tone::Plain, text, Tone::QuestionText, true, width)
             })
             .collect::<Vec<_>>();
-        // 질문 줄에는 소요 시간도 역할 이름도 띄우지 않고 기록 라벨만 남긴다.
-        let footer = prompt_footer_spans(history, None, None);
-        let room = usize::from(width).saturating_sub(1);
-        if !footer.is_empty() && let Some(line) = question_lines.last_mut() {
-            let label = footer.iter().map(|span| UnicodeWidthStr::width(span.text.as_str())).sum::<usize>();
-            let used = painted_line_width(line);
-            if used + label < room {
-                line.tail.push(PaintSpan { text: " ".repeat(room - used - label), tone: Tone::Plain, bold: false });
-                line.tail.extend(footer);
-                // 기록 펼치기는 라벨 위에서만 받는다. 줄 전체를 집기 영역으로 두면
-                // 질문 줄에 프롬프트 배경 띠가 다시 칠해진다.
-                if let Some((group_id, _, _)) = history {
-                    line.pick = Some(PickRegions::span(room - label, room, Pick::History(group_id)));
-                }
-            }
-        }
         lines.extend(question_lines);
         let mut answer = pair.clone();
         answer.title = block.title.clone();
-        let answer_lines = user_prompt_lines_with_history(&answer, width - indent as u16, None, false);
+        let answer_lines = user_prompt_lines_in_layout(&answer, width - indent as u16, false);
         let last_row = answer_lines.len() - 1;
         for (row, mut line) in answer_lines.into_iter().enumerate() {
             if row == 0 || row == last_row {
@@ -13982,59 +13888,12 @@ fn is_question_card_line(line: &PaintLine) -> bool {
     line.tail.last().is_some_and(|span| span.text.is_empty() && span.tone == Tone::UserPrompt)
 }
 
-fn prompt_footer_label(
-    history: Option<(u64, &str, bool)>,
-    response_duration: Option<Duration>,
-) -> Option<String> {
-    let history = history.map(|(_, title, expanded)| {
-        if expanded {
-            "Hide".to_owned()
-        } else {
-            title.to_owned()
-        }
-    });
-    let completion = response_duration
-        .map(|duration| format_elapsed(duration.as_secs()))
-        .unwrap_or_default();
-    match (history, completion.is_empty()) {
-        (Some(history), false) => Some(format!("{history}  {completion}")),
-        (Some(history), true) => Some(history),
-        (None, false) => Some(completion),
-        (None, true) => None,
-    }
-}
-
 fn attach_prompt_footer(
     lines: &mut [PaintLine],
-    width: u16,
-    history: Option<(u64, &str, bool)>,
     response_duration: Option<Duration>,
     response_agent: Option<AgentMode>,
-    chat_layout: bool,
 ) {
-    if let Some((group_id, _, _)) = history {
-        let protected_right = usize::from(width).saturating_sub(1);
-        for line in lines.iter_mut() {
-            let prefix_width = UnicodeWidthStr::width(line.prefix.as_str());
-            let start = if chat_layout {
-                prefix_width
-            } else {
-                // Keep the coloured model border itself unchanged, but include the
-                // padding cell immediately after it in the prompt-wide hover.
-                prefix_width.saturating_sub(1)
-            };
-            let end = if chat_layout {
-                painted_line_width(line).min(protected_right)
-            } else {
-                protected_right
-            };
-            if start < end {
-                line.pick = Some(PickRegions::span(start, end, Pick::History(group_id)));
-            }
-        }
-    }
-
-    let spans = prompt_footer_spans(history, response_duration, response_agent);
+    let spans = prompt_footer_spans(response_duration, response_agent);
     if spans.is_empty() {
         return;
     }
@@ -14060,20 +13919,16 @@ fn attach_prompt_footer(
 }
 
 fn prompt_footer_spans(
-    history: Option<(u64, &str, bool)>,
     response_duration: Option<Duration>,
     response_agent: Option<AgentMode>,
 ) -> Vec<PaintSpan> {
     let mut spans = Vec::new();
     let Some(agent) = response_agent.filter(|agent| *agent != AgentMode::Standard) else {
-        if let Some(text) = prompt_footer_label(history, response_duration) {
-            spans.push(PaintSpan { text, tone: Tone::History, bold: false });
+        if let Some(duration) = response_duration {
+            spans.push(PaintSpan { text: format_elapsed(duration.as_secs()), tone: Tone::History, bold: false });
         }
         return spans;
     };
-    if let Some(label) = prompt_footer_label(history, None) {
-        spans.push(PaintSpan { text: format!("{label}  "), tone: Tone::History, bold: false });
-    }
     spans.push(PaintSpan {
         text: agent.label().to_owned(),
         tone: agent_prompt_tone(agent),
@@ -14182,6 +14037,12 @@ fn markdown_line(
             continue;
         }
         let strong = bold || strong_end.is_some();
+        // 제목, 표 머리글, 인용은 자기 색으로 이미 구분되므로 본문의 굵은 글씨만 칠한다.
+        let text_tone = if strong_end.is_some() && matches!(tone, Tone::Plain | Tone::AssistantBubble) {
+            Tone::MarkdownStrong
+        } else {
+            tone
+        };
         if rest.starts_with('`') {
             if let Some((code, consumed)) = inline_code(rest) {
                 // 백틱으로 감싼 Windows 절대 경로는 파일 링크처럼 눌러 연다.
@@ -14195,7 +14056,7 @@ fn markdown_line(
                 continue;
             }
             // 닫히지 않은 코드도 원문을 유지하며 안쪽의 링크를 활성화하지 않는다.
-            push_highlight_span(&mut spans, rest, tone, strong);
+            push_highlight_span(&mut spans, rest, text_tone, strong);
             expand_circled = false;
             break;
         }
@@ -14203,7 +14064,7 @@ fn markdown_line(
             let link_tone = if streaming || target.is_some() {
                 Tone::MarkdownLink
             } else {
-                tone
+                text_tone
             };
             push_highlight_span(&mut spans, &label, link_tone, strong);
             if let Some(target) = target {
@@ -14234,7 +14095,7 @@ fn markdown_line(
         } else {
             next_marker
         };
-        push_highlight_span(&mut spans, &rest[..take], tone, strong);
+        push_highlight_span(&mut spans, &rest[..take], text_tone, strong);
         index += take;
     }
 
@@ -16623,6 +16484,7 @@ fn tone_rgb(tone: Tone) -> Option<Rgb> {
         Tone::MarkdownHeading => palette.response.heading,
         Tone::MarkdownLink => palette.response.link,
         Tone::InlineCode => palette.response.inline_code,
+        Tone::MarkdownStrong => palette.response.strong,
         // Claude Code paints diff rows with the default text colour and lets the
         // green/red background carry the added/removed signal, so the text stays
         // as readable as the rest of the transcript.
@@ -16631,7 +16493,6 @@ fn tone_rgb(tone: Tone) -> Option<Rgb> {
         }
         Tone::Shimmer(base, level) => blend(base, palette.foreground, level),
         Tone::PlanShimmer(effort, level) => blend(palette.foreground, effort, level),
-        Tone::ResponseTransition(base, level) => blend(palette.background, base, level),
         Tone::CopyJoin(_) => return None,
     })
 }
@@ -16692,7 +16553,6 @@ mod tests {
             overlay: None,
             plan_summary: None,
             auto_collapse_plan_for_large_questions: false,
-            response_collapse: None,
             fold_progress_groups: false,
             cwd: String::new(),
             plan_active: false,
@@ -20664,7 +20524,7 @@ mod tests {
         assert!(
             line.tail
                 .iter()
-                .any(|span| span.text == "DevezClient" && span.bold)
+                .any(|span| span.text == "DevezClient" && span.bold && span.tone == Tone::MarkdownStrong)
         );
     }
 
@@ -20693,6 +20553,26 @@ mod tests {
                 .iter()
                 .any(|span| span.text == "Config" && span.tone == Tone::InlineCode)
         );
+    }
+
+    #[test]
+    fn only_body_bold_takes_the_strong_color() {
+        let source = "앞 **결론 `Config` [문서](https://example.com)** 뒤";
+        let tones = |tone| {
+            let line = markdown_line("", Tone::Plain, source, tone, false, 100, false, false).remove(0);
+            line.tail.iter().map(|span| (span.text.trim().to_owned(), span.tone)).collect::<Vec<_>>()
+        };
+        for (base, strong) in [
+            (Tone::Plain, Tone::MarkdownStrong),
+            (Tone::AssistantBubble, Tone::MarkdownStrong),
+            (Tone::MarkdownHeading, Tone::MarkdownHeading),
+            (Tone::Muted, Tone::Muted),
+        ] {
+            let spans = tones(base);
+            for (text, tone) in [("결론", strong), ("Config", Tone::InlineCode), ("문서", Tone::MarkdownLink), ("뒤", base)] {
+                assert!(spans.contains(&(text.to_owned(), tone)), "{text}: {spans:?}");
+            }
+        }
     }
 
     #[test]
@@ -20864,7 +20744,7 @@ mod tests {
         };
         assert_eq!(spans(row("항목")), [("항목".into(), Tone::MarkdownHeading, true), ("값".into(), Tone::MarkdownHeading, false)]);
         assert_eq!(spans(row("문서")), [("a | b".into(), Tone::InlineCode, false), ("문서".into(), Tone::MarkdownLink, false)]);
-        assert_eq!(spans(row("2**10")), [("2**10".into(), Tone::Plain, false), ("굵게".into(), Tone::Plain, true), (" 뒤".into(), Tone::Plain, false)]);
+        assert_eq!(spans(row("2**10")), [("2**10".into(), Tone::Plain, false), ("굵게".into(), Tone::MarkdownStrong, true), (" 뒤".into(), Tone::Plain, false)]);
         // 기호를 뺀 글 너비로 칸을 맞춰 줄마다 폭이 같다.
         let widths = [row("항목"), row("문서"), row("2**10")].map(painted_line_width);
         assert_eq!(widths, [2 + 5 + 2 + 7; 3]);
@@ -21680,7 +21560,6 @@ mod tests {
                             &[],
                             &live,
                             Some("Working"),
-                            None,
                             24,
                             width,
                         );
@@ -21716,7 +21595,6 @@ mod tests {
                         &committed,
                         &[],
                         Some("Completed"),
-                        None,
                         24,
                         width,
                     );
@@ -24522,32 +24400,6 @@ mod tests {
     }
 
     #[test]
-    fn history_expansion_keeps_the_last_transcript_line_on_its_previous_row() {
-        let rows = 30;
-        let live_rows = 10;
-        let collapsed_rows = 4;
-        let expanded_rows = 16;
-        let anchor = split_rows(rows, live_rows, collapsed_rows).0;
-
-        assert_eq!(anchor, collapsed_rows);
-        assert_eq!(
-            split_rows_with_transcript_anchor(rows, live_rows, expanded_rows, Some(anchor)),
-            (collapsed_rows, rows - collapsed_rows)
-        );
-
-        let transcript = text_rows(expanded_rows, "history");
-        let start = transcript.len() - anchor;
-        let (screen, _) = compose_screen(
-            &transcript,
-            text_rows(rows - anchor, "live"),
-            anchor,
-            start,
-            0,
-        );
-        assert_eq!(screen[anchor - 1].text, "history15");
-    }
-
-    #[test]
     fn prompt_hosted_history_keeps_the_clicked_row_fixed_when_toggled() {
         let collapsed_len = 30;
         let collapsed_view_rows = 10;
@@ -24578,7 +24430,6 @@ mod tests {
             rows,
             live_rows_after_absorb,
             expanded_len,
-            None,
             0,
             Some(0),
         );
@@ -24594,7 +24445,6 @@ mod tests {
             rows,
             live_rows_after_absorb,
             expanded_len,
-            None,
             first_scroll_back,
             None,
         );
@@ -24604,7 +24454,6 @@ mod tests {
             rows,
             live_rows_after_absorb,
             6,
-            None,
             0,
             Some(0),
         ));
@@ -24677,55 +24526,6 @@ mod tests {
     }
 
     #[test]
-    fn response_collapse_keeps_the_final_answer_on_its_previous_row() {
-        let rows = 10;
-        let live_rows = 2;
-        let answer = PaintLine::plain("마지막 답변");
-        let before = text_rows(8, "progress")
-            .into_iter()
-            .chain([answer.clone(), PaintLine::blank()])
-            .collect::<Vec<_>>();
-        let anchored_view_rows = split_rows(rows, live_rows, before.len()).0;
-        let answer_row = |wrapped: &[PaintLine]| {
-            let (view_rows, _) = split_rows_with_transcript_anchor(
-                rows,
-                live_rows,
-                wrapped.len(),
-                Some(anchored_view_rows),
-            );
-            let start = wrapped.len().saturating_sub(view_rows);
-            compose_screen(wrapped, text_rows(live_rows, "live"), view_rows, start, 0)
-                .0
-                .iter()
-                .position(|line| line.text == "마지막 답변")
-                .expect("answer row")
-        };
-
-        let before_row = answer_row(&before);
-        let after = text_rows(5, "progress")
-            .into_iter()
-            .chain([answer, PaintLine::blank()])
-            .collect::<Vec<_>>();
-
-        assert_eq!(answer_row(&after), before_row);
-    }
-
-    #[test]
-    fn response_collapse_releases_its_viewport_height_when_finished() {
-        let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
-        renderer.response_collapse = Some((42, 0.1));
-        renderer.history_view_rows_anchor = Some(24);
-        renderer.history_view_start_anchor = Some(3);
-        renderer.wrapped_width = 80;
-
-        assert!(renderer.update_response_collapse(None));
-        assert_eq!(renderer.response_collapse, None);
-        assert_eq!(renderer.history_view_rows_anchor, None);
-        assert_eq!(renderer.history_view_start_anchor, None);
-        assert_eq!(renderer.wrapped_width, 0);
-    }
-
-    #[test]
     fn a_prompt_after_an_answer_keeps_one_standalone_spacer_row() {
         set_chat_layout(false);
         let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
@@ -24776,7 +24576,7 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_prompts_with_folded_responses_keep_one_standalone_spacer_row() {
+    fn a_fold_line_sits_between_two_prompts_with_one_blank_row_each_side() {
         let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
         renderer.fold_progress_groups = true;
         renderer.wrapped_width = 80;
@@ -24807,25 +24607,11 @@ mod tests {
             .iter()
             .position(|line| line.text.contains("두 번째 프롬프트"))
             .expect("second prompt row");
-        let separators = renderer.wrapped[first + 1..second]
-            .iter()
-            .enumerate()
-            .filter_map(|(offset, line)| {
-                (line == &PaintLine::blank()).then_some(first + 1 + offset)
-            })
-            .collect::<Vec<_>>();
-
-        assert_eq!(separators.len(), 1);
-        let separator = separators[0];
-        assert_eq!(
-            renderer.wrapped[separator - 1].tone,
-            Tone::UserPromptPadding
-        );
-        assert_eq!(
-            renderer.wrapped[separator + 1].tone,
-            Tone::UserPromptPadding
-        );
-        assert!(painted(&renderer.wrapped[separator - 1]).contains("+1 Response"));
+        let between = &renderer.wrapped[first + 1..second];
+        assert_eq!(between.len(), 5, "{:?}", between.iter().map(painted).collect::<Vec<_>>());
+        assert!(between[1] == PaintLine::blank() && between[3] == PaintLine::blank());
+        assert_eq!(painted(&between[2]), "▸ 1 earlier update");
+        assert!([0, 4].iter().all(|&row| between[row].tone == Tone::UserPromptPadding));
         let incremental = renderer.wrapped.clone();
         renderer.rewrap(80);
         assert!(renderer.wrapped == incremental);
@@ -24837,11 +24623,9 @@ mod tests {
         committed: &[Block],
         live: &[Block],
         activity: Option<&str>,
-        collapse: Option<(u64, f32)>,
         rows: usize,
         width: u16,
     ) -> Vec<PaintLine> {
-        renderer.update_response_collapse(collapse);
         let live_views = live
             .iter()
             .map(|block| LiveBlockView {
@@ -24901,10 +24685,7 @@ mod tests {
             width,
             rows,
         );
-        if !committed.is_empty() && renderer.response_collapse.is_none() {
-            renderer.history_view_rows_anchor = None;
-            renderer.history_view_start_anchor = None;
-        }
+        renderer.settle_viewport_anchors(!committed.is_empty());
         let old_view_rows = split_rows(rows, frame.lines.len(), renderer.wrapped.len()).0;
         let already_visible = renderer.fullscreen_stream_rows.clone();
         renderer.commit_fullscreen_blocks_with_visible(
@@ -24935,23 +24716,21 @@ mod tests {
                 rows,
                 live_rows_after_absorb,
                 display_wrapped.len(),
-                renderer.history_view_rows_anchor,
                 renderer.scroll_back,
-                renderer.history_view_start_anchor,
+                renderer.history_view_start_anchor.or_else(|| renderer.fold_anchor_start(&display_wrapped, rows.saturating_sub(live_rows_after_absorb))),
             )
         {
             frame.absorb_leading_spacer();
         }
-        let (view_rows, live_rows) = split_rows_with_transcript_anchor(
+        let (view_rows, live_rows) = split_rows(
             rows,
             frame.lines.len(),
             display_wrapped.len(),
-            renderer.history_view_rows_anchor,
         );
         renderer.last_transcript_rows = view_rows;
         fit_frame(&mut frame, live_rows);
-        let max_back = display_wrapped.len().saturating_sub(view_rows);
-        let start = max_back - renderer.scroll_back.min(max_back);
+        let start = renderer.resolve_transcript_start(&display_wrapped, view_rows, false);
+        renderer.last_transcript_start = start;
         let screen = compose_screen(
             &display_wrapped,
             frame.lines,
@@ -24972,7 +24751,7 @@ mod tests {
     }
 
     #[test]
-    fn a_claude_turn_keeps_the_streamed_answer_row_through_fold_and_release() {
+    fn a_claude_turn_keeps_the_streamed_answer_row_through_the_fold() {
         set_chat_layout(false);
         let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
         renderer.fold_progress_groups = true;
@@ -25009,7 +24788,6 @@ mod tests {
             &initial,
             &[],
             Some("Working"),
-            None,
             rows,
             width,
         );
@@ -25020,7 +24798,6 @@ mod tests {
             &[],
             std::slice::from_ref(&commentary),
             Some("Working"),
-            None,
             rows,
             width,
         );
@@ -25029,7 +24806,6 @@ mod tests {
             std::slice::from_ref(&commentary),
             &[],
             Some("Working"),
-            None,
             rows,
             width,
         );
@@ -25040,7 +24816,6 @@ mod tests {
             &[],
             std::slice::from_ref(&answer),
             Some("Working"),
-            None,
             rows,
             width,
         );
@@ -25050,7 +24825,6 @@ mod tests {
             &[],
             std::slice::from_ref(&answer),
             Some("Working"),
-            None,
             rows,
             width,
         );
@@ -25062,56 +24836,28 @@ mod tests {
             std::slice::from_ref(&answer),
             &[],
             Some("Working"),
-            None,
             rows,
             width,
         );
         assert_eq!(answer_row(&screen), streaming_row);
 
-        // 턴 종료: 진행 기록 접힘이 시작되고 Working이 Completed로 바뀌어도 답변은 그대로다.
-        let group = Block::progress_group(vec![commentary.clone()]);
-        let group_id = group.id();
-        let screen = simulate_fullscreen_frame(
-            &mut renderer,
-            &[group],
-            &[],
-            Some("Completed"),
-            Some((group_id, 1.0)),
-            rows,
-            width,
-        );
-        assert_eq!(answer_row(&screen), streaming_row);
+        // 턴 종료: 진행 글이 한 줄로 접히고 Working이 Completed로 바뀌어도 답변은 그대로다.
+        let mut screen = Vec::new();
+        for committed in [vec![Block::progress_group(vec![commentary.clone()])], vec![]] {
+            screen = simulate_fullscreen_frame(&mut renderer, &committed, &[], Some("Completed"), rows, width);
+            assert_eq!(answer_row(&screen), streaming_row);
+        }
+        let settled = streaming_row;
 
-        // 접힘 애니메이션 중에도, anchor가 풀린 뒤에도 답변 행이 흔들리지 않는다.
-        let screen = simulate_fullscreen_frame(
-            &mut renderer,
-            &[],
-            &[],
-            Some("Completed"),
-            Some((group_id, 0.4)),
-            rows,
-            width,
-        );
-        assert_eq!(answer_row(&screen), streaming_row);
-        let screen = simulate_fullscreen_frame(
-            &mut renderer,
-            &[],
-            &[],
-            Some("Completed"),
-            None,
-            rows,
-            width,
-        );
-        let settled = answer_row(&screen);
-        assert_eq!(settled, streaming_row);
-
-        // 정착 후 답변 위에는 독립된 빈 줄 하나와 프롬프트 여백 행만 있다.
+        // 정착 후 답변 위에는 빈 줄, 접기 줄, 빈 줄, 프롬프트 여백 행이 차례로 있다.
         assert!(screen[settled - 1] == PaintLine::blank());
-        assert_eq!(screen[settled - 2].tone, Tone::UserPromptPadding);
+        assert_eq!(painted(&screen[settled - 2]), "▸ 1 earlier update");
+        assert!(screen[settled - 3] == PaintLine::blank());
+        assert_eq!(screen[settled - 4].tone, Tone::UserPromptPadding);
     }
 
     #[test]
-    fn streamed_answer_row_survives_every_prefold_height() {
+    fn the_answer_row_survives_the_fold_at_every_height() {
         set_chat_layout(false);
         for rows in 18..=40 {
             for width in [48, 80, 120] {
@@ -25143,7 +24889,6 @@ mod tests {
                                 &initial,
                                 &[],
                                 Some("Working"),
-                                None,
                                 rows,
                                 width,
                             );
@@ -25161,21 +24906,9 @@ mod tests {
                                 std::slice::from_ref(&progress),
                                 &[],
                                 Some("Working"),
-                                None,
                                 rows,
                                 width,
                             );
-                            let group = Block::progress_group(vec![progress]);
-                            simulate_fullscreen_frame(
-                                &mut renderer,
-                                std::slice::from_ref(&group),
-                                &[],
-                                Some("Working"),
-                                None,
-                                rows,
-                                width,
-                            );
-
                             let answer = Block::new(
                                 BlockKind::Assistant,
                                 "Codex",
@@ -25195,7 +24928,6 @@ mod tests {
                                 &[],
                                 std::slice::from_ref(&answer),
                                 Some("Working"),
-                                None,
                                 rows,
                                 width,
                             );
@@ -25206,7 +24938,6 @@ mod tests {
                                 std::slice::from_ref(&answer),
                                 &[],
                                 Some("Working"),
-                                None,
                                 rows,
                                 width,
                             );
@@ -25216,20 +24947,25 @@ mod tests {
                                 "item completion rows={rows}, width={width}, older={older_pairs}, progress={progress_rows}, answer={answer_rows}"
                             );
 
-                            let screen = simulate_fullscreen_frame(
-                                &mut renderer,
-                                &[],
-                                &[],
-                                Some("Completed"),
-                                None,
-                                rows,
-                                width,
-                            );
-                            assert_eq!(
-                                answer_row(&screen),
-                                streaming_row,
-                                "settled rows={rows}, width={width}, older={older_pairs}, progress={progress_rows}, answer={answer_rows}"
-                            );
+                            let group = Block::progress_group(vec![progress]);
+                            for committed in [vec![group], vec![]] {
+                                let screen = simulate_fullscreen_frame(
+                                    &mut renderer,
+                                    &committed,
+                                    &[],
+                                    Some("Completed"),
+                                    rows,
+                                    width,
+                                );
+                                // 접은 뒤 화면을 다 채우지 못하는 짧은 대화만 답변이 위로 붙는다.
+                                if renderer.wrapped.len() >= renderer.last_transcript_rows + 2 {
+                                    assert_eq!(
+                                        answer_row(&screen),
+                                        streaming_row,
+                                        "fold rows={rows}, width={width}, older={older_pairs}, progress={progress_rows}, answer={answer_rows}"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -25251,111 +24987,53 @@ mod tests {
             "스트리밍 중인 최종 답변입니다.",
         );
 
-        let renderer = || {
-            let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
-            renderer.fold_progress_groups = true;
-            renderer.shell_display_mode = ShellDisplayMode::Hide;
-            renderer.diff_display_mode = DiffDisplayMode::Hide;
-            renderer
-        };
-        let mut late = renderer();
+        let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
+        renderer.fold_progress_groups = true;
+        renderer.shell_display_mode = ShellDisplayMode::Hide;
+        renderer.diff_display_mode = DiffDisplayMode::Hide;
         simulate_fullscreen_frame(
-            &mut late,
+            &mut renderer,
             std::slice::from_ref(&prompt),
             &[],
             Some("Working"),
-            None,
             rows,
             width,
         );
         simulate_fullscreen_frame(
-            &mut late,
+            &mut renderer,
             std::slice::from_ref(&progress),
             &[],
             Some("Working"),
-            None,
             rows,
             width,
         );
-        let screen = simulate_fullscreen_frame(
-            &mut late,
-            &[],
-            std::slice::from_ref(&answer),
-            Some("Working"),
-            None,
-            rows,
-            width,
-        );
-        let late_streaming_row = answer_row(&screen);
-        simulate_fullscreen_frame(
-            &mut late,
-            std::slice::from_ref(&answer),
-            &[],
-            Some("Working"),
-            None,
-            rows,
-            width,
-        );
-        let late_group = Block::progress_group(vec![progress.clone()]);
-        let screen = simulate_fullscreen_frame(
-            &mut late,
-            &[late_group],
-            &[],
-            Some("Completed"),
-            None,
-            rows,
-            width,
-        );
-        assert_eq!(answer_row(&screen) + 2, late_streaming_row);
-
-        // 단계 구분이 없는 제공자는 다음 텍스트가 시작되기 전에 기존 응답을
-        // 같은 자식 id의 접힌 그룹으로 교체한다.
-        let mut renderer = renderer();
-        simulate_fullscreen_frame(
-            &mut renderer,
-            &[prompt],
-            &[],
-            Some("Working"),
-            None,
-            rows,
-            width,
-        );
-        let group = Block::progress_group(vec![progress]);
         let screen = simulate_fullscreen_frame(
             &mut renderer,
-            &[group],
+            &[],
             std::slice::from_ref(&answer),
             Some("Working"),
-            None,
             rows,
             width,
         );
         let streaming_row = answer_row(&screen);
-        assert!(
-            renderer.wrapped.len() < rows / 2,
-            "the transcript is intentionally short"
-        );
-
-        let screen = simulate_fullscreen_frame(
+        simulate_fullscreen_frame(
             &mut renderer,
             std::slice::from_ref(&answer),
             &[],
             Some("Working"),
-            None,
             rows,
             width,
         );
-        assert_eq!(answer_row(&screen), streaming_row);
+        let group = Block::progress_group(vec![progress.clone()]);
         let screen = simulate_fullscreen_frame(
             &mut renderer,
-            &[],
+            &[group],
             &[],
             Some("Completed"),
-            None,
             rows,
             width,
         );
-        assert_eq!(answer_row(&screen), streaming_row);
+        assert_eq!(answer_row(&screen), streaming_row, "한 줄짜리 진행 글과 접기 줄은 높이가 같다");
     }
 
     /// 닫힌 문단과 블록 구분 줄은 활성 스트림과 완료 기록에서 똑같이 한 행으로
@@ -25386,7 +25064,6 @@ mod tests {
                 &history,
                 &[],
                 Some("Working"),
-                None,
                 rows,
                 width,
             );
@@ -25401,7 +25078,6 @@ mod tests {
                 &[],
                 std::slice::from_ref(&answer),
                 Some("Working"),
-                None,
                 rows,
                 width,
             );
@@ -25413,7 +25089,6 @@ mod tests {
                 &[],
                 std::slice::from_ref(&answer),
                 Some("Working"),
-                None,
                 rows,
                 width,
             );
@@ -25428,7 +25103,6 @@ mod tests {
                 std::slice::from_ref(&answer),
                 &[],
                 Some("Completed"),
-                None,
                 rows,
                 width,
             );
@@ -25468,7 +25142,6 @@ mod tests {
                     &history,
                     &[],
                     Some("Working"),
-                    None,
                     rows,
                     width,
                 );
@@ -25479,7 +25152,6 @@ mod tests {
                     &[],
                     std::slice::from_ref(&answer),
                     Some("Working"),
-                    None,
                     rows,
                     width,
                 );
@@ -25488,7 +25160,6 @@ mod tests {
                     std::slice::from_ref(&answer),
                     &[],
                     Some("Completed"),
-                    None,
                     rows,
                     width,
                 );
@@ -25574,7 +25245,6 @@ mod tests {
                 &history,
                 &[],
                 Some("Working"),
-                None,
                 rows,
                 width,
             );
@@ -25606,7 +25276,6 @@ mod tests {
                     &[],
                     std::slice::from_ref(&answer),
                     Some("Working"),
-                    None,
                     rows,
                     width,
                 );
@@ -25625,7 +25294,6 @@ mod tests {
                 std::slice::from_ref(&answer),
                 &[],
                 Some("Completed"),
-                None,
                 rows,
                 width,
             );
@@ -25647,7 +25315,7 @@ mod tests {
                 ]
             })
             .collect::<Vec<_>>();
-        simulate_fullscreen_frame(&mut renderer, &history, &[], Some("Working"), None, 24, 80);
+        simulate_fullscreen_frame(&mut renderer, &history, &[], Some("Working"), 24, 80);
         let answer = Block::new(
             BlockKind::Assistant,
             "Codex",
@@ -25658,7 +25326,6 @@ mod tests {
             &[],
             std::slice::from_ref(&answer),
             Some("Working"),
-            None,
             24,
             80,
         );
@@ -25668,7 +25335,6 @@ mod tests {
             &[],
             std::slice::from_ref(&answer),
             Some("Working"),
-            None,
             24,
             80,
         );
@@ -25678,7 +25344,6 @@ mod tests {
             std::slice::from_ref(&answer),
             &[],
             Some("Working"),
-            None,
             24,
             80,
         );
@@ -25704,14 +25369,13 @@ mod tests {
                 ]
             })
             .collect::<Vec<_>>();
-        simulate_fullscreen_frame(&mut renderer, &history, &[], Some("Working"), None, 24, 80);
+        simulate_fullscreen_frame(&mut renderer, &history, &[], Some("Working"), 24, 80);
         let mut answer = Block::new(BlockKind::Assistant, "Codex", "스트리밍 응답");
         simulate_fullscreen_frame(
             &mut renderer,
             &[],
             std::slice::from_ref(&answer),
             Some("Working"),
-            None,
             24,
             80,
         );
@@ -25721,7 +25385,6 @@ mod tests {
             &[],
             std::slice::from_ref(&answer),
             Some("Working"),
-            None,
             24,
             80,
         );
@@ -25736,7 +25399,6 @@ mod tests {
             &[],
             std::slice::from_ref(&answer),
             Some("Working"),
-            None,
             24,
             80,
         );
@@ -25762,7 +25424,7 @@ mod tests {
                 ]
             })
             .collect::<Vec<_>>();
-        simulate_fullscreen_frame(&mut renderer, &history, &[], Some("Working"), None, 24, 80);
+        simulate_fullscreen_frame(&mut renderer, &history, &[], Some("Working"), 24, 80);
         let tool = Block::new(BlockKind::Tool, "Shell · cargo test", "");
         let shows_tool = |lines: &[PaintLine]| {
             lines
@@ -25774,7 +25436,6 @@ mod tests {
             &[],
             std::slice::from_ref(&tool),
             Some("Working"),
-            None,
             24,
             80,
         );
@@ -25786,7 +25447,6 @@ mod tests {
             &[],
             std::slice::from_ref(&tool),
             Some("Working"),
-            None,
             24,
             80,
         );
@@ -25816,13 +25476,12 @@ mod tests {
             "Codex",
             "스트리밍 응답도 창 너비에 따라 여러 행으로 다시 감깁니다.",
         );
-        simulate_fullscreen_frame(&mut renderer, &history, &[], Some("Working"), None, 24, 80);
+        simulate_fullscreen_frame(&mut renderer, &history, &[], Some("Working"), 24, 80);
         simulate_fullscreen_frame(
             &mut renderer,
             &[],
             std::slice::from_ref(&answer),
             Some("Working"),
-            None,
             24,
             80,
         );
@@ -25838,7 +25497,6 @@ mod tests {
             &[],
             std::slice::from_ref(&answer),
             Some("Working"),
-            None,
             24,
             50,
         );
@@ -25882,7 +25540,6 @@ mod tests {
                 &history,
                 std::slice::from_ref(&answer),
                 Some("Working"),
-                None,
                 rows,
                 total_width,
             );
@@ -25894,7 +25551,6 @@ mod tests {
                 &[],
                 std::slice::from_ref(&answer),
                 Some("Working"),
-                None,
                 rows,
                 narrowed_width,
             );
@@ -25906,7 +25562,6 @@ mod tests {
                 &[],
                 std::slice::from_ref(&answer),
                 Some("Working"),
-                None,
                 rows,
                 total_width,
             );
@@ -25917,7 +25572,6 @@ mod tests {
                 &history,
                 std::slice::from_ref(&answer),
                 Some("Working"),
-                None,
                 rows,
                 total_width,
             );
@@ -25962,7 +25616,6 @@ mod tests {
                 &history,
                 &[],
                 Some("Working"),
-                None,
                 rows,
                 width,
             );
@@ -26004,7 +25657,6 @@ mod tests {
                 &[],
                 std::slice::from_ref(&answer),
                 Some("Working"),
-                None,
                 rows,
                 width,
             );
@@ -26017,7 +25669,6 @@ mod tests {
                 &[],
                 std::slice::from_ref(&answer),
                 Some("Working"),
-                None,
                 rows,
                 width,
             );
@@ -26029,7 +25680,6 @@ mod tests {
                 std::slice::from_ref(&answer),
                 &[],
                 Some("Completed"),
-                None,
                 rows,
                 width,
             );
@@ -26042,7 +25692,6 @@ mod tests {
                 &[],
                 &[],
                 Some("Completed"),
-                None,
                 rows,
                 width,
             );
@@ -26052,7 +25701,6 @@ mod tests {
                 &[],
                 &[],
                 Some("Completed"),
-                None,
                 rows,
                 width,
             );
@@ -26084,7 +25732,6 @@ mod tests {
                 &committed,
                 live,
                 Some("Working"),
-                None,
                 rows,
                 width,
             )
@@ -26135,7 +25782,6 @@ mod tests {
                         &history,
                         &[],
                         Some("Working"),
-                        None,
                         rows,
                         width,
                     );
@@ -26149,7 +25795,6 @@ mod tests {
                         &[],
                         std::slice::from_ref(&answer),
                         Some("Working"),
-                        None,
                         rows,
                         width,
                     );
@@ -26158,7 +25803,6 @@ mod tests {
                         std::slice::from_ref(&answer),
                         &[],
                         Some("Completed"),
-                        None,
                         rows,
                         width,
                     );
@@ -27204,44 +26848,6 @@ mod tests {
         assert!(failures.is_empty(), "{failures:#?}");
         // Every case with room to scroll compared several hand-backs.
         assert!(compared > 500, "only {compared} hand-backs compared");
-    }
-
-    #[test]
-    fn scroll_overlay_describes_the_unheld_view_while_a_folding_answer_holds_its_height() {
-        // A folding answer holds the previous transcript height for a moment;
-        // handing the TUI a row drops that hold, so the overlay is told the
-        // view without it.
-        let case = OverlayCase {
-            name: "held".into(),
-            activity: Some("Working.. (4s)"),
-            queued: 0,
-            suggestions: 0,
-            composer: "",
-            controls: false,
-            plan: false,
-            height: 24,
-            transcript: overlay_transcript(60, 0, PaintLine::plain("streaming tail")),
-        };
-        let editor = Editor::default();
-        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
-        renderer.scroll_rows_export = true;
-        renderer.wrapped = case.transcript.clone();
-        render_overlay_case(&mut renderer, &case, &editor);
-        let held = renderer.last_transcript_rows;
-        renderer.wrapped.push(PaintLine::blank());
-        renderer.history_view_rows_anchor = Some(held);
-        let geometry = render_overlay_case(&mut renderer, &case, &editor);
-        let (start, view_rows, _, rows, extra, control) = geometry;
-        let len = renderer.fullscreen_display_lines.len();
-        assert_eq!(view_rows, held, "the held height still applies at the bottom: {geometry:?} n={len}");
-        let bottom = len - rows - extra;
-        assert_eq!(start, bottom, "the overlay ends where the bottom view starts: {geometry:?} n={len}");
-        renderer.scroll_to_row(bottom - 2);
-        let (handed_start, handed_rows, ..) = render_overlay_case(&mut renderer, &case, &editor);
-        assert_eq!(
-            (handed_start, handed_rows, painted_button_row(&renderer)),
-            (bottom - 2, rows, control)
-        );
     }
 
     #[test]
@@ -29964,7 +29570,7 @@ mod tests {
     #[test]
     fn native_graphics_repaints_only_the_changed_corner_rows() {
         let block = Block::question_answers(vec![("질문".into(), "답변".into())]);
-        let lines = user_prompt_lines_with_history(&block, 40, None, false);
+        let lines = user_prompt_lines_in_layout(&block, 40, false);
         let mut frame = CellFrame::new(40, lines.len());
         for (row, line) in lines.iter().enumerate() {
             paint_line_into_frame(&mut frame, row, line, None, None, None);
@@ -29989,7 +29595,7 @@ mod tests {
         assert!(crate::terminal_graphics::size().is_some());
         let mut block = Block::question_answers(vec![("얇은 반 줄 모서리 검증".into(), "선택지 A".into())]);
         block.title = "gpt-6-astra".into();
-        let lines = user_prompt_lines_with_history(&block, 70, None, false);
+        let lines = user_prompt_lines_in_layout(&block, 70, false);
         let mut frame = CellFrame::new(70, lines.len());
         for (row, line) in lines.iter().enumerate() {
             paint_line_into_frame(&mut frame, row, line, None, None, None);
@@ -30012,7 +29618,7 @@ mod tests {
         )]);
         block.set_response_duration(Duration::from_secs(32));
         for width in [12, 30, 80] {
-            let lines = user_prompt_lines_with_history(&block, width, Some((7, "응답 보기", false)), false);
+            let lines = user_prompt_lines_in_layout(&block, width, false);
             let indent = usize::from(width.saturating_sub(8)).min(6);
             let arrow = lines.iter().position(|line| line.prefix.contains("└─▶ ")).unwrap();
             assert!(arrow > 0);
@@ -30088,7 +29694,7 @@ mod tests {
     fn question_rows_start_with_a_bullet_and_drop_the_duration() {
         let mut block = Block::question_answers(vec![("질문".into(), "가".repeat(10))]);
         block.set_response_duration(Duration::from_secs(32));
-        let lines = user_prompt_lines_with_history(&block, 30, None, false);
+        let lines = user_prompt_lines_in_layout(&block, 30, false);
         let bottom = lines.last().unwrap();
         assert_eq!(bottom.tone, Tone::UserPromptHalf);
         assert!(bottom.text.chars().all(|ch| ch == '▀'));
@@ -30111,7 +29717,7 @@ mod tests {
             ("첫 질문\n추가 설명".into(), "첫 답변\n\n  ↳ 직접 입력한 문구".into()),
             ("둘째 질문".into(), "둘째 답변".into()),
         ]);
-        let lines = user_prompt_lines_with_history(&block, 80, None, false);
+        let lines = user_prompt_lines_in_layout(&block, 80, false);
         assert_eq!(lines.len(), 12, "질문은 일반 출력 행이라 상자 여백 줄이 붙지 않는다");
         assert_eq!(lines.iter().filter(|line| line.prefix.contains("└─▶")).count(), 2);
         let text = lines.iter().map(painted).collect::<Vec<_>>().join("\n");
@@ -30119,7 +29725,7 @@ mod tests {
             assert!(text.contains(expected));
         }
         let ordinary = Block::new(BlockKind::User, "Question answers", block.body.clone());
-        assert!(user_prompt_lines_with_history(&ordinary, 80, None, false).iter()
+        assert!(user_prompt_lines_in_layout(&ordinary, 80, false).iter()
             .all(|line| !line.prefix.contains("└─▶")));
     }
 
@@ -30147,10 +29753,10 @@ mod tests {
                 ]);
                 expected.title = "gpt-5.6-sol".into();
                 for width in [30, 80] {
-                    let actual = user_prompt_lines_with_history(restored, width, None, false);
+                    let actual = user_prompt_lines_in_layout(restored, width, false);
                     assert_eq!(actual.iter().filter(|line| line.prefix.contains("└─▶")).count(), 2);
                     assert_eq!(actual.iter().map(painted).collect::<Vec<_>>(),
-                        user_prompt_lines_with_history(&expected, width, None, false).iter().map(painted).collect::<Vec<_>>());
+                        user_prompt_lines_in_layout(&expected, width, false).iter().map(painted).collect::<Vec<_>>());
                 }
             }
         }
@@ -30221,9 +29827,9 @@ mod tests {
             }
             for width in [30, 80] {
                 for chat in [false, true] {
-                    let expected = user_prompt_lines_with_history(&answers[0], width, None, chat);
+                    let expected = user_prompt_lines_in_layout(&answers[0], width, chat);
                     for answer in &answers[1..] {
-                        let actual = user_prompt_lines_with_history(answer, width, None, chat);
+                        let actual = user_prompt_lines_in_layout(answer, width, chat);
                         assert_eq!(actual.iter().map(painted).collect::<Vec<_>>(),
                             expected.iter().map(painted).collect::<Vec<_>>());
                         for (actual, expected) in actual.iter().zip(&expected) {
@@ -33230,42 +32836,23 @@ mod tests {
         let closed = block_lines_with_expansion(&block, 80, false);
         let open = block_lines_with_expansion(&block, 80, true);
         assert_eq!(closed.len(), 1);
-        assert_eq!(closed[0].tool_heading, Some(block.id()));
+        assert_eq!(closed[0].pick.as_ref().and_then(|picks| picks.at(2)), Some(Pick::History(block.id())));
         assert!(open.iter().any(|line| line.text == "Peer reply"));
     }
 
     #[test]
-    fn progress_group_folds_from_its_top_and_can_be_expanded_again() {
+    fn progress_group_can_be_expanded_again() {
         let progress = Block::progress_group(vec![
             Block::new(BlockKind::Assistant, "Codex", "첫 진행 메시지"),
             Block::new(BlockKind::Assistant, "Codex", "두 번째 진행 메시지"),
         ]);
 
-        let open = block_lines_with_mode_at(
-            &progress,
-            80,
-            ShellDisplayMode::Collapse,
-            DiffDisplayMode::Collapse,
-            false,
-            Some(1.0),
-            false,
-        );
-        let folding = block_lines_with_mode_at(
-            &progress,
-            80,
-            ShellDisplayMode::Collapse,
-            DiffDisplayMode::Collapse,
-            false,
-            Some(0.4),
-            false,
-        );
         let closed = block_lines_with_mode_at(
             &progress,
             80,
             ShellDisplayMode::Collapse,
             DiffDisplayMode::Collapse,
             false,
-            None,
             false,
         );
         let reopened = block_lines_with_mode_at(
@@ -33274,20 +32861,14 @@ mod tests {
             ShellDisplayMode::Collapse,
             DiffDisplayMode::Collapse,
             true,
-            None,
             false,
         );
 
-        assert!(open.len() > folding.len());
-        assert!(folding.len() > closed.len());
-        assert!(open[1] == PaintLine::blank());
-        assert!(folding[1] == PaintLine::blank());
-        assert!(matches!(folding[2].tone, Tone::ResponseTransition(_, _)));
         assert!(reopened.len() > closed.len());
         let reopened_text = reopened.iter().map(painted).collect::<Vec<_>>().join("\n");
         assert!(reopened_text.contains("첫 진행 메시지"));
         assert!(reopened_text.contains("두 번째 진행 메시지"));
-        assert_eq!(closed[0].tool_heading, Some(progress.id()));
+        assert_eq!(closed[0].pick.as_ref().and_then(|picks| picks.at(2)), Some(Pick::History(progress.id())));
 
         let reopened_group = block_group_lines(
             &progress,
@@ -33340,10 +32921,8 @@ mod tests {
     #[test]
     fn steer_history_attaches_to_the_prompt_before_each_response_segment() {
         let first_prompt = Block::new(BlockKind::User, "Codex", "첫 요청");
-        let first_prompt_id = first_prompt.id();
         let first_progress = Block::new(BlockKind::Assistant, "Codex", "첫 요청 진행 기록");
         let second_prompt = Block::new(BlockKind::User, "Codex", "추가 요청");
-        let second_prompt_id = second_prompt.id();
         let second_progress = Block::new(BlockKind::Assistant, "Codex", "추가 요청 확인");
         let final_answer = Block::new(BlockKind::Assistant, "Codex", "최종 답변");
         let first_group = Block::progress_group(vec![first_progress.clone()]);
@@ -33360,42 +32939,14 @@ mod tests {
 
         let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
         renderer.history = history;
-
-        assert_eq!(
-            renderer
-                .progress_group_for_prompt(first_prompt_id)
-                .expect("first prompt History")
-                .children()[0]
-                .body,
-            "첫 요청 진행 기록"
-        );
-        assert_eq!(
-            renderer
-                .progress_group_for_prompt(second_prompt_id)
-                .expect("steer prompt History")
-                .children()[0]
-                .body,
-            "추가 요청 확인"
-        );
-    }
-
-    #[test]
-    fn history_toggle_anchors_the_current_transcript_height() {
-        let progress = Block::progress_group(vec![
-            Block::new(BlockKind::Assistant, "Codex", "첫 진행 메시지"),
-            Block::new(BlockKind::Assistant, "Codex", "두 번째 진행 메시지"),
-        ]);
-        let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
         renderer.fold_progress_groups = true;
-        renderer.history.push(progress);
         renderer.rewrap(80);
-        renderer.previous_lines = renderer.wrapped.clone();
-        renderer.last_transcript_rows = renderer.wrapped.len();
-        let collapsed_rows = renderer.last_transcript_rows;
-
-        assert!(renderer.toggle_tool_at(0));
-        assert_eq!(renderer.history_view_rows_anchor, Some(collapsed_rows));
-        assert!(renderer.wrapped.len() > collapsed_rows);
+        let rows = renderer.wrapped.iter().map(painted).collect::<Vec<_>>();
+        let order = ["첫 요청", "▸ 1 earlier update", "추가 요청", "▸ 1 earlier update", "최종 답변"];
+        let mut from = 0;
+        for text in order {
+            from += rows[from..].iter().position(|row| row.contains(text)).unwrap_or_else(|| panic!("{text}: {rows:?}")) + 1;
+        }
     }
 
     #[test]
@@ -33419,101 +32970,12 @@ mod tests {
     }
 
     #[test]
-    fn history_on_prompt_keeps_the_right_margin_and_hovers_the_whole_background() {
-        theme::set_current(ThemeKind::Dark);
-        let prompt = Block::new(
-            BlockKind::User,
-            "gpt-5.6-sol",
-            "첫 번째 프롬프트 줄\n두 번째 프롬프트 줄",
-        );
-        let progress = Block::progress_group(vec![Block::new(
-            BlockKind::Assistant,
-            "Codex",
-            "진행 메시지",
-        )]);
-        let progress_id = progress.id();
-        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
-        renderer.chat_layout = true;
-        renderer.fold_progress_groups = true;
-        renderer.history.extend([prompt, progress]);
-        renderer.rewrap(80);
-
-        let prompt_lines = renderer
-            .wrapped
-            .iter()
-            .filter(|line| {
-                line.pick.as_ref().is_some_and(|regions| {
-                    regions
-                        .0
-                        .iter()
-                        .any(|(_, _, pick)| *pick == Pick::History(progress_id))
-                })
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(prompt_lines.len(), 4);
-        assert!(painted(prompt_lines.last().unwrap()).ends_with("+1 Response  "));
-        assert_eq!(painted_line_width(prompt_lines.last().unwrap()), 79);
-        let history_span = prompt_lines
-            .last()
-            .unwrap()
-            .tail
-            .iter()
-            .find(|span| span.text.starts_with("+1 Response"))
-            .expect("History label has its own tone");
-        assert_eq!(history_span.tone, Tone::History);
-        assert_eq!(
-            tone_rgb(history_span.tone),
-            Some(blend(
-                theme::palette().foreground,
-                theme::palette().muted,
-                HISTORY_LABEL_MUTED_BLEND
-            ))
-        );
-        assert_ne!(
-            tone_rgb(history_span.tone),
-            Some(theme::palette().foreground)
-        );
-        assert_ne!(tone_rgb(history_span.tone), Some(theme::palette().muted));
-        let history_row = renderer
-            .wrapped
-            .iter()
-            .position(|line| painted(line).contains("+1 Response"))
-            .expect("History label is visible");
-        assert!(renderer.wrapped.get(history_row + 1) == Some(&PaintLine::blank()));
-
-        for line in prompt_lines {
-            let hovered = Renderer::hover_columns(line, None, Some(&Pick::History(progress_id)))
-                .expect("every prompt row is the History target");
-            assert_eq!(hovered.end, 79);
-            let mut idle_frame = CellFrame::new(80, 1);
-            paint_line_into_frame(&mut idle_frame, 0, line, None, None, None);
-            for column in hovered.clone() {
-                assert_eq!(
-                    idle_frame.cell(column, 0).style.background,
-                    Some(theme::palette().user_prompt_bg)
-                );
-            }
-            assert_eq!(idle_frame.cell(79, 0).style.background, None);
-
-            let mut frame = CellFrame::new(80, 1);
-            paint_line_into_frame(&mut frame, 0, line, None, Some(hovered.clone()), None);
-            for column in hovered {
-                assert_eq!(
-                    frame.cell(column, 0).style.background,
-                    Some(scroll_to_bottom_background(true))
-                );
-            }
-            assert_eq!(frame.cell(79, 0).style.background, None);
-        }
-    }
-
-    #[test]
     fn completed_duration_stays_at_the_prompt_bottom_right_in_both_layouts() {
         let mut prompt = Block::new(BlockKind::User, "gpt-5.6-sol", "짧은 질문");
         prompt.set_response_duration(Duration::from_secs(70));
 
         for chat_layout in [false, true] {
-            let lines = user_prompt_lines_with_history(&prompt, 80, None, chat_layout);
+            let lines = user_prompt_lines_in_layout(&prompt, 80, chat_layout);
             let footer = lines
                 .iter()
                 .find(|line| painted(line).contains("1m 10s"))
@@ -33526,26 +32988,11 @@ mod tests {
     }
 
     #[test]
-    fn completed_duration_shares_the_footer_with_response_history() {
-        let mut prompt = Block::new(BlockKind::User, "gpt-5.6-sol", "보낸 프롬프트");
-        prompt.set_response_duration(Duration::from_secs(42));
-        let lines =
-            user_prompt_lines_with_history(&prompt, 80, Some((99, "+1 Response", false)), true);
-        let footer = lines
-            .iter()
-            .find(|line| painted(line).contains("+1 Response"))
-            .expect("history and duration footer");
-
-        assert!(painted(footer).ends_with("+1 Response  42s  "));
-        assert_eq!(painted_line_width(footer), 79);
-    }
-
-    #[test]
     fn completed_prompt_footer_shows_duration_without_completion_time() {
         let mut prompt = Block::new(BlockKind::User, "gpt-5.6-luna", "보낸 프롬프트");
         prompt.set_response_duration(Duration::from_secs(7));
 
-        let lines = user_prompt_lines_with_history(&prompt, 80, None, true);
+        let lines = user_prompt_lines_in_layout(&prompt, 80, true);
         let footer = lines
             .iter()
             .find(|line| painted(line).contains("7s"))
@@ -33600,16 +33047,16 @@ mod tests {
     fn prompt_footer_colors_only_the_processing_agent() {
         for agent in crate::agent::BUILTIN {
             for chat in [false, true] {
-                for history in [None, Some((99, "+1 Response", false)), Some((99, "+1 Response", true))] {
+                {
                     for duration in [None, Some(Duration::from_secs(12))] {
                         let mut prompt = Block::new(BlockKind::User, "gpt-5.6-luna", "짧음");
                         prompt.response_agent = Some(agent);
                         prompt.response_duration = duration;
-                        let lines = user_prompt_lines_with_history(&prompt, 80, history, chat);
+                        let lines = user_prompt_lines_in_layout(&prompt, 80, chat);
                         if agent == AgentMode::Standard {
                             let mut without_agent = prompt.clone();
                             without_agent.response_agent = None;
-                            assert!(lines == user_prompt_lines_with_history(&without_agent, 80, history, chat));
+                            assert!(lines == user_prompt_lines_in_layout(&without_agent, 80, chat));
                             continue;
                         }
                         let footer = lines.iter().find(|line| line.tail.iter().any(|span| span.text == agent.label())).expect("agent footer");
@@ -33659,234 +33106,359 @@ mod tests {
     }
 
     #[test]
-    fn history_right_padding_survives_layout_and_width_changes() {
-        let prompt = Block::new(BlockKind::User, "gpt-5.6-sol", "폭이 달라지는 프롬프트");
-        let history_id = 99;
-
-        for chat_layout in [false, true] {
-            for width in [24, 40, 80, 120] {
-                let lines = user_prompt_lines_with_history(
-                    &prompt,
-                    width,
-                    Some((history_id, "+6 Response", false)),
-                    chat_layout,
-                );
-                let bottom = lines
-                    .iter()
-                    .find(|line| painted(line).contains("+6 Response"))
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "prompt has History padding: chat_layout={chat_layout}, width={width}, lines={:?}",
-                            lines.iter().map(painted).collect::<Vec<_>>()
-                        )
-                    });
-                let right_padding = bottom
-                    .tail
-                    .last()
-                    .map(|span| UnicodeWidthStr::width(span.text.as_str()))
-                    .unwrap_or_default();
-                let expected_padding = 2;
-                assert_eq!(right_padding, expected_padding);
-                assert!(
-                    painted(bottom)
-                        .ends_with(&format!("+6 Response{}", " ".repeat(expected_padding)))
-                );
-                assert_eq!(painted_line_width(bottom), usize::from(width) - 1);
-                assert!(lines.last() == Some(&PaintLine::blank()));
-                assert_eq!(
-                    bottom.pick.as_ref().and_then(|regions| {
-                        regions
-                            .columns_of(&Pick::History(history_id))
-                            .map(|columns| columns.end)
-                    }),
-                    Some(usize::from(width) - 1)
-                );
-            }
+    fn hovering_a_fold_line_brightens_its_text_and_leaves_the_background() {
+        theme::set_current(ThemeKind::Dark);
+        let group = Block::progress_group(vec![Block::new(BlockKind::Assistant, "Codex", "진행")]);
+        let line = &block_group_lines(&group, 80, ShellDisplayMode::Hide, DiffDisplayMode::Hide, false)[0];
+        assert_eq!(painted(line), "▸ 1 earlier update");
+        let hovered = Renderer::hover_columns(line, None, Some(&Pick::History(group.id())));
+        assert_eq!(hovered, Some(0..18));
+        for (hover, tone, bold) in [(None, Tone::Muted, false), (hovered, Tone::Plain, true)] {
+            let mut frame = CellFrame::new(80, 1);
+            paint_line_into_frame(&mut frame, 0, line, None, hover, None);
+            let style = frame.cell(2, 0).style;
+            assert_eq!((style.foreground, style.bold, style.background), (tone_rgb(tone), bold, None));
         }
     }
 
     #[test]
-    fn non_chat_history_hover_colours_the_space_after_the_model_border() {
-        theme::set_current(ThemeKind::Dark);
-        let prompt = Block::new(BlockKind::User, "gpt-5.6-sol", "보낸 프롬프트");
-        let history_id = 99;
-        let lines = user_prompt_lines_with_history(
-            &prompt,
-            80,
-            Some((history_id, "+1 Response", false)),
-            false,
-        );
-        let line = lines
-            .iter()
-            .find(|line| painted(line).contains("+1 Response"))
-            .expect("History label is visible");
-        let hovered = Renderer::hover_columns(line, None, Some(&Pick::History(history_id)))
-            .expect("History hover covers the prompt");
-        assert_eq!(hovered.start, 1);
+    fn a_scrolled_fold_line_answers_clicks_and_the_prompt_copies_drags() {
+        for chat in [false, true] {
+            set_chat_layout(chat);
+            let progress = Block::progress_group(vec![Block::new(BlockKind::Assistant, "Codex", "접힌 진행")]);
+            let target = Pick::History(progress.id());
+            let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
+            renderer.chat_layout = chat;
+            renderer.fold_progress_groups = true;
+            renderer.history.extend([
+                Block::new(BlockKind::Assistant, "Codex", "앞선 답변\n\n둘째 문단\n\n셋째 문단"),
+                Block::new(BlockKind::User, "gpt-5.6-sol", "첫 줄 프롬프트\n둘째 줄 프롬프트"),
+                progress,
+                Block::new(BlockKind::Assistant, "Codex", "완료 답변"),
+            ]);
+            renderer.rewrap(80);
+            // 위로 밀려난 줄이 있어야 대화 줄 번호와 화면 줄 번호가 어긋난다.
+            renderer.fullscreen_display_lines = renderer.wrapped.clone();
+            renderer.last_transcript_start = 3;
+            renderer.previous_lines = renderer.wrapped[3..].to_vec();
+            renderer.last_transcript_rows = renderer.previous_lines.len();
 
-        let mut frame = CellFrame::new(80, 1);
-        paint_line_into_frame(&mut frame, 0, line, None, Some(hovered), None);
-        assert_eq!(
-            frame.cell(1, 0).style.background,
-            Some(scroll_to_bottom_background(true))
-        );
-    }
-
-    /// Sliding across a folded prompt's own text expands it, as clicking does.
-    #[test]
-    fn dragging_over_folded_prompt_text_expands_instead_of_copying() {
-        let prompt = Block::new(BlockKind::User, "gpt-5.6-sol", "보낸 프롬프트");
-        let progress = Block::progress_group(vec![Block::new(
-            BlockKind::Assistant,
-            "Codex",
-            "접힌 진행 메시지",
-        )]);
-        let progress_id = progress.id();
-        let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
-        renderer.fold_progress_groups = true;
-        renderer.history.extend([prompt, progress]);
-        renderer.last_width = 80;
-        renderer.rewrap(80);
-        renderer.previous_lines = renderer.wrapped.clone();
-
-        let row = renderer
-            .previous_lines
-            .iter()
-            .position(|line| painted(line).contains("보낸 프롬프트"))
-            .expect("folded prompt is visible") as u16;
-        renderer.begin_selection(2, row);
-        renderer.update_selection(9, row);
-        assert_eq!(
-            renderer.finish_selection(9, row),
-            SelectionResult::Click(2, row)
-        );
-        assert_eq!(renderer.selected_text(), None);
-        assert_eq!(renderer.pick_at(9, row), Some(Pick::History(progress_id)));
-    }
-
-    #[test]
-    fn prompt_history_click_expands_without_double_click_selection() {
-        let prompt = Block::new(BlockKind::User, "gpt-5.6-sol", "보낸 프롬프트");
-        let progress = Block::progress_group(vec![Block::new(
-            BlockKind::Assistant,
-            "Codex",
-            "펼쳐진 진행 메시지",
-        )]);
-        let progress_id = progress.id();
-        let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
-        renderer.chat_layout = true;
-        renderer.fold_progress_groups = true;
-        renderer.history.extend([prompt, progress]);
-        renderer.last_width = 80;
-        renderer.rewrap(80);
-        renderer.previous_lines = renderer.wrapped.clone();
-        renderer.scroll_back = 2;
-
-        let (row, column) = renderer
-            .previous_lines
-            .iter()
-            .enumerate()
-            .find_map(|(row, line)| {
-                let columns = line
-                    .pick
-                    .as_ref()?
-                    .columns_of(&Pick::History(progress_id))?;
-                Some((row as u16, columns.start as u16))
-            })
-            .expect("prompt carries the History target");
-        assert_eq!(
-            renderer.pick_at(column, row),
-            Some(Pick::History(progress_id))
-        );
-        assert_eq!(renderer.double_click_word(column, row), None);
-        assert_eq!(renderer.double_click_word(column, row), None);
-        assert_eq!(renderer.selected_text(), None);
-
-        assert!(renderer.toggle_tool(progress_id));
-        assert_eq!(renderer.history_view_rows_anchor, None);
-        assert_eq!(renderer.history_view_start_anchor, None);
-        assert_eq!(renderer.scroll_back, 0);
-        let expanded = renderer
-            .wrapped
-            .iter()
-            .map(painted)
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(!expanded.contains("+1 Response"));
-        assert!(expanded.contains("펼쳐진 진행 메시지"));
-        assert!(renderer.wrapped.last() == Some(&PaintLine::blank()));
-        let view_rows = split_rows(30, 10, renderer.wrapped.len()).0;
-        let start = renderer.wrapped.len().saturating_sub(view_rows);
-        let visible_prompt_rows = renderer.wrapped[start..start + view_rows]
-            .iter()
-            .filter(|line| {
-                line.pick.as_ref().is_some_and(|regions| {
-                    regions.columns_of(&Pick::History(progress_id)).is_some()
+            let folds = (0..renderer.previous_lines.len() as u16)
+                .filter_map(|row| {
+                    let columns = renderer.previous_lines[usize::from(row)].pick.as_ref()?.columns_of(&target)?;
+                    Some((row, columns.start as u16, columns.end as u16 - 1))
                 })
-            })
-            .count();
-        assert_eq!(visible_prompt_rows, 3);
+                .collect::<Vec<_>>();
+            let [(row, left, right)] = folds[..] else { panic!("접기 줄은 하나다: {folds:?}") };
+            for (from, to) in [(left, left), (right, right), (left, left + 6), (right, right - 6)] {
+                renderer.begin_selection(from, row);
+                renderer.update_selection(to, row);
+                let finished = renderer.finish_selection(to, row);
+                assert!(matches!(finished, SelectionResult::Click(_, _)), "chat {chat}, {row}: {from}->{to} {finished:?}");
+                assert_eq!(renderer.pick_at(to, row), Some(target.clone()));
+                assert_eq!(renderer.selected_text(), None);
+            }
+
+            let prompt = |text: &str| renderer.previous_lines.iter().position(|line| painted(line).contains(text)).expect("프롬프트 줄") as u16;
+            let (first, second) = (prompt("첫 줄"), prompt("둘째 줄"));
+            renderer.begin_selection(1, first);
+            renderer.update_selection(78, second);
+            assert_eq!(
+                renderer.finish_selection(78, second),
+                SelectionResult::Copy("첫 줄 프롬프트\n둘째 줄 프롬프트".to_owned())
+            );
+        }
+        set_chat_layout(true);
     }
 
+    /// 접기 줄을 누르면 그 줄과 위쪽은 제자리에 있고 아래만 움직인다. 맨 아래에서든 위로
+    /// 올린 상태에서든, 짧은 대화든 긴 대화든 같다.
     #[test]
-    fn expanding_middle_prompt_history_keeps_the_current_view_anchor() {
-        let first_prompt = Block::new(BlockKind::User, "gpt-5.6-sol", "첫 프롬프트");
-        let first_progress = Block::progress_group(vec![Block::new(
-            BlockKind::Assistant,
-            "Codex",
-            "첫 프롬프트의 접힌 응답",
-        )]);
-        let first_progress_id = first_progress.id();
-        let latest_prompt = Block::new(BlockKind::User, "gpt-5.6-sol", "마지막 프롬프트");
+    fn toggling_a_fold_keeps_its_screen_row() {
+        set_chat_layout(false);
+        for older in [0, 1, 8] {
+            for progress_count in [1, 3, 30] {
+                for answer_rows in [1, 6, 40] {
+                    for scroll in [0, 1, 4, 15] {
+                        let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
+                        renderer.fold_progress_groups = true;
+                        renderer.last_width = 80;
+                        let mut history = (0..older)
+                            .map(|index| Block::new(BlockKind::Assistant, "Codex", format!("지난 답변 {index}")))
+                            .collect::<Vec<_>>();
+                        let group = Block::progress_group(
+                            (0..progress_count).map(|index| Block::new(BlockKind::Assistant, "Codex", format!("진행 {index}"))).collect(),
+                        );
+                        let id = group.id();
+                        history.extend([
+                            Block::new(BlockKind::User, "Codex", "프롬프트"),
+                            group,
+                            Block::new(BlockKind::Assistant, "Codex", (0..answer_rows).map(|row| format!("답변 {row}")).collect::<Vec<_>>().join("\n")),
+                        ]);
+                        let frame = |renderer: &mut Renderer, committed: &[Block]| {
+                            simulate_fullscreen_frame(renderer, committed, &[], Some("Completed"), 24, 80)
+                        };
+                        let fold_row = |screen: &[PaintLine]| screen.iter().position(|line| line.text.contains("earlier update"));
+                        frame(&mut renderer, &history);
+                        renderer.scroll(scroll);
+                        let mut screen = frame(&mut renderer, &[]);
+                        let Some(row) = fold_row(&screen) else { continue };
+                        let case = format!("older={older} progress={progress_count} answer={answer_rows} scroll={scroll}");
+                        let above = screen[..row].to_vec();
+                        // 펼친 채 아래로 더 내려가 접으면 아래에 채울 글이 모자란다. 그때도 제자리다.
+                        for down in [0, 0, 0, 2, 0] {
+                            if renderer.scroll(-down) {
+                                screen = frame(&mut renderer, &[]);
+                            }
+                            let Some(row) = fold_row(&screen) else { break };
+                            renderer.toggle_fold(id);
+                            for _ in 0..2 {
+                                screen = frame(&mut renderer, &[]);
+                                assert_eq!(fold_row(&screen), Some(row), "{case} down={down}");
+                            }
+                            if down == 0 && row == above.len() {
+                                assert!(screen[..row] == above[..], "{case}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        set_chat_layout(true);
+    }
+
+    /// 긴 글이 들어 있는 접기 줄 하나를 24행 화면 맨 아래에서 펴고, 두 줄 내린 뒤 접는다.
+    /// 아래를 채울 글이 두 줄 모자란 상태로 끝난다.
+    fn renderer_with_a_fold_gap(rows: usize, width: u16) -> (Renderer, Vec<PaintLine>) {
+        set_chat_layout(false);
         let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
-        renderer.chat_layout = true;
         renderer.fold_progress_groups = true;
-        renderer
-            .history
-            .extend([first_prompt, first_progress, latest_prompt]);
-        renderer.last_width = 80;
-        renderer.rewrap(80);
-        renderer.last_transcript_start = 3;
-        renderer.scroll_back = 2;
-        let collapsed_rows = renderer.wrapped.len();
-
-        assert!(renderer.toggle_tool(first_progress_id));
-
-        let added_rows = renderer.wrapped.len() - collapsed_rows;
-        assert!(added_rows > 0);
-        assert_eq!(renderer.history_view_start_anchor, Some(3));
-        assert_eq!(renderer.scroll_back, 2 + added_rows);
+        renderer.last_width = width;
+        let long = "가나다라 ".repeat(20);
+        let mut history = (0..12).map(|index| Block::new(BlockKind::Assistant, "Codex", format!("{index} {long}"))).collect::<Vec<_>>();
+        let group = Block::progress_group((0..6).map(|index| Block::new(BlockKind::Assistant, "Codex", format!("진행 {index}"))).collect());
+        let id = group.id();
+        history.extend([Block::new(BlockKind::User, "Codex", "프롬프트"), group, Block::new(BlockKind::Assistant, "Codex", "최종 답변")]);
+        simulate_fullscreen_frame(&mut renderer, &history, &[], Some("Completed"), rows, width);
+        assert!(renderer.toggle_fold(id));
+        simulate_fullscreen_frame(&mut renderer, &[], &[], Some("Completed"), rows, width);
+        assert!(renderer.scroll(-2));
+        simulate_fullscreen_frame(&mut renderer, &[], &[], Some("Completed"), rows, width);
+        assert!(renderer.toggle_fold(id));
+        let screen = simulate_fullscreen_frame(&mut renderer, &[], &[], Some("Completed"), rows, width);
+        assert_eq!((renderer.fold_gap(), renderer.scroll_back), (2, 0));
+        (renderer, screen)
     }
 
     #[test]
-    fn expanded_prompt_history_replaces_its_response_count_with_hide() {
-        let prompt = Block::new(BlockKind::User, "gpt-5.6-sol", "보낸 프롬프트");
-        let history_id = 42;
-        let lines = user_prompt_lines_with_history(
-            &prompt,
-            80,
-            Some((history_id, "+4 Response", true)),
-            false,
-        );
+    fn a_fold_gap_scrolls_away_first_and_new_output_fills_it() {
+        let row = |screen: &[PaintLine]| screen.iter().position(|line| line.text == "최종 답변").expect("최종 답변");
+        let frame = |renderer: &mut Renderer, committed: &[Block]| {
+            simulate_fullscreen_frame(renderer, committed, &[], Some("Completed"), 24, 60)
+        };
+        let (mut renderer, screen) = renderer_with_a_fold_gap(24, 60);
+        let held = row(&screen);
+        assert!(renderer.scroll(1));
+        assert_eq!((renderer.fold_gap(), renderer.scroll_back), (1, 0));
+        assert_eq!(row(&frame(&mut renderer, &[])), held + 1);
+        assert!(renderer.scroll(5));
+        assert_eq!((renderer.fold_gap(), renderer.scroll_back), (0, 4));
 
-        assert!(
-            lines
-                .iter()
-                .all(|line| !painted(line).contains("+4 Response"))
-        );
-        let collapse = lines
-            .iter()
-            .find(|line| painted(line).contains("Hide"))
-            .expect("expanded History has a Hide action");
-        assert!(painted(collapse).ends_with("Hide  "));
-        assert_eq!(collapse.tail[0].tone, Tone::History);
-        assert!(lines.iter().all(|line| {
-            line.pick
-                .as_ref()
-                .is_some_and(|regions| regions.columns_of(&Pick::History(history_id)).is_some())
-                || line == &PaintLine::blank()
-        }));
-        assert!(lines.last() == Some(&PaintLine::blank()));
+        let (mut renderer, _) = renderer_with_a_fold_gap(24, 60);
+        assert!(renderer.scroll_to_bottom());
+        assert_eq!(row(&frame(&mut renderer, &[])), held + 2);
+        assert!(!renderer.scroll_to_bottom());
+
+        let (mut renderer, _) = renderer_with_a_fold_gap(24, 60);
+        assert_eq!(row(&frame(&mut renderer, &[Block::new(BlockKind::Assistant, "Codex", "다음 답변")])), held);
+        assert_eq!(renderer.fold_gap(), 0);
+        let screen = frame(&mut renderer, &[Block::new(BlockKind::Assistant, "Codex", "그다음 답변")]);
+        assert_eq!(row(&screen), held - 2, "빈 줄이 차면 다시 새 글을 따라간다");
+        assert_eq!(renderer.scroll_back, 0);
+
+        // 빈 줄보다 긴 글이 한 번에 와도 첫 화면부터 맨 아래 배치다.
+        let (mut renderer, _) = renderer_with_a_fold_gap(24, 60);
+        let first = frame(&mut renderer, &[Block::new(BlockKind::Assistant, "Codex", "하나\n둘\n셋\n넷\n다섯")]);
+        assert!(first == frame(&mut renderer, &[]));
+
+        // 빈 줄을 메우는 휠도 드래그 중인 선택을 지키고, 아닐 때만 지운다.
+        let (mut renderer, _) = renderer_with_a_fold_gap(24, 60);
+        renderer.previous_lines = renderer.fullscreen_display_lines[renderer.last_transcript_start..].to_vec();
+        assert!(renderer.begin_selection(2, 0) && renderer.update_selection(6, 2));
+        assert!(renderer.scroll(1) && renderer.selection.is_dragging());
+    }
+
+    /// 사이드 패널이나 계획을 여닫아 폭과 높이가 바뀌어도 접기가 남긴 빈 줄은 늘지 않는다.
+    #[test]
+    fn a_fold_gap_never_grows_with_the_view() {
+        for (rows, width) in [(24, 140), (24, 40), (40, 60), (12, 60)] {
+            let (mut renderer, _) = renderer_with_a_fold_gap(24, 60);
+            for _ in 0..2 {
+                let screen = simulate_fullscreen_frame(&mut renderer, &[], &[], Some("Completed"), rows, width);
+                assert!(renderer.fold_gap() <= 2, "{rows}x{width}: {}", renderer.fold_gap());
+                let answer = screen.iter().position(|line| line.text == "최종 답변").unwrap_or_else(|| panic!("{rows}x{width}"));
+                let completed = screen.iter().position(|line| painted(line).contains("Completed")).unwrap();
+                assert!(completed - answer <= 4, "{rows}x{width}: 답변 {answer}, 완료 {completed}");
+            }
+        }
+    }
+
+    /// 위로 올려 읽는 동안 미뤄 둔 접기가, 다른 접기 줄을 접어 맨 아래에 닿을 때 함께 접힌다.
+    #[test]
+    fn a_deferred_fold_does_not_move_the_line_just_clicked() {
+        set_chat_layout(false);
+        let answer = |text: String| Block::new(BlockKind::Assistant, "Codex", text);
+        let notes = |name: &str, count: usize| (0..count).map(|index| answer(format!("{name} {index}"))).collect::<Vec<_>>();
+        let frame = |renderer: &mut Renderer, committed: &[Block]| {
+            simulate_fullscreen_frame(renderer, committed, &[], Some("Completed"), 24, 80)
+        };
+        let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
+        renderer.fold_progress_groups = true;
+        renderer.last_width = 80;
+        let old = Block::progress_group(notes("옛 진행", 8));
+        let old_id = old.id();
+        let late = notes("새 진행", 4);
+        let mut history = notes("지난 답변", 12);
+        history.extend([Block::new(BlockKind::User, "Codex", "첫 질문"), old, answer("첫 답변".into()), Block::new(BlockKind::User, "Codex", "둘째 질문")]);
+        history.extend(late.iter().cloned());
+        frame(&mut renderer, &history);
+        let row = |screen: &[PaintLine]| fold_line_row(screen, old_id);
+        renderer.scroll(3);
+        frame(&mut renderer, &[]);
+        assert!(renderer.toggle_fold(old_id));
+        frame(&mut renderer, &[]);
+        let screen = frame(&mut renderer, &[Block::progress_group(late), answer("둘째 답변".into())]);
+        assert_eq!(renderer.deferred_folds.len(), 1);
+        let held = row(&screen).expect("누를 접기 줄");
+        assert!(renderer.toggle_fold(old_id));
+        for _ in 0..3 {
+            assert_eq!(row(&frame(&mut renderer, &[])), Some(held));
+        }
+        set_chat_layout(true);
+    }
+
+    #[test]
+    fn a_fold_in_a_split_pane_keeps_its_row_and_leaves_the_main_view_alone() {
+        set_chat_layout(false);
+        let group = Block::progress_group((0..9).map(|index| Block::new(BlockKind::Assistant, "Codex", format!("진행 {index}"))).collect());
+        let id = group.id();
+        let mut history = (0..9).map(|index| Block::new(BlockKind::Assistant, "Codex", format!("지난 답변 {index}"))).collect::<Vec<_>>();
+        history.extend([Block::new(BlockKind::User, "Codex", "프롬프트"), group, Block::new(BlockKind::Assistant, "Codex", "최종 답변")]);
+        for in_btw in [false, true] {
+            let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
+            renderer.split_active = true;
+            if in_btw { renderer.split_history = history.clone(); } else { renderer.history = history.clone(); }
+            let view_rows = 10;
+            let start = |renderer: &mut Renderer| {
+                let lines = split_history_lines(&history, 80, &renderer.expanded_tools, ShellDisplayMode::Hide, DiffDisplayMode::Hide, true);
+                let (back, max) = if in_btw {
+                    (&mut renderer.split_btw_scroll_back, &mut renderer.split_btw_max_scroll)
+                } else {
+                    (&mut renderer.split_main_scroll_back, &mut renderer.split_main_max_scroll)
+                };
+                *back = split_scroll_back(*back, *max, lines.len() - view_rows);
+                *max = lines.len() - view_rows;
+                *max - *back
+            };
+            let before = start(&mut renderer);
+            for _ in 0..3 {
+                assert!(renderer.toggle_fold(id));
+                assert_eq!(start(&mut renderer), before);
+            }
+            assert!(renderer.fold_anchor.is_none() && renderer.scroll_back == 0);
+        }
+        set_chat_layout(true);
+    }
+
+    /// 백그라운드 작업이 끝나 프롬프트 없이 이어진 턴은 앞 질문의 시간을 가져가지 않는다.
+    #[test]
+    fn a_follow_up_turn_does_not_borrow_the_prompts_time() {
+        let answer = |text: &str| Block::new(BlockKind::Assistant, "Claude", text);
+        let group = || Block::progress_group(vec![answer("진행")]);
+        for (first_group, prompt_time, worked) in [(true, 0, 1), (false, 1, 0)] {
+            let mut prompt = Block::new(BlockKind::User, "Claude", "프롬프트");
+            prompt.set_response_duration(Duration::from_secs(112));
+            let mut history = vec![prompt];
+            if first_group { history.push(group()); }
+            history.extend([answer("결과를 기다립니다."), group(), answer("최종 답변")]);
+            let split = split_history_lines(&history, 80, &HashSet::new(), ShellDisplayMode::Hide, DiffDisplayMode::Hide, true);
+            let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
+            renderer.fold_progress_groups = true;
+            // 인라인 다시 그리기는 기록을 꺼내 둔 채 줄을 만든다.
+            let moved = history.iter().flat_map(|block| renderer.history_block_lines_in(&history, block, 80)).collect::<Vec<_>>();
+            renderer.history = history;
+            renderer.rewrap(80);
+            for lines in [&renderer.wrapped, &split, &moved] {
+                let rows = lines.iter().map(painted).collect::<Vec<_>>();
+                let count = |text: &str| rows.iter().filter(|row| row.contains(text)).count();
+                assert_eq!(count("▸ Worked for 1m 52s"), worked, "{rows:?}");
+                assert_eq!(count("▸ 1 earlier update"), 1, "{rows:?}");
+                assert_eq!(count("1m 52s"), prompt_time + worked, "{rows:?}");
+            }
+        }
+    }
+
+    /// 위로 올려 읽는 동안 끝난 진행 글은 맨 아래로 돌아올 때까지 펼쳐 둔다.
+    #[test]
+    fn finished_progress_stays_open_until_the_reader_returns_to_the_bottom() {
+        set_chat_layout(false);
+        let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
+        renderer.fold_progress_groups = true;
+        let progress = (0..20).map(|index| Block::new(BlockKind::Assistant, "Claude", format!("진행 {index}"))).collect::<Vec<_>>();
+        let mut history = vec![Block::new(BlockKind::User, "Claude", "프롬프트")];
+        history.extend(progress.iter().cloned());
+        history.push(Block::new(BlockKind::Assistant, "Claude", "스트리밍 중인 최종 답변"));
+        let frame = |renderer: &mut Renderer, committed: &[Block]| {
+            simulate_fullscreen_frame(renderer, committed, &[], Some("Completed"), 24, 80)
+        };
+        frame(&mut renderer, &history);
+        renderer.scroll(12);
+        let reading = |screen: &[PaintLine]| screen.iter().position(|line| line.text == "진행 12");
+        let before = reading(&frame(&mut renderer, &[]));
+        assert!(before.is_some());
+
+        let group = Block::progress_group(progress);
+        for committed in [vec![group], vec![]] {
+            assert_eq!(reading(&frame(&mut renderer, &committed)), before);
+        }
+        renderer.scroll_to_bottom();
+        let screen = frame(&mut renderer, &[]);
+        assert_eq!(reading(&screen), None);
+        assert!(screen.iter().any(|line| line.text == "20 earlier updates"));
+        set_chat_layout(true);
+    }
+
+    #[test]
+    fn a_fold_line_takes_over_the_elapsed_time_of_its_prompt() {
+        for resumed in [false, true] {
+            for (fold, vibe) in [(true, "Super Vibe"), (false, "All")] {
+                let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
+                renderer.fold_progress_groups = fold;
+                renderer.wrapped_width = 80;
+                let mut prompt = Block::new(BlockKind::User, "Claude", "프롬프트");
+                let progress = Block::new(BlockKind::Assistant, "Claude", "진행");
+                let answer = Block::new(BlockKind::Assistant, "Claude", "답변");
+                let mut quick = Block::new(BlockKind::User, "Claude", "짧은 질문");
+                quick.set_response_duration(Duration::from_secs(7));
+                if !resumed {
+                    renderer.commit_fullscreen_blocks(&[prompt.clone(), progress.clone(), answer.clone()], 80, 20);
+                }
+                prompt.set_response_duration(Duration::from_secs(112));
+                let group = Block::progress_group(vec![progress]);
+                let id = group.id();
+                for block in if resumed { vec![prompt, group, answer, quick] } else { vec![prompt, group, quick] } {
+                    renderer.commit_fullscreen_blocks(&[block], 80, 20);
+                }
+                let rows = renderer.wrapped.iter().map(painted).collect::<Vec<_>>();
+                assert_eq!(rows.iter().filter(|row| row.contains("1m 52s")).count(), 1, "{vibe} {rows:?}");
+                assert_eq!(rows.iter().any(|row| row == "▸ Worked for 1m 52s"), fold, "{vibe} {rows:?}");
+                assert!(rows.iter().any(|row| row.starts_with("▌") && row.contains("7s")) || chat_layout(), "{rows:?}");
+                if fold {
+                    let line = renderer.wrapped.iter().find(|line| painted(line).starts_with("▸")).unwrap();
+                    assert_eq!(line.pick.as_ref().and_then(|picks| picks.columns_of(&Pick::History(id))), Some(0..19));
+                }
+            }
+        }
     }
 
     #[test]
@@ -33905,7 +33477,7 @@ mod tests {
             .map(painted)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(!ordinary.contains(HISTORY_TITLE));
+        assert!(!ordinary.contains("earlier update"));
         assert!(ordinary.contains("첫 진행 메시지"));
         assert!(ordinary.contains("두 번째 진행 메시지"));
 
@@ -33917,8 +33489,39 @@ mod tests {
             .map(painted)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(super_vibe.contains("+2 Response"));
+        assert!(super_vibe.contains("▸ 2 earlier updates"));
         assert!(!super_vibe.contains("첫 진행 메시지"));
+    }
+
+    #[test]
+    fn expanded_progress_spacing_matches_the_unfolded_transcript() {
+        for chat in [false, true] {
+            set_chat_layout(chat);
+            for provider in ["Claude", "OpenCode"] {
+                // 문단이 닫힌 메시지는 본문이 `\n\n`으로 끝난다.
+                let group = Block::progress_group(vec![
+                    Block::new(BlockKind::Assistant, provider, "첫 진행"),
+                    Block::new(BlockKind::Assistant, provider, "둘째 진행\n\n"),
+                    Block::new(BlockKind::Assistant, provider, "셋째 진행\n\n"),
+                    Block::new(BlockKind::Assistant, provider, "넷째 진행"),
+                ]);
+                let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
+                renderer.chat_layout = chat;
+                let mut unfolded = renderer.history_block_lines(&group, 80);
+                unfolded.pop();
+                renderer.fold_progress_groups = true;
+                let expanded = progress_group_body_lines(&group, 80);
+                let body = |line: &PaintLine| painted(line).chars().skip(2).collect::<String>();
+                assert_eq!(
+                    expanded.iter().map(body).collect::<Vec<_>>(),
+                    unfolded.iter().map(body).collect::<Vec<_>>(),
+                    "{provider}, chat {chat}"
+                );
+                assert_eq!(expanded.iter().all(|line| line.prefix == FOLD_RAIL_PREFIX), !chat);
+                assert!(!expanded.windows(2).any(|rows| rows.iter().all(|line| body(line).trim().is_empty())));
+            }
+        }
+        set_chat_layout(true);
     }
 
     #[test]

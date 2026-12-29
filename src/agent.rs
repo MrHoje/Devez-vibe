@@ -499,6 +499,7 @@ mod tests {
             "Never add it to a shorter answer, even if one of those seems to apply, when nothing remains but routine",
             // Claude Code 자동 모드는 승인 질문을 별도 문단으로 끝내게 한다. 이 말이 없으면 결론 줄이 빠진다.
             "that line is the question's own paragraph: put the question at its end",
+            "with nothing in the text bold",
             "find every place the change must reach",
         ] {
             assert!(builder.contains(requirement), "missing Builder rule: {requirement}");

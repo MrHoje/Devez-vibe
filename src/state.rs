@@ -57,7 +57,6 @@ const PLAN_SHIMMER_DURATION: Duration = SHIMMER_PERIOD.saturating_mul(5);
 /// holds still: an open picker must not repaint forever or wipe a selection.
 const ULTRACODE_SHIMMER_PERIOD: Duration = SHIMMER_PERIOD.saturating_mul(2);
 const ULTRACODE_SHIMMER_DURATION: Duration = ULTRACODE_SHIMMER_PERIOD.saturating_mul(3);
-const RESPONSE_COLLAPSE_DURATION: Duration = Duration::from_millis(120);
 
 /// One-off notices (copy, reroute, …) sit in the status line this long.
 const NOTICE_TTL: Duration = Duration::from_millis(1_400);
@@ -4055,12 +4054,6 @@ pub struct TickResult {
     pub spinner_only: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ResponseCollapseTransition {
-    group_id: u64,
-    started_at: Instant,
-}
-
 /// One subagent the provider is currently running for this session. The bridge
 /// reports elapsed time per update, but the row ticks between updates, so the
 /// start instant is kept locally and reused while the same id stays running.
@@ -4345,7 +4338,6 @@ pub struct AppState {
     /// once and trigger a transcript rebuild.
     discarded_prompt_ids: Vec<u64>,
     response_grouped: bool,
-    response_collapse: Option<ResponseCollapseTransition>,
     /// App-server lifecycle notifications can be replayed. An item id belongs
     /// to one logical operation, so only its first completion may reach history.
     completed_item_ids: HashSet<String>,
@@ -4753,7 +4745,6 @@ impl AppState {
             turn_response_boundaries: Vec::new(),
             discarded_prompt_ids: Vec::new(),
             response_grouped: false,
-            response_collapse: None,
             completed_item_ids: HashSet::new(),
             seen_operation_signatures: HashSet::new(),
             pending: None,
@@ -7737,7 +7728,6 @@ impl AppState {
         self.turn_prompt_started_at.clear();
         self.turn_response_boundaries.clear();
         self.response_grouped = false;
-        self.response_collapse = None;
     }
 
     /// Whether assistant text is still streaming in: the answer it belongs to
@@ -7867,44 +7857,8 @@ impl AppState {
             return;
         }
         let groups = progress_groups_for_prompts(progress, &self.turn_response_boundaries);
-        let Some(last_group) = groups.last() else {
-            return;
-        };
-        self.response_collapse = (self.vibe_mode == VibeMode::SuperVibe
-            && self.response_display_mode == ResponseDisplayMode::Completed)
-            .then(|| ResponseCollapseTransition {
-                group_id: last_group.id(),
-                started_at: Instant::now(),
-            });
         self.response_grouped = true;
         self.committed.extend(groups);
-    }
-
-    fn collapse_progress_before_next_answer(&mut self) {
-        if self.peer_response_mode.is_some()
-            || self.vibe_mode != VibeMode::SuperVibe
-            || self.response_display_mode != ResponseDisplayMode::Completed
-        {
-            return;
-        }
-        let progress = self
-            .turn_response_blocks
-            .iter()
-            .filter(|block| {
-                is_context_compaction(block)
-                    || (matches!(block.kind, BlockKind::Assistant) && !block.body.trim().is_empty())
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        if progress.is_empty() {
-            return;
-        }
-
-        self.response_grouped = true;
-        self.committed.extend(progress_groups_for_prompts(
-            progress,
-            &self.turn_response_boundaries,
-        ));
     }
 
     /// Returns an interrupt the user requested while `turn/start` was still
@@ -8571,7 +8525,6 @@ impl AppState {
         self.activity_notice = None;
         self.quit_armed_at = None;
         self.plan_summary = None;
-        self.response_collapse = None;
         self.turn_response_blocks.clear();
         self.response_grouped = false;
         self.subagents.clear();
@@ -8919,7 +8872,6 @@ impl AppState {
             auto_collapse_plan_for_large_questions: crate::claude::is_claude_model(
                 self.selected_model_name(),
             ),
-            response_collapse: self.response_collapse_view(),
             fold_progress_groups: self.vibe_mode == VibeMode::SuperVibe
                 && self.response_display_mode == ResponseDisplayMode::Completed,
             plan_active: self.plan_is_active(),
@@ -9224,11 +9176,6 @@ impl AppState {
             self.plan_shimmer_started_at = None;
             full_redraw = true;
         }
-        let response_collapse_active = self.response_collapse_view().is_some();
-        if self.response_collapse.is_some() && !response_collapse_active {
-            self.response_collapse = None;
-            full_redraw = true;
-        }
         // The ultracode badge shimmers inside the picker, which only a full frame
         // paints; one more frame after the sweep ends leaves it still.
         let ultracode_shimmer = self.ultracode_shimmer_phase().is_some()
@@ -9305,7 +9252,6 @@ impl AppState {
             && (animating
                 || subagent_elapsed_changed
                 || plan_shimmer_active
-                || response_collapse_active
                 || ultracode_shimmer
                 || ultracode_shimmer_ended
                 || full_redraw);
@@ -9313,7 +9259,6 @@ impl AppState {
             redraw,
             animation_only: !inline_answer_active
                 && (animating || plan_shimmer_active)
-                && !response_collapse_active
                 && !ultracode_shimmer
                 && !ultracode_shimmer_ended
                 && !subagent_elapsed_changed
@@ -11574,13 +11519,12 @@ impl AppState {
     }
 
     /// Whether the reveal pass has anything to do: text or held notices waiting,
-    /// a fade tail still settling, or a response fold still animating. The main
+    /// or a fade tail still settling. The main
     /// loop runs the 4ms reveal clock only while this holds, so an idle prompt
     /// is not woken 250 times a second for passes that change nothing.
     pub fn stream_tick_needed(&self) -> bool {
         self.stream_events_pending()
             || self.stream_fade_tail > 0.0
-            || self.response_collapse_animating()
     }
 
     fn hold_notification(&mut self, method: &str, params: &Value) {
@@ -17076,34 +17020,6 @@ impl AppState {
             .then(|| elapsed.as_secs_f32() / PLAN_SHIMMER_DURATION.as_secs_f32())
     }
 
-    fn response_collapse_view(&self) -> Option<(u64, f32)> {
-        if self.vibe_mode != VibeMode::SuperVibe
-            || self.response_display_mode != ResponseDisplayMode::Completed
-        {
-            return None;
-        }
-        let transition = self.response_collapse?;
-        let progress = transition.started_at.elapsed().as_secs_f32()
-            / RESPONSE_COLLAPSE_DURATION.as_secs_f32();
-        if progress >= 1.0 {
-            return None;
-        }
-        let progress = progress.clamp(0.0, 1.0);
-        let eased = progress * progress * (3.0 - 2.0 * progress);
-        Some((transition.group_id, 1.0 - eased))
-    }
-
-    pub fn response_collapse_animating(&self) -> bool {
-        self.response_collapse_view().is_some()
-    }
-
-    /// A split pane already presents the parent's completed response in its
-    /// collapsed form. Returning to the main surface must not replay the
-    /// background transition against a different viewport geometry.
-    pub fn settle_response_collapse(&mut self) {
-        self.response_collapse = None;
-    }
-
     pub fn set_phone_view(&mut self, phone: bool) {
         self.phone_view = phone;
     }
@@ -17403,9 +17319,6 @@ impl AppState {
 
     fn set_response_display_mode(&mut self, mode: ResponseDisplayMode) {
         self.response_display_mode = mode;
-        if mode == ResponseDisplayMode::All {
-            self.response_collapse = None;
-        }
     }
 
     pub fn is_viewing_subagent(&self) -> bool {
@@ -19259,15 +19172,6 @@ impl AppState {
         {
             self.count_vibe_tool(&block.title, 0, true);
         }
-        if matches!(block.kind, BlockKind::Assistant) {
-            // A provider can label the streaming item's phase late or not at all.
-            // Treat every new assistant item as the next visible response boundary:
-            // the first item has nothing to fold, and each later item replaces the
-            // same prompt-hosted group with everything completed before it. This
-            // makes the item's first streamed row its settled row even when a final
-            // answer was announced as commentary at item start.
-            self.collapse_progress_before_next_answer();
-        }
         if matches!(block.kind, BlockKind::Assistant) && !block.body.is_empty() {
             self.turn_response_started = true;
         }
@@ -19436,9 +19340,7 @@ impl AppState {
         };
         if matches!(kind, BlockKind::Assistant) && !self.active.contains_key(item_id) {
             // OpenCode can begin an assistant item with its first delta instead
-            // of a separate item/started notification. Settle earlier responses
-            // at that same boundary so every provider reaches the common layout.
-            self.collapse_progress_before_next_answer();
+            // of a separate item/started notification.
             self.settle_web_search_run();
         }
         if matches!(kind, BlockKind::Assistant) && !delta.is_empty() {
@@ -24761,7 +24663,6 @@ mod tests {
 
         state.set_response_display_mode(ResponseDisplayMode::All);
         assert!(!state.view().fold_progress_groups);
-        assert!(state.response_collapse_view().is_none());
     }
 
     /// A BTW pane borrows the bottom of the split, so its plan runs silently:
@@ -27093,7 +26994,7 @@ mod tests {
             .iter()
             .map(|block| block.title.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(titles[0], "+1 Response");
+        assert_eq!(titles[0], "1 earlier update");
         assert_eq!(titles[1], "Shell · 1 command · completed · 1.6s");
         assert_eq!(titles[3], "Codex");
         assert!(matches!(state.committed[0].kind, BlockKind::ProgressGroup));
@@ -29301,7 +29202,7 @@ mod tests {
             .map(|block| block.title.as_str())
             .collect::<Vec<_>>();
         assert_eq!(titles.len(), 3);
-        assert_eq!(titles[0], "+1 Response");
+        assert_eq!(titles[0], "1 earlier update");
         assert_eq!(state.committed[0].children().len(), 1);
         assert_eq!(titles[1], "Update(0 files)");
         assert_eq!(titles[2], "Codex");
@@ -34278,335 +34179,73 @@ mod tests {
             .expect("progress group");
 
         assert_eq!(group.children().len(), 2);
-        assert_eq!(group.title, "+2 Response");
-        assert!(state.response_collapse_view().is_some());
+        assert_eq!(group.title, "2 earlier updates");
     }
 
+    /// 진행 글은 턴이 끝날 때까지 모두 보이고, 끝나면 최종 답변만 남기고 한 번에 접힌다.
+    /// Claude와 OpenCode는 단계를 알려 주지 않아 마지막 메시지를 최종 답변으로 본다.
     #[test]
-    fn returning_from_btw_settles_a_background_response_collapse() {
-        let mut state = test_state();
-        while state.vibe_mode() != VibeMode::SuperVibe {
-            state.cycle_vibe_mode();
-        }
-        state.set_response_display_mode(ResponseDisplayMode::Completed);
-        state.set_turn_started("turn-1".to_owned());
-        for (id, phase, text) in [
-            ("progress", "commentary", "진행 상황을 확인했습니다."),
-            ("final", "final_answer", "최종 답변입니다."),
+    fn completed_mode_folds_progress_only_when_the_turn_ends() {
+        for (provider, phases) in [
+            ("Codex", [Some("commentary"), Some("commentary"), Some("final_answer")]),
+            ("Claude", [None; 3]),
+            ("OpenCode", [None; 3]),
         ] {
-            state.handle_notification(
-                "item/completed",
-                &json!({
-                    "item": { "id": id, "type": "agentMessage", "phase": phase, "text": text }
-                }),
-            );
-            state.drain_committed();
+            let mut state = test_state();
+            while state.vibe_mode() != VibeMode::SuperVibe {
+                state.cycle_vibe_mode();
+            }
+            state.set_response_display_mode(ResponseDisplayMode::Completed);
+            assert!(matches!(
+                state.submit_text("첫 요청".to_owned(), "첫 요청".to_owned()),
+                Action::Submit(_)
+            ));
+            state.set_turn_started("turn-1".to_owned());
+            state.complete_item(&json!({ "id": "compact-1", "type": "contextCompaction" }));
+            for (index, phase) in phases.into_iter().enumerate() {
+                let id = format!("message-{index}");
+                let mut item = json!({ "id": id, "type": "agentMessage", "provider": provider, "text": "" });
+                if let Some(phase) = phase {
+                    item["phase"] = json!(phase);
+                }
+                // OpenCode는 시작 알림 없이 첫 글 조각으로 메시지를 연다.
+                if provider != "OpenCode" {
+                    state.handle_notification("item/started", &json!({ "item": item }));
+                }
+                state.handle_notification(
+                    "item/agentMessage/delta",
+                    &json!({ "itemId": id, "provider": provider, "delta": "글" }),
+                );
+                item["text"] = json!(format!("글 {index}"));
+                state.handle_notification("item/completed", &json!({ "item": item }));
+                assert!(
+                    state.drain_committed().iter().all(|block| !matches!(block.kind, BlockKind::ProgressGroup)),
+                    "{provider} {index}"
+                );
+            }
+
+            for expected in [1, 0] {
+                state.handle_notification("turn/completed", &json!({ "turn": { "status": "completed" } }));
+                // 최종 답변의 남은 글자가 다 나온 뒤에 접힌다.
+                let mut blocks = Vec::new();
+                while state.stream_tick_needed() {
+                    blocks.extend(state.drain_committed());
+                    state.drain_stream_text(Duration::from_millis(40));
+                }
+                blocks.extend(state.drain_committed());
+                let groups = blocks
+                    .into_iter()
+                    .filter(|block| matches!(block.kind, BlockKind::ProgressGroup))
+                    .collect::<Vec<_>>();
+                assert_eq!(groups.len(), expected, "{provider}");
+                if let [group] = &groups[..] {
+                    assert_eq!(group.title, "3 earlier updates");
+                    assert_eq!(group.children()[0].title, "Context compacted");
+                    assert_eq!(group.children()[1].body, "글 0");
+                    assert_eq!(group.children()[2].body, "글 1");
+                }
+            }
         }
-        state.handle_notification(
-            "turn/completed",
-            &json!({ "turn": { "status": "completed" } }),
-        );
-        assert!(state.response_collapse_view().is_some());
-
-        state.settle_response_collapse();
-
-        assert!(state.response_collapse_view().is_none());
-        assert!(!state.response_collapse_animating());
-    }
-
-    #[test]
-    fn completed_mode_folds_progress_before_final_answer_streaming_starts() {
-        let mut state = test_state();
-        while state.vibe_mode() != VibeMode::SuperVibe {
-            state.cycle_vibe_mode();
-        }
-        state.set_response_display_mode(ResponseDisplayMode::Completed);
-        assert!(matches!(
-            state.submit_text("첫 요청".to_owned(), "첫 요청".to_owned()),
-            Action::Submit(_)
-        ));
-        state.drain_committed();
-        state.set_turn_started("turn-1".to_owned());
-        state.complete_item(&json!({
-            "id": "compact-1",
-            "type": "contextCompaction"
-        }));
-        state.drain_committed();
-        state.handle_notification(
-            "item/completed",
-            &json!({
-                "item": {
-                    "id": "progress-1",
-                    "type": "agentMessage",
-                    "phase": "commentary",
-                    "text": "진행 메시지"
-                }
-            }),
-        );
-        state.drain_committed();
-
-        state.handle_notification(
-            "item/started",
-            &json!({
-                "item": {
-                    "id": "final",
-                    "type": "agentMessage",
-                    "phase": "final_answer",
-                    "text": ""
-                }
-            }),
-        );
-        let blocks = state.drain_committed();
-        let group = blocks
-            .iter()
-            .find(|block| matches!(block.kind, BlockKind::ProgressGroup))
-            .expect("progress group before final stream");
-
-        assert_eq!(group.title, "+2 Response");
-        assert_eq!(group.children()[0].title, "Context compacted");
-        assert_eq!(group.children()[1].body, "진행 메시지");
-        assert!(state.response_collapse_view().is_none());
-        assert!(state.response_grouped);
-
-        state.handle_notification(
-            "item/completed",
-            &json!({
-                "item": {
-                    "id": "final",
-                    "type": "agentMessage",
-                    "phase": "final_answer",
-                    "text": "최종 답변"
-                }
-            }),
-        );
-        state.drain_committed();
-        state.handle_notification(
-            "turn/completed",
-            &json!({ "turn": { "status": "completed" } }),
-        );
-        assert!(
-            state
-                .drain_committed()
-                .iter()
-                .all(|block| !matches!(block.kind, BlockKind::ProgressGroup))
-        );
-    }
-
-    #[test]
-    fn completed_mode_folds_before_a_final_stream_mislabeled_as_commentary() {
-        let mut state = test_state();
-        while state.vibe_mode() != VibeMode::SuperVibe {
-            state.cycle_vibe_mode();
-        }
-        state.set_response_display_mode(ResponseDisplayMode::Completed);
-        assert!(matches!(
-            state.submit_text("짧은 요청".to_owned(), "짧은 요청".to_owned()),
-            Action::Submit(_)
-        ));
-        state.drain_committed();
-        state.set_turn_started("turn-1".to_owned());
-
-        state.handle_notification(
-            "item/completed",
-            &json!({
-                "item": {
-                    "id": "progress",
-                    "type": "agentMessage",
-                    "phase": "commentary",
-                    "text": "진행 메시지"
-                }
-            }),
-        );
-        state.drain_committed();
-
-        state.handle_notification(
-            "item/started",
-            &json!({
-                "item": {
-                    "id": "final",
-                    "type": "agentMessage",
-                    "phase": "commentary",
-                    "text": ""
-                }
-            }),
-        );
-        let group = state
-            .drain_committed()
-            .into_iter()
-            .find(|block| matches!(block.kind, BlockKind::ProgressGroup))
-            .expect("progress is folded before the mislabeled final stream");
-        assert_eq!(group.children().len(), 1);
-
-        state.handle_notification(
-            "item/completed",
-            &json!({
-                "item": {
-                    "id": "final",
-                    "type": "agentMessage",
-                    "phase": "final_answer",
-                    "text": "최종 답변"
-                }
-            }),
-        );
-        state.drain_committed();
-        state.handle_notification(
-            "turn/completed",
-            &json!({ "turn": { "status": "completed" } }),
-        );
-
-        assert!(
-            state
-                .drain_committed()
-                .iter()
-                .all(|block| !matches!(block.kind, BlockKind::ProgressGroup))
-        );
-        assert!(state.response_collapse_view().is_none());
-    }
-
-    #[test]
-    fn completed_mode_refolds_unphased_progress_before_each_new_response() {
-        let mut state = test_state();
-        while state.vibe_mode() != VibeMode::SuperVibe {
-            state.cycle_vibe_mode();
-        }
-        state.set_response_display_mode(ResponseDisplayMode::Completed);
-        assert!(matches!(
-            state.submit_text("짧은 요청".to_owned(), "짧은 요청".to_owned()),
-            Action::Submit(_)
-        ));
-        state.drain_committed();
-        state.set_turn_started("turn-1".to_owned());
-
-        state.handle_notification(
-            "item/completed",
-            &json!({
-                "item": {
-                    "id": "claude-progress-1",
-                    "type": "agentMessage",
-                    "provider": "Claude",
-                    "text": "첫 진행 메시지"
-                }
-            }),
-        );
-        state.drain_committed();
-
-        state.handle_notification(
-            "item/started",
-            &json!({
-                "item": {
-                    "id": "claude-progress-2",
-                    "type": "agentMessage",
-                    "provider": "Claude",
-                    "text": ""
-                }
-            }),
-        );
-        let first_group = state
-            .drain_committed()
-            .into_iter()
-            .find(|block| matches!(block.kind, BlockKind::ProgressGroup))
-            .expect("first Claude progress is folded before the next stream");
-        assert_eq!(first_group.children().len(), 1);
-
-        state.handle_notification(
-            "item/completed",
-            &json!({
-                "item": {
-                    "id": "claude-progress-2",
-                    "type": "agentMessage",
-                    "provider": "Claude",
-                    "text": "두 번째 진행 메시지"
-                }
-            }),
-        );
-        state.drain_committed();
-        state.handle_notification(
-            "item/started",
-            &json!({
-                "item": {
-                    "id": "claude-final",
-                    "type": "agentMessage",
-                    "provider": "Claude",
-                    "text": ""
-                }
-            }),
-        );
-        let updated_group = state
-            .drain_committed()
-            .into_iter()
-            .find(|block| matches!(block.kind, BlockKind::ProgressGroup))
-            .expect("all earlier Claude progress is folded before the final stream");
-
-        assert_eq!(updated_group.id(), first_group.id());
-        assert_eq!(updated_group.children().len(), 2);
-        assert_eq!(updated_group.children()[1].body, "두 번째 진행 메시지");
-        assert!(state.response_grouped);
-        assert!(state.response_collapse_view().is_none());
-
-        state.handle_notification(
-            "item/completed",
-            &json!({
-                "item": {
-                    "id": "claude-final",
-                    "type": "agentMessage",
-                    "provider": "Claude",
-                    "text": "최종 답변"
-                }
-            }),
-        );
-        let completed = state.drain_committed();
-        assert!(completed.iter().any(|block| block.body == "최종 답변"));
-        state.handle_notification(
-            "turn/completed",
-            &json!({ "turn": { "status": "completed" } }),
-        );
-        assert!(
-            state
-                .drain_committed()
-                .iter()
-                .all(|block| !matches!(block.kind, BlockKind::ProgressGroup))
-        );
-        assert!(state.response_collapse_view().is_none());
-    }
-
-    #[test]
-    fn completed_mode_folds_progress_before_a_delta_only_response() {
-        let mut state = test_state();
-        while state.vibe_mode() != VibeMode::SuperVibe {
-            state.cycle_vibe_mode();
-        }
-        state.set_response_display_mode(ResponseDisplayMode::Completed);
-        state.set_turn_started("turn-1".to_owned());
-        state.handle_notification(
-            "item/completed",
-            &json!({
-                "item": {
-                    "id": "progress",
-                    "type": "agentMessage",
-                    "provider": "OpenCode",
-                    "text": "진행 메시지"
-                }
-            }),
-        );
-        state.drain_committed();
-
-        state.handle_notification(
-            "item/agentMessage/delta",
-            &json!({
-                "itemId": "delta-only-answer",
-                "provider": "OpenCode",
-                "delta": "최종 답변"
-            }),
-        );
-        let group = state
-            .drain_committed()
-            .into_iter()
-            .find(|block| matches!(block.kind, BlockKind::ProgressGroup))
-            .expect("progress is folded before the first answer delta");
-
-        assert_eq!(group.children().len(), 1);
-        assert_eq!(group.children()[0].body, "진행 메시지");
-        assert!(state.active.contains_key("delta-only-answer"));
     }
 
     #[test]
@@ -34699,9 +34338,9 @@ mod tests {
         // No answer was in flight when the steer landed, so the card slots in
         // at once and everything completed after it belongs to the new prompt.
         assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].title, "+1 Response");
+        assert_eq!(groups[0].title, "1 earlier update");
         assert_eq!(groups[0].children()[0].body, "첫 요청 진행 기록");
-        assert_eq!(groups[1].title, "+2 Response");
+        assert_eq!(groups[1].title, "2 earlier updates");
         assert_eq!(groups[1].children()[0].body, "추가 요청 확인");
         assert_eq!(groups[1].children()[1].body, "추가 요청 수정");
     }
@@ -34998,7 +34637,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_mode_keeps_question_answer_between_incremental_response_groups() {
+    fn completed_mode_keeps_question_answer_between_response_groups() {
         let mut state = test_state();
         while state.vibe_mode() != VibeMode::SuperVibe {
             state.cycle_vibe_mode();
@@ -35057,12 +34696,7 @@ mod tests {
                 }
             }),
         );
-        let first_group = state
-            .drain_committed()
-            .into_iter()
-            .find(|block| matches!(block.kind, BlockKind::ProgressGroup))
-            .expect("질문 전 응답 묶음");
-        assert!(first_group.id() < answer.id());
+        state.drain_committed();
 
         state.handle_notification(
             "item/completed",
@@ -35077,16 +34711,18 @@ mod tests {
         );
         state.drain_committed();
         state.handle_notification(
-            "item/started",
+            "item/completed",
             &json!({
                 "item": {
                     "id": "final",
                     "type": "agentMessage",
                     "phase": "final_answer",
-                    "text": ""
+                    "text": "최종 답변"
                 }
             }),
         );
+        state.drain_committed();
+        state.handle_notification("turn/completed", &json!({ "turn": { "status": "completed" } }));
         let groups = state
             .drain_committed()
             .into_iter()
@@ -35096,7 +34732,6 @@ mod tests {
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].children()[0].body, "질문 전 응답");
         assert_eq!(groups[1].children()[0].body, "질문 뒤 응답");
-        assert_eq!(groups[0].id(), first_group.id());
         assert!(groups[0].id() < answer.id());
         assert!(groups[1].id() > answer.id());
     }
@@ -35111,7 +34746,6 @@ mod tests {
             bool,
             usize,
             &'static str,
-            bool,
         );
         let cases: &[Case] = &[
             (
@@ -35121,8 +34755,7 @@ mod tests {
                 true,
                 false,
                 1,
-                "+3 Response",
-                false,
+                "3 earlier updates",
             ),
             (
                 "before the first update",
@@ -35131,8 +34764,7 @@ mod tests {
                 true,
                 true,
                 0,
-                "+3 Response",
-                true,
+                "3 earlier updates",
             ),
             (
                 "without an update",
@@ -35141,8 +34773,7 @@ mod tests {
                 false,
                 false,
                 0,
-                "+1 Response",
-                true,
+                "1 earlier update",
             ),
         ];
 
@@ -35154,7 +34785,6 @@ mod tests {
             submit_prompt,
             compact_index,
             expected_title,
-            expect_collapse,
         ) in cases
         {
             let mut state = test_state();
@@ -35236,9 +34866,6 @@ mod tests {
                 "Context compacted",
                 "{name}"
             );
-            if expect_collapse {
-                assert!(state.response_collapse_view().is_some(), "{name}");
-            }
         }
     }
 
@@ -35256,7 +34883,7 @@ mod tests {
                     Block::new(BlockKind::Assistant, "Codex", "최종 답변")
                         .with_assistant_phase(AssistantPhase::FinalAnswer),
                 ],
-                "+3 Response",
+                "3 earlier updates",
                 1,
             ),
             (
@@ -35268,7 +34895,7 @@ mod tests {
                     Block::new(BlockKind::Assistant, "Codex", "최종 답변")
                         .with_assistant_phase(AssistantPhase::FinalAnswer),
                 ],
-                "+2 Response",
+                "2 earlier updates",
                 0,
             ),
         ] {
@@ -35311,33 +34938,6 @@ mod tests {
         assert_eq!(groups[0].children()[0].body, "첫 요청 진행 기록");
         assert_eq!(groups[1].children()[0].body, "추가 요청 확인");
         assert_eq!(groups[1].children()[1].title, "Context compacted");
-    }
-
-    #[test]
-    fn ordinary_vibe_modes_do_not_start_response_collapse_animation() {
-        for mode in [VibeMode::Vibe, VibeMode::Normal] {
-            let mut state = test_state();
-            while state.vibe_mode() != mode {
-                state.cycle_vibe_mode();
-            }
-            state.set_turn_started("turn-1".to_owned());
-            for (id, text) in [("progress", "확인 중입니다."), ("final", "완료했습니다.")]
-            {
-                state.handle_notification(
-                    "item/completed",
-                    &json!({ "item": { "id": id, "type": "agentMessage", "text": text } }),
-                );
-                state.drain_committed();
-            }
-
-            state.handle_notification(
-                "turn/completed",
-                &json!({ "turn": { "status": "completed" } }),
-            );
-
-            assert!(state.response_collapse_view().is_none());
-            assert!(!state.view().fold_progress_groups);
-        }
     }
 
     #[test]

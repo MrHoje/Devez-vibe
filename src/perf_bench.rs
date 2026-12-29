@@ -32,7 +32,6 @@ fn view(editor: &Editor) -> View<'_> {
         overlay: None,
         plan_summary: None,
         auto_collapse_plan_for_large_questions: false,
-        response_collapse: None,
         fold_progress_groups: false,
         cwd: String::new(),
         plan_active: false,
