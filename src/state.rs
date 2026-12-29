@@ -49,9 +49,9 @@ const SPINNER: [&str; 8] = ["✢", "✳", "✶", "✻", "✽", "✻", "✶", "�
 
 /// How long one shimmer sweep across the `Working` label takes.
 const SHIMMER_PERIOD: Duration = Duration::from_millis(1_100);
-/// One sweep and the half-second rest that follows it. DevezCode's phone view keeps
+/// One sweep and the 0.8s rest that follows it. DevezCode's phone view keeps
 /// the same beat on its own clock (`shimmerCycleMs` in its `remote.js`).
-const SHIMMER_CYCLE: Duration = Duration::from_millis(1_600);
+const SHIMMER_CYCLE: Duration = Duration::from_millis(1_900);
 /// Compaction is a separate wait state, so its activity animation advances at a
 /// calmer pace than the ordinary response shimmer.
 const COMPACTION_ACTIVITY_PERIOD: Duration = Duration::from_secs(2);
@@ -4060,13 +4060,6 @@ pub struct TickResult {
     pub animation_only: bool,
     /// Optional patch of the background activity row between ordinary frames.
     pub spinner_only: bool,
-}
-
-impl TickResult {
-    /// Nothing but motion would be painted, so an unseen screen can skip it.
-    pub fn only_animates(&self) -> bool {
-        !self.redraw || self.animation_only
-    }
 }
 
 /// One subagent the provider is currently running for this session. The bridge
@@ -27396,8 +27389,8 @@ mod tests {
         assert_eq!(at(0), 0.0);
         assert_eq!(at(550), 0.5);
         assert_eq!(at(1_100), 1.0);
-        assert_eq!(at(1_599), 1.0);
-        assert_eq!(at(2_150), 0.5);
+        assert_eq!(at(1_899), 1.0);
+        assert_eq!(at(2_450), 0.5);
     }
 
     #[test]

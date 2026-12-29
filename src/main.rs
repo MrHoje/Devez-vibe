@@ -2009,8 +2009,7 @@ async fn event_loop(
     activity_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut shimmer_tick = tokio::time::interval(SHIMMER_FRAME);
     shimmer_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    // What an unseen terminal still owes: anything but motion, and streamed text.
-    let mut stale_unseen = false;
+    // When an unseen terminal paints the streamed text it is holding back.
     let mut unseen_paint_at: Option<Instant> = None;
     // Streamed text is revealed here rather than when a delta lands, so the pace
     // follows a clock of its own instead of the provider's arrival jitter.
@@ -2136,6 +2135,8 @@ async fn event_loop(
         }
         stream_tick_armed = stream_active;
         let unseen = renderer.unseen(state.phone_view());
+        // Motion goes on at the ordinary tick while unseen: stopping it saved next to
+        // nothing and showed a frozen frame each time DevezCode switched rooms.
         let shimmer_active = !unseen
             && (state.smooth_motion() || btw_state.as_ref().is_some_and(AppState::smooth_motion));
         let action = tokio::select! {
@@ -2666,16 +2667,7 @@ async fn event_loop(
                         || btw_tick.as_ref().is_some_and(|tick| tick.redraw);
                     animation_tick = !notification_redraw && btw_state.is_none() && main_tick.animation_only;
                     spinner_tick = !redraw && btw_state.is_none() && main_tick.spinner_only;
-                    if unseen && !notification_redraw {
-                        // Clocks and faded notices catch up in the first frame seen.
-                        stale_unseen |= !main_tick.only_animates()
-                            || btw_tick.as_ref().is_some_and(|tick| !tick.only_animates());
-                        redraw = false;
-                        spinner_tick = false;
-                    }
-                    if (!unseen && (std::mem::take(&mut stale_unseen) || unseen_paint_at.is_some()))
-                        || unseen_paint_at.is_some_and(|at| Instant::now() >= at)
-                    {
+                    if unseen_paint_at.is_some_and(|at| !unseen || Instant::now() >= at) {
                         unseen_paint_at = None;
                         redraw = true;
                         animation_tick = false;

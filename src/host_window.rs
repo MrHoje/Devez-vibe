@@ -1,4 +1,4 @@
-//! Whether anybody can see this terminal, so animation frames are skipped
+//! Whether anybody can see this terminal, so streamed text is painted in batches
 //! while its window is minimized or DevezCode is showing another room.
 
 #[cfg(windows)]
