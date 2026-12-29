@@ -6570,7 +6570,8 @@ fn compact_split_activity_spacer(frame: &mut Frame) {
 }
 
 /// The elapsed time a prompt hands to the fold line of its own answer, asked of
-/// either block. A turn that follows a finished answer without a prompt has none.
+/// either block. A turn that started without a prompt keeps its time on the group,
+/// and that one is never replaced by an earlier prompt's.
 fn folded_prompt_time(history: &[Block], block: &Block) -> Option<Duration> {
     let index = history.iter().position(|other| other.id() == block.id())?;
     let ends = |other: &&Block| {
@@ -6581,14 +6582,16 @@ fn folded_prompt_time(history: &[Block], block: &Block) -> Option<Duration> {
         BlockKind::User => {
             let time = block.response_duration()?;
             let next = history[index + 1..].iter().find(ends)?;
-            matches!(next.kind, BlockKind::ProgressGroup).then_some(time)
+            (matches!(next.kind, BlockKind::ProgressGroup) && next.response_duration().is_none()).then_some(time)
         }
         // Only a prompt carries a time, so any other neighbour answers `None`.
-        BlockKind::ProgressGroup => history[..index]
-            .iter()
-            .rfind(ends)
-            .filter(|previous| matches!(previous.kind, BlockKind::User))?
-            .response_duration(),
+        BlockKind::ProgressGroup => block.response_duration().or_else(|| {
+            history[..index]
+                .iter()
+                .rfind(ends)
+                .filter(|previous| matches!(previous.kind, BlockKind::User))?
+                .response_duration()
+        }),
         _ => None,
     }
 }
@@ -7181,6 +7184,8 @@ enum Tone {
     MarkdownHeading,
     MarkdownLink,
     InlineCode,
+    /// 본문의 굵은 글씨. 색은 `InlineCode`와 같지만, `⑩`을 원문대로 두는 코드와 달리 보통 글처럼 `10`으로 그린다.
+    MarkdownStrong,
     DiffAdded,
     DiffRemoved,
     /// The words a `+`/`-` row actually changed against its counterpart. Same
@@ -14036,9 +14041,9 @@ fn markdown_line(
             continue;
         }
         let strong = bold || strong_end.is_some();
-        // 제목, 표 머리글, 인용은 자기 색으로 이미 구분되므로 본문의 굵은 글씨만 Point 색으로 칠한다.
+        // 제목, 표 머리글, 인용은 자기 색으로 이미 구분되므로 본문의 굵은 글씨만 코드 강조색으로 칠한다.
         let text_tone = if strong_end.is_some() && matches!(tone, Tone::Plain | Tone::AssistantBubble) {
-            CONCLUSION_TONE
+            Tone::MarkdownStrong
         } else {
             tone
         };
@@ -16482,7 +16487,7 @@ fn tone_rgb(tone: Tone) -> Option<Rgb> {
         Tone::SyntaxProperty => palette.syntax_property,
         Tone::MarkdownHeading => palette.response.heading,
         Tone::MarkdownLink => palette.response.link,
-        Tone::InlineCode => palette.response.inline_code,
+        Tone::InlineCode | Tone::MarkdownStrong => palette.response.inline_code,
         // Claude Code paints diff rows with the default text colour and lets the
         // green/red background carry the added/removed signal, so the text stays
         // as readable as the rest of the transcript.
@@ -20522,7 +20527,7 @@ mod tests {
         assert!(
             line.tail
                 .iter()
-                .any(|span| span.text == "DevezClient" && span.bold && span.tone == CONCLUSION_TONE)
+                .any(|span| span.text == "DevezClient" && span.bold && span.tone == Tone::MarkdownStrong)
         );
     }
 
@@ -20561,8 +20566,8 @@ mod tests {
             line.tail.iter().map(|span| (span.text.trim().to_owned(), span.tone)).collect::<Vec<_>>()
         };
         for (base, strong) in [
-            (Tone::Plain, CONCLUSION_TONE),
-            (Tone::AssistantBubble, CONCLUSION_TONE),
+            (Tone::Plain, Tone::MarkdownStrong),
+            (Tone::AssistantBubble, Tone::MarkdownStrong),
             (Tone::MarkdownHeading, Tone::MarkdownHeading),
             (Tone::Muted, Tone::Muted),
         ] {
@@ -20571,6 +20576,7 @@ mod tests {
                 assert!(spans.contains(&(text.to_owned(), tone)), "{text}: {spans:?}");
             }
         }
+        assert_eq!(tone_rgb(Tone::MarkdownStrong), tone_rgb(Tone::InlineCode));
     }
 
     #[test]
@@ -20742,7 +20748,7 @@ mod tests {
         };
         assert_eq!(spans(row("항목")), [("항목".into(), Tone::MarkdownHeading, true), ("값".into(), Tone::MarkdownHeading, false)]);
         assert_eq!(spans(row("문서")), [("a | b".into(), Tone::InlineCode, false), ("문서".into(), Tone::MarkdownLink, false)]);
-        assert_eq!(spans(row("2**10")), [("2**10".into(), Tone::Plain, false), ("굵게".into(), CONCLUSION_TONE, true), (" 뒤".into(), Tone::Plain, false)]);
+        assert_eq!(spans(row("2**10")), [("2**10".into(), Tone::Plain, false), ("굵게".into(), Tone::MarkdownStrong, true), (" 뒤".into(), Tone::Plain, false)]);
         // 기호를 뺀 글 너비로 칸을 맞춰 줄마다 폭이 같다.
         let widths = [row("항목"), row("문서"), row("2**10")].map(painted_line_width);
         assert_eq!(widths, [2 + 5 + 2 + 7; 3]);
@@ -33388,12 +33394,16 @@ mod tests {
     fn a_follow_up_turn_does_not_borrow_the_prompts_time() {
         let answer = |text: &str| Block::new(BlockKind::Assistant, "Claude", text);
         let group = || Block::progress_group(vec![answer("진행")]);
-        for (first_group, prompt_time, worked) in [(true, 0, 1), (false, 1, 0)] {
+        for (first_group, waiting, own_time) in [(true, true, false), (false, true, false), (true, true, true), (false, true, true), (false, false, true)] {
+            let (prompt_time, worked) = if first_group { (0, 1) } else { (1, 0) };
             let mut prompt = Block::new(BlockKind::User, "Claude", "프롬프트");
             prompt.set_response_duration(Duration::from_secs(112));
             let mut history = vec![prompt];
             if first_group { history.push(group()); }
-            history.extend([answer("결과를 기다립니다."), group(), answer("최종 답변")]);
+            if waiting { history.push(answer("결과를 기다립니다.")); }
+            let mut follow_up = group();
+            if own_time { follow_up.set_response_duration(Duration::from_secs(27)); }
+            history.extend([follow_up, answer("최종 답변")]);
             let split = split_history_lines(&history, 80, &HashSet::new(), ShellDisplayMode::Hide, DiffDisplayMode::Hide, true);
             let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
             renderer.fold_progress_groups = true;
@@ -33405,7 +33415,8 @@ mod tests {
                 let rows = lines.iter().map(painted).collect::<Vec<_>>();
                 let count = |text: &str| rows.iter().filter(|row| row.contains(text)).count();
                 assert_eq!(count("▸ Worked for 1m 52s"), worked, "{rows:?}");
-                assert_eq!(count("▸ 1 earlier update"), 1, "{rows:?}");
+                assert_eq!(count("▸ 1 earlier update"), usize::from(!own_time), "{rows:?}");
+                assert_eq!(count("▸ Worked for 27s"), usize::from(own_time), "{rows:?}");
                 assert_eq!(count("1m 52s"), prompt_time + worked, "{rows:?}");
             }
         }

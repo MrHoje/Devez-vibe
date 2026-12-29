@@ -7496,12 +7496,16 @@ impl AppState {
             }
             // 질문 카드도 사용자 블록이라, 시간은 카드가 아니라 실제로 보낸
             // 프롬프트에 붙여야 프롬프트 옆 소요 시간이 사라지지 않는다.
+            // 질문 없이 저절로 시작된 턴이면 접기 줄이 되는 묶음에 붙인다.
+            let automatic = !blocks.iter().any(|block| matches!(block.kind, BlockKind::User));
             if let Some(duration) = completed_turn_duration(turn)
-                && let Some(prompt) = blocks
-                    .iter_mut()
-                    .rfind(|block| matches!(block.kind, BlockKind::User) && block.children().is_empty())
+                && let Some(holder) = blocks.iter_mut().rfind(|block| match block.kind {
+                    BlockKind::User => block.children().is_empty(),
+                    BlockKind::ProgressGroup => automatic,
+                    _ => false,
+                })
             {
-                prompt.set_response_duration(duration);
+                holder.set_response_duration(duration);
             }
             for mut block in blocks {
                 if matches!(block.kind, BlockKind::User) && block.title == UNKNOWN_PROMPT_MODEL {
@@ -7859,7 +7863,18 @@ impl AppState {
         if progress.is_empty() {
             return;
         }
-        let groups = progress_groups_for_prompts(progress, &self.turn_response_boundaries);
+        let mut groups = progress_groups_for_prompts(progress, &self.turn_response_boundaries);
+        // 백그라운드 작업이 끝나 저절로 시작된 턴에는 시간을 적을 질문 카드가 없어 묶음에 적는다.
+        // 도중에 질문이 들어왔으면 그 뒤의 시간은 질문 카드가 가진다.
+        let first_prompt = self.turn_response_boundaries.first().map(Block::id);
+        if first_prompt.is_none_or(|prompt| groups[0].id() < prompt)
+            && let Some(total) = self.last_completed_duration
+        {
+            let prompted = first_prompt
+                .and_then(|prompt| self.turn_prompt_started_at.get(&prompt))
+                .map_or(Duration::ZERO, Instant::elapsed);
+            groups[0].set_response_duration(total.saturating_sub(prompted));
+        }
         self.response_grouped = true;
         self.committed.extend(groups);
     }
@@ -35494,6 +35509,37 @@ mod tests {
         // 17 visible characters and the line break take about 0.18 s; paying for
         // the 13 spaces as well took about 0.31 s.
         assert!(elapsed < Duration::from_millis(220), "{elapsed:?}");
+    }
+
+    /// 백그라운드 작업이 끝나 저절로 이어진 턴도 접기 줄에 적을 시간을 가진다. 도중에
+    /// 질문이 들어오면 그 앞까지만 센다.
+    #[test]
+    fn a_turn_without_a_prompt_keeps_its_time_on_the_progress_group() {
+        let message = |id: &str, phase: &str| json!({
+            "item": { "id": id, "type": "agentMessage", "phase": phase, "text": id }
+        });
+        for steer in [false, true] {
+            let mut state = test_state();
+            state.handle_notification("turn/started", &json!({ "turn": { "id": "auto" } }));
+            state.turn_started_at = Some(Instant::now() - Duration::from_secs(27));
+            state.handle_notification("item/completed", &message("진행", "commentary"));
+            state.drain_committed();
+            if steer {
+                assert!(matches!(state.submit_text("추가".to_owned(), "추가".to_owned()), Action::Steer(_)));
+                let prompt = state.turn_response_boundaries[0].id();
+                state.turn_prompt_started_at.insert(prompt, Instant::now() - Duration::from_secs(20));
+                state.handle_notification("item/completed", &message("추가 진행", "commentary"));
+            }
+            state.handle_notification("item/completed", &message("최종", "final_answer"));
+            state.handle_notification("turn/completed", &json!({ "turn": { "status": "completed" } }));
+            let times = state
+                .drain_committed()
+                .into_iter()
+                .filter(|block| matches!(block.kind, BlockKind::ProgressGroup))
+                .map(|group| group.response_duration().map(|time| time.as_secs_f32().round()))
+                .collect::<Vec<_>>();
+            assert_eq!(times, if steer { vec![Some(7.0), None] } else { vec![Some(27.0)] });
+        }
     }
 
     #[test]
