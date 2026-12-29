@@ -2887,6 +2887,8 @@ fn is_vibe_setting_key(key: &str) -> bool {
             | "conversation_view"
             | "model_verbosity"
             | "response_display_mode"
+            | "response_display_mode_on"
+            | "response_display_mode_off"
             | "shell_display_mode"
             | "diff_display_mode"
             | "side_panel_width"
@@ -4383,7 +4385,9 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     #[test]
     fn vibe_display_settings_are_local_but_provider_settings_are_not() {
         assert!(is_vibe_setting_key("vibe_mode"));
-        assert!(is_vibe_setting_key("response_display_mode"));
+        for vibe in [crate::VibeMode::Normal, crate::VibeMode::Vibe, crate::VibeMode::SuperVibe] {
+            assert!(is_vibe_setting_key(vibe.response_display_key()));
+        }
         assert!(is_vibe_setting_key("shell_display_mode"));
         assert!(is_vibe_setting_key("diff_display_mode"));
         assert!(is_vibe_setting_key("side_panel_width"));

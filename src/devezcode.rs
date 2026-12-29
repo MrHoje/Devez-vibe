@@ -468,6 +468,9 @@ impl Reporter {
         }
         let overflow = self.chat.items.len().saturating_sub(CHAT_ITEMS);
         self.chat.items.drain(..overflow);
+        if committed.iter().any(|block| matches!(block.kind, BlockKind::ProgressGroup)) {
+            trim_progress_steps(&mut self.chat.items);
+        }
         let live: Vec<Value> = live.iter().map(|view| view.block)
             .chain(state.preview_prompts()).filter_map(chat_item).collect();
         let prompt_id = |items: &[Value]| items.last().filter(|item| item["kind"] == "user")
@@ -609,6 +612,17 @@ fn merge_chat(items: &mut Vec<(u64, Value)>, block: &Block) {
     let Some(item) = chat_item(block) else {
         return;
     };
+    // 묶음에 든 줄이 턴이 끝난 뒤에 바뀌면 그 안에서 고친다.
+    let held = items
+        .iter_mut()
+        .filter(|(_, item)| item["kind"] == "progress")
+        .filter_map(|(_, item)| item.get_mut("children")?.as_array_mut())
+        .flatten()
+        .find(|row| row["id"] == block.id());
+    if let Some(row) = held {
+        *row = item;
+        return;
+    }
     let ids: HashSet<u64> = std::iter::once(block.id())
         .chain(block.children().iter().map(Block::id))
         .collect();
@@ -617,7 +631,31 @@ fn merge_chat(items: &mut Vec<(u64, Value)>, block: &Block) {
             items.retain(|(id, _)| !ids.contains(id));
             items.insert(at.min(items.len()), (block.id(), item));
         }
+        // 긴 턴에서 이미 밀려난 줄들의 묶음이다. 끝에 붙이면 최종 답변 뒤에 옛 진행이 나온다.
+        None if matches!(block.kind, BlockKind::ProgressGroup)
+            && items.iter().rfind(|(_, item)| item["kind"] == "user" || item["kind"] == "assistant").is_some_and(
+                |(id, item)| item["kind"] == "assistant" && block.children().iter().all(|row| row.id() < *id),
+            ) => {}
         None => items.push((block.id(), item)),
+    }
+}
+
+/// 묶음에 든 도구 줄은 출력이 커서, 낱개로 보낼 때와 같은 개수만 최근 것부터 남긴다. 글은 모두 둔다.
+fn trim_progress_steps(items: &mut [(u64, Value)]) {
+    let mut room = CHAT_ITEMS;
+    for (_, item) in items.iter_mut().rev().filter(|(_, item)| item["kind"] == "progress") {
+        let Some(rows) = item.get_mut("children").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let step = |row: &Value| row["kind"] != "assistant";
+        let steps = rows.iter().filter(|row| step(row)).count();
+        let mut drop = steps.saturating_sub(room);
+        room = room.saturating_sub(steps);
+        rows.retain(|row| {
+            let dropped = drop > 0 && step(row);
+            drop -= usize::from(dropped);
+            !dropped
+        });
     }
 }
 
@@ -780,7 +818,32 @@ mod tests {
         let kinds: Vec<&str> = items.iter().map(|(_, item)| item["kind"].as_str().unwrap()).collect();
         assert_eq!(kinds, ["user", "progress", "assistant", "system"]);
         assert_eq!(items[1].1["children"].as_array().unwrap().len(), 2);
+        let mut late = Block::new(BlockKind::Tool, "Bash", "ls -la");
+        late.adopt_id(&tool);
+        merge_chat(&mut items, &late);
+        assert_eq!((items.len(), &items[1].1["children"][0]["body"]), (4, &json!("ls -la")));
         assert!(clip(&"가".repeat(CHAT_TEXT_CHARS + 5)).ends_with('…'));
+    }
+
+    /// 긴 턴의 묶음은 도구 줄을 낱개일 때만큼만 보내고, 이미 밀려난 앞부분은 답변 뒤에 붙이지 않는다.
+    #[test]
+    fn chat_bounds_the_tool_rows_a_group_carries() {
+        let tools = |count: usize| (0..count).map(|index| Block::new(BlockKind::Tool, format!("도구 {index}"), "")).collect::<Vec<_>>();
+        let (early, mut late) = (tools(3), tools(CHAT_ITEMS + 5));
+        late.insert(0, Block::new(BlockKind::Assistant, "", "첫 글"));
+        let mut items = Vec::new();
+        for row in &late {
+            merge_chat(&mut items, row);
+        }
+        merge_chat(&mut items, &Block::new(BlockKind::Assistant, "", "답"));
+        items.drain(..items.len() - CHAT_ITEMS);
+        merge_chat(&mut items, &Block::progress_group(early));
+        merge_chat(&mut items, &Block::progress_group(late));
+        trim_progress_steps(&mut items);
+        let kinds: Vec<&str> = items.iter().map(|(_, item)| item["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["progress", "assistant"]);
+        let rows = items[0].1["children"].as_array().unwrap();
+        assert_eq!((rows.len(), &rows[0]["body"], &rows[1]["title"]), (CHAT_ITEMS + 1, &json!("첫 글"), &json!("도구 5")));
     }
 
     #[test]

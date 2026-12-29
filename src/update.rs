@@ -23,18 +23,16 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "답변의 코드 블록을 회색 배경과 왼쪽 선으로 묶어 본문과 쉽게 구분합니다.",
-    "작업 중에 질문을 더 보내도 질문마다 마지막 답변을 남기고, 그 앞의 진행 글만 ▸ Worked for 줄로 접습니다.",
-    "Worked for 줄과 다시 연 대화의 Completed 줄에 답변이 끝난 시각을 보여 줍니다.",
-    "입력창 위 Vibe 표시를 On, Off, SuperVibe로 줄이고, SuperVibe일 때는 Response 설정도 함께 보여 줍니다.",
+    "Response 설정의 Completed를 작업 완료 표시와 헷갈리지 않게 Fold로 바꾸고, 입력창 위의 Fold나 All을 누르면 서로 바뀝니다.",
+    "Vibe On과 Off에서도 Fold를 쓸 수 있습니다. 답변이 끝나면 진행 글과 도구, 명령, 파일 변경을 ▸ Worked for 한 줄로 접고, Fold와 All은 Vibe 모드마다 따로 기억합니다.",
+    "Vibe On과 Off에서 답변이 끝나면 진행 글이 도구 줄 위로 몰려 순서가 바뀌던 문제를 고쳤습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Code blocks in answers now sit on a gray background with a line on the left, so they stand apart from the text.",
-    "When you send more prompts mid-task, the last answer to each one stays visible and only the progress before it folds into a ▸ Worked for line.",
-    "The Worked for line, and the Completed line of a reopened conversation, now show when the answer finished.",
-    "The Vibe label above the input is shortened to On, Off, or SuperVibe, and SuperVibe also shows the Response setting.",
+    "The Response setting's Completed is now called Fold so it no longer reads like a finished-task label, and clicking Fold or All above the input switches between them.",
+    "Fold now works in Vibe On and Off too. When an answer finishes, progress text, tools, commands, and file changes fold into one ▸ Worked for line, and each Vibe mode remembers its own Fold or All.",
+    "Fixed progress text jumping above the tool rows when an answer finished in Vibe On and Off.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

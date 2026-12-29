@@ -117,12 +117,11 @@ impl ResponseLength {
     }
 }
 
-/// Whether completed turns keep every progress response visible or fold the
-/// progress above the final answer into its prompt disclosure.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Whether completed turns keep every row visible or fold what came before the
+/// final answer into one line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResponseDisplayMode {
     All,
-    #[default]
     Completed,
 }
 
@@ -208,6 +207,15 @@ impl VibeMode {
             Self::Normal => 0,
             Self::Vibe => 1,
             Self::SuperVibe => 2,
+        }
+    }
+
+    /// Fold/All을 모드마다 저장하는 키. Super Vibe는 이 모드에서만 접던 때의 키를 이어 쓴다.
+    pub const fn response_display_key(self) -> &'static str {
+        match self {
+            Self::Normal => "response_display_mode_off",
+            Self::Vibe => "response_display_mode_on",
+            Self::SuperVibe => "response_display_mode",
         }
     }
 
@@ -525,8 +533,8 @@ const SLASH_COMMANDS: [SlashCommand; 40] = [
     },
     SlashCommand {
         name: "/response",
-        korean: "응답 압축 방식 설정",
-        english: "Set response compression type",
+        korean: "끝난 턴 접기 설정",
+        english: "Set whether finished turns fold",
         takes_argument: true,
     },
     SlashCommand {
@@ -1417,7 +1425,7 @@ pub enum Action {
     /// Save the panel width the [◀]/[▶] buttons settled on, for every session.
     PersistSidePanelWidth(usize),
     /// Save whether completed progress responses stay visible or fold away.
-    PersistResponseDisplayMode(ResponseDisplayMode),
+    PersistResponseDisplayMode(VibeMode, ResponseDisplayMode),
     PersistAutoKnowledge(bool),
     PersistPromptSuggestions(bool),
     /// Save `/api`'s key and serving switch, then hand the bridge the key to use.
@@ -1992,7 +2000,7 @@ impl DisplaySetting {
 
     fn choices(self) -> &'static [&'static str] {
         match self {
-            Self::Response => &["All", "Completed"],
+            Self::Response => &["All", "Fold"],
             Self::Shell | Self::Diff => &["Hide", "Collapse", "Expand"],
             Self::AutoKnowledge | Self::PromptSuggestions | Self::ClaudeApi => &["On", "Off"],
             Self::Language => &["Korean", "English"],
@@ -2021,12 +2029,12 @@ impl DisplaySetting {
                 "Stops showing next-prompt suggestions.",
             ),
             (Self::Response, 0) => tr(
-                "Super Vibe 모드 전용입니다. 진행 응답을 모두 표시합니다.",
-                "Super Vibe mode only. Always shows every progress response.",
+                "진행 글과 도구 줄을 모두 표시합니다. Vibe 모드마다 따로 기억합니다.",
+                "Always shows every progress update and tool row. Remembered for each Vibe mode.",
             ),
             (Self::Response, 1) => tr(
-                "Super Vibe 모드 전용입니다. 완료되면 최종 답변만 남기고 앞선 응답을 접습니다.",
-                "Super Vibe mode only. When done, keeps the final answer and collapses earlier responses.",
+                "완료되면 최종 답변만 남기고 나머지를 한 줄로 접습니다. Vibe 모드마다 따로 기억합니다.",
+                "When done, keeps the final answer and folds the rest into one line. Remembered for each Vibe mode.",
             ),
             (Self::Language, 0) => tr(
                 "설명·알림·오류를 한국어로 표시합니다. 제목·버튼·단축키는 영어로 둡니다.",
@@ -4326,25 +4334,26 @@ pub struct AppState {
     /// first transcript row instead of appending another collapsed card.
     turn_file_changes: Vec<Block>,
     turn_file_change_anchor: Option<Block>,
-    /// Foldable transcript milestones in their live order: assistant messages
-    /// plus any context compaction and Super Vibe web search line between them. Codex labels
-    /// commentary and final output; runtimes without that label use the last
-    /// message under each prompt of a successful turn as its answer.
+    /// Assistant messages of the active turn. They tell whether its answer has reached
+    /// the screen, and the replies to a peer message are gathered from here.
     turn_response_blocks: Vec<Block>,
-    /// User prompt blocks for the active turn, including every steer. A
-    /// steer joins the existing provider turn and gets no response id of its
-    /// own, so these local creation boundaries keep later progress attached to
-    /// the prompt that preceded it. The last clone also receives the completed
-    /// duration and replaces its already-rendered transcript block.
+    /// Rows this turn handed to the transcript, in order. When the turn ends, the ones
+    /// above each answer become a progress group. Codex labels commentary and final
+    /// output; runtimes without that label use the last message under each prompt of a
+    /// successful turn as its answer.
+    turn_rows: Vec<Block>,
+    /// Blocks below this id were made before the turn's own rows: the end of the turn
+    /// before, or a transcript restored under a prompt sent while it loaded. They can
+    /// reach the transcript during this turn and must not join its group.
+    turn_first_block: u64,
+    /// User prompt blocks for the active turn, including every steer and the answers
+    /// to blocking questions. The last clone also receives the completed duration and
+    /// replaces its already-rendered transcript block.
     turn_prompts: Vec<Block>,
     /// When each visible user prompt began waiting for the next response segment.
     /// Blocking-question answers share the provider turn, so the turn's one clock
     /// cannot recover their individual elapsed values.
     turn_prompt_started_at: HashMap<u64, Instant>,
-    /// Every user-authored boundary inside the active provider turn. Besides
-    /// submitted prompts and steers, this includes answers to blocking questions
-    /// so response grouping cannot move later provider output above that answer.
-    turn_response_boundaries: Vec<Block>,
     /// User prompt cards withdrawn by an interrupt before assistant text began.
     /// The renderer may already own them, so their ids cross the state boundary
     /// once and trigger a transcript rebuild.
@@ -4477,7 +4486,8 @@ pub struct AppState {
     activity_notice: Option<(String, Instant, Duration)>,
     status_metadata_refreshed_at: Instant,
     response_length: ResponseLength,
-    response_display_mode: ResponseDisplayMode,
+    /// Fold/All of each Vibe mode, in `PICKER_CHOICES` order.
+    response_display_modes: [ResponseDisplayMode; 3],
     vibe_mode: VibeMode,
     conversation_view: ConversationView,
     shell_display_mode: ShellDisplayMode,
@@ -4667,9 +4677,15 @@ impl AppState {
                 _ => ResponseLength::Short,
             })
             .unwrap_or(default_response_length);
-        let response_display_mode = read_vibe_config_value("response_display_mode")
-            .and_then(|value| ResponseDisplayMode::from_config_value(&value))
-            .unwrap_or_default();
+        // On과 Off는 과정을 보려고 고르는 모드라, 고른 적이 없으면 접지 않는다.
+        let response_display_modes = VibeMode::PICKER_CHOICES.map(|vibe| {
+            read_vibe_config_value(vibe.response_display_key())
+                .and_then(|value| ResponseDisplayMode::from_config_value(&value))
+                .unwrap_or(match vibe {
+                    VibeMode::SuperVibe => ResponseDisplayMode::Completed,
+                    VibeMode::Vibe | VibeMode::Normal => ResponseDisplayMode::All,
+                })
+        });
         let shell_display_mode = read_vibe_config_value("shell_display_mode")
             .and_then(|value| ShellDisplayMode::from_config_value(&value))
             .unwrap_or(default_shell_display_mode);
@@ -4752,9 +4768,10 @@ impl AppState {
             turn_file_changes: Vec::new(),
             turn_file_change_anchor: None,
             turn_response_blocks: Vec::new(),
+            turn_rows: Vec::new(),
+            turn_first_block: 0,
             turn_prompts: Vec::new(),
             turn_prompt_started_at: HashMap::new(),
-            turn_response_boundaries: Vec::new(),
             discarded_prompt_ids: Vec::new(),
             response_grouped: false,
             completed_item_ids: HashSet::new(),
@@ -4829,7 +4846,7 @@ impl AppState {
             vibe_mode,
             conversation_view,
             response_length,
-            response_display_mode,
+            response_display_modes,
             shell_display_mode,
             local_shell_ids: HashSet::new(),
             diff_display_mode,
@@ -5976,19 +5993,11 @@ impl AppState {
     /// Keeps only the latest value of each startup-safe setting. Replaying every
     /// intermediate click after the thread appears would briefly apply stale modes.
     pub fn defer_startup_action(&mut self, action: Action) {
-        let same_setting = |pending: &Action| {
-            matches!(
-                (pending, &action),
-                (Action::SetFast(_), Action::SetFast(_))
-                    | (
-                        Action::PersistResponseDisplayMode(_),
-                        Action::PersistResponseDisplayMode(_)
-                    )
-                    | (
-                        Action::PersistVibeDisplayModes { .. },
-                        Action::PersistVibeDisplayModes { .. }
-                    )
-            )
+        let same_setting = |pending: &Action| match (pending, &action) {
+            (Action::PersistResponseDisplayMode(held, _), Action::PersistResponseDisplayMode(vibe, _)) => held == vibe,
+            (Action::SetFast(_), Action::SetFast(_))
+            | (Action::PersistVibeDisplayModes { .. }, Action::PersistVibeDisplayModes { .. }) => true,
+            _ => false,
         };
         self.deferred_startup_actions
             .retain(|pending| !same_setting(pending));
@@ -6759,11 +6768,7 @@ impl AppState {
     }
 
     fn composer_mode(&self) -> ComposerMode {
-        let vibe_mode = if self.viewing_subagent.is_some() {
-            self.subagent_vibe_mode()
-        } else {
-            self.vibe_mode
-        };
+        let vibe_mode = self.shown_vibe_mode();
         ComposerMode {
             agent: self.agent_mode,
             shell_mode: self.shell_mode,
@@ -6776,7 +6781,7 @@ impl AppState {
                 VibeMode::Vibe => VibeTone::On,
                 VibeMode::SuperVibe => VibeTone::Super,
             },
-            response: (vibe_mode == VibeMode::SuperVibe).then_some(self.response_display_mode),
+            response: Some(self.response_display_mode()),
             label: self.permission_mode().label().to_owned(),
             accent: self.permission_mode().accent(),
             model: self.selected_model_name().to_owned(),
@@ -7025,7 +7030,7 @@ impl AppState {
     pub fn open_response_display_picker(&mut self) {
         self.open_setting_picker(
             DisplaySetting::Response,
-            match self.response_display_mode {
+            match self.response_display_mode() {
                 ResponseDisplayMode::All => 0,
                 ResponseDisplayMode::Completed => 1,
             },
@@ -7292,7 +7297,7 @@ impl AppState {
             side.auto_knowledge = self.auto_knowledge;
         }
         side.response_length = self.response_length;
-        side.response_display_mode = self.response_display_mode;
+        side.response_display_modes = self.response_display_modes;
         side.vibe_mode = self.vibe_mode;
         side.conversation_view = self.conversation_view;
         side.shell_display_mode = self.shell_display_mode;
@@ -7460,9 +7465,6 @@ impl AppState {
         // the plain accent.
         let resumed_model = self.selected_model_name().to_owned();
         let mut async_questions = Vec::new();
-        // 라이브와 같게 답변 사이의 도구, Update, 마지막 생각을 한 줄씩 모아 복원한다:
-        // 모은 키, 보일 줄, 호출 수, 숨긴 줄 수.
-        let mut gathered: Vec<(String, Block, usize, usize)> = Vec::new();
         for turn in turns {
             let Some(items) = turn.get("items").and_then(Value::as_array) else {
                 continue;
@@ -7507,6 +7509,13 @@ impl AppState {
                     ).collect();
                 }
             }
+            if self.vibe_mode == VibeMode::Vibe {
+                blocks = gather_vibe_rows(blocks);
+            }
+            blocks.retain(|block| self.reaches_transcript(block));
+            if turn_folds(turn) {
+                blocks = group_turn_response(blocks, |_| false);
+            }
             // 질문 카드도 사용자 블록이라, 시간은 카드가 아니라 실제로 보낸
             // 프롬프트에 붙여야 프롬프트 옆 소요 시간이 사라지지 않는다.
             // 질문 없이 저절로 시작된 턴이면 접기 줄이 되는 묶음에 붙인다.
@@ -7526,45 +7535,8 @@ impl AppState {
                 if matches!(block.kind, BlockKind::User) && block.title == UNKNOWN_PROMPT_MODEL {
                     block.title = resumed_model.clone();
                 }
-                let tool = block.title.starts_with("Tool ·");
-                let key = if tool {
-                    Some(block.title.clone())
-                } else if matches!(block.kind, BlockKind::FileChange) {
-                    Some("Update".to_owned())
-                } else if is_thinking(&block) && !block.body.trim().is_empty() {
-                    Some("Thinking".to_owned())
-                } else {
-                    None
-                };
-                if self.vibe_mode == VibeMode::Vibe
-                    && let Some(key) = key
-                {
-                    let lines = block.body.lines().count();
-                    match gathered.iter_mut().find(|(gathered_key, ..)| *gathered_key == key) {
-                        Some((_, row, count, hidden)) if tool => {
-                            *count += 1;
-                            *hidden += lines;
-                            set_vibe_tool_row(row, &key, *count, *hidden);
-                        }
-                        Some((_, row, ..)) => *row = block,
-                        None => {
-                            let mut row = block;
-                            if tool {
-                                set_vibe_tool_row(&mut row, &key, 1, lines);
-                            }
-                            gathered.push((key, row, 1, lines));
-                        }
-                    }
-                    continue;
-                }
-                if matches!(block.kind, BlockKind::User)
-                    || (matches!(block.kind, BlockKind::Assistant) && !block.body.trim().is_empty())
-                {
-                    self.committed.extend(gathered.drain(..).map(|(_, row, ..)| row));
-                }
                 self.committed.push(block);
             }
-            self.committed.extend(gathered.drain(..).map(|(_, row, ..)| row));
             // Read straight off the server's own item order, not the
             // merged/sorted block order: a rollout event dated oddly must
             // never make an earlier message look like the last one shown.
@@ -7592,6 +7564,7 @@ impl AppState {
         }
         // 재개 중 제출한 질문은 불러온 기록 마지막과 새 답변 사이에 놓는다.
         self.committed.extend(queued);
+        self.turn_first_block = crate::renderer::next_block_id();
     }
 
     fn restore_plan_snapshot(&mut self, plan: &PlanSnapshot) {
@@ -7749,9 +7722,10 @@ impl AppState {
         self.turn_file_changes.clear();
         self.turn_file_change_anchor = None;
         self.turn_response_blocks.clear();
+        self.turn_rows.clear();
+        self.turn_first_block = crate::renderer::next_block_id();
         self.turn_prompts.clear();
         self.turn_prompt_started_at.clear();
-        self.turn_response_boundaries.clear();
         self.response_grouped = false;
     }
 
@@ -7820,7 +7794,6 @@ impl AppState {
         prompt.response_agent = Some(self.active_turn_agent);
         self.turn_prompt_started_at.insert(prompt.id(), started_at);
         self.turn_prompts.push(prompt.clone());
-        self.turn_response_boundaries.push(prompt.clone());
         self.committed.push(prompt);
     }
 
@@ -7839,44 +7812,82 @@ impl AppState {
         self.committed.push(prompt.clone());
     }
 
-    fn push_unique_operation(&mut self, block: Block) -> bool {
+    fn push_unique_operation(&mut self, block: Block) {
         if let Some(signature) = operation_signature(&block)
             && !self.seen_operation_signatures.insert(signature)
         {
-            return false;
+            return;
         }
         push_latest_thinking(&mut self.committed, block);
-        true
+    }
+
+    /// 대화 기록에 넘길 줄인지. 인라인 모드는 넘긴 줄을 바로 찍어, 여기서 빼지 않으면
+    /// 숨길 줄이 한 프레임 비쳤다가 사라진다.
+    fn reaches_transcript(&self, block: &Block) -> bool {
+        if self.shell_display_mode == ShellDisplayMode::Hide
+            && !self.local_shell_ids.contains(&block.id())
+            && is_shell_hidden_block(block)
+        {
+            return false;
+        }
+        if (self.vibe_mode != VibeMode::Normal || self.plan_panel_hidden) && is_plan_block(block) {
+            return false;
+        }
+        // Super Vibe answers carry the conclusion alone, so the reasoning
+        // summary that precedes them is dropped here too.
+        !(self.vibe_mode == VibeMode::SuperVibe && is_thinking(block))
+    }
+
+    /// 첫 화면 카드는 턴이 한 일이 아니라 접을 줄에서 뺀다.
+    fn record_turn_rows(&mut self, blocks: &[Block]) {
+        for block in blocks {
+            // 보내는 질문은 턴 기록을 비우기 전에 만들어져 id로는 앞 턴의 줄과 가릴 수 없다.
+            let own = block.id() >= self.turn_first_block
+                || self.turn_prompts.iter().any(|prompt| prompt.id() == block.id());
+            if !own
+                || matches!(block.kind, BlockKind::Welcome | BlockKind::Update)
+                || !self.reaches_transcript(block)
+            {
+                continue;
+            }
+            match self.turn_rows.iter_mut().find(|row| row.id() == block.id()) {
+                Some(row) => *row = block.clone(),
+                None => self.turn_rows.push(block.clone()),
+            }
+        }
     }
 
     fn collapse_completed_response(&mut self) {
         if self.peer_response_mode.is_some() || self.response_grouped {
             return;
         }
-        let response = self
-            .turn_response_blocks
-            .iter()
-            .filter(|block| !matches!(block.kind, BlockKind::Assistant) || !block.body.trim().is_empty())
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut groups = progress_groups_for_prompts(response, &self.turn_response_boundaries);
-        if groups.is_empty() {
-            return;
+        let pending = std::mem::take(&mut self.committed);
+        self.record_turn_rows(&pending);
+        self.committed = pending;
+        let mut timed = false;
+        // 사용자가 `!`로 돌린 명령도 질문처럼 경계로 삼아야 앞뒤 줄이 그 위로 모이지 않는다.
+        let groups = group_turn_response(std::mem::take(&mut self.turn_rows), |row| {
+            self.local_shell_ids.contains(&row.id())
+        });
+        for mut block in groups {
+            timed |= matches!(block.kind, BlockKind::User);
+            if !matches!(block.kind, BlockKind::ProgressGroup) {
+                continue;
+            }
+            // 백그라운드 작업이 끝나 저절로 시작된 턴에는 시간을 적을 질문 카드가 없어 첫 묶음에 적는다.
+            // 도중에 질문이 들어왔으면 그 뒤의 시간은 질문 카드가 가진다.
+            if !std::mem::replace(&mut timed, true) && let Some(total) = self.last_completed_duration {
+                let since_prompt = self
+                    .turn_prompts
+                    .first()
+                    .and_then(|prompt| self.turn_prompt_started_at.get(&prompt.id()))
+                    .map_or(Duration::ZERO, Instant::elapsed);
+                block.set_response_duration(total.saturating_sub(since_prompt));
+                block.set_response_finished_at(Some(chrono::Local::now() - since_prompt));
+            }
+            self.response_grouped = true;
+            self.committed.push(block);
         }
-        // 백그라운드 작업이 끝나 저절로 시작된 턴에는 시간을 적을 질문 카드가 없어 묶음에 적는다.
-        // 도중에 질문이 들어왔으면 그 뒤의 시간은 질문 카드가 가진다.
-        let first_prompt = self.turn_response_boundaries.first().map(Block::id);
-        if first_prompt.is_none_or(|prompt| groups[0].id() < prompt)
-            && let Some(total) = self.last_completed_duration
-        {
-            let prompted = first_prompt
-                .and_then(|prompt| self.turn_prompt_started_at.get(&prompt))
-                .map_or(Duration::ZERO, Instant::elapsed);
-            groups[0].set_response_duration(total.saturating_sub(prompted));
-            groups[0].set_response_finished_at(Some(chrono::Local::now() - prompted));
-        }
-        self.response_grouped = true;
-        self.committed.extend(groups);
     }
 
     /// Returns an interrupt the user requested while `turn/start` was still
@@ -8163,8 +8174,6 @@ impl AppState {
         self.committed.retain(|block| !ids.contains(&block.id()));
         self.turn_prompt_started_at
             .retain(|id, _| !ids.contains(id));
-        self.turn_response_boundaries
-            .retain(|block| !ids.contains(&block.id()));
         let discarded = !ids.is_empty();
         self.discarded_prompt_ids.extend(ids);
         if discarded {
@@ -8731,21 +8740,9 @@ impl AppState {
         }
         let waiting = if self.thread_pending() { self.take_loading_prompts() } else { Vec::new() };
         let mut committed = std::mem::replace(&mut self.committed, waiting);
-        if self.shell_display_mode == ShellDisplayMode::Hide {
-            // Inline transcript rows become permanent as soon as they are
-            // handed to the renderer. Drop Shell and Web Search blocks here
-            // so they cannot flash for one frame and disappear later.
-            committed.retain(|block| {
-                self.local_shell_ids.contains(&block.id()) || !is_shell_hidden_block(block)
-            });
-        }
-        if self.vibe_mode != VibeMode::Normal || self.plan_panel_hidden {
-            committed.retain(|block| !is_plan_block(block));
-        }
-        if self.vibe_mode == VibeMode::SuperVibe {
-            // Super Vibe answers carry the conclusion alone, so the reasoning
-            // summary that precedes them is dropped here too.
-            committed.retain(|block| !is_thinking(block));
+        committed.retain(|block| self.reaches_transcript(block));
+        if self.busy {
+            self.record_turn_rows(&committed);
         }
         committed
     }
@@ -8890,8 +8887,7 @@ impl AppState {
             auto_collapse_plan_for_large_questions: crate::claude::is_claude_model(
                 self.selected_model_name(),
             ),
-            fold_progress_groups: self.vibe_mode == VibeMode::SuperVibe
-                && self.response_display_mode == ResponseDisplayMode::Completed,
+            fold_progress_groups: self.folds_progress(self.vibe_mode),
             plan_active: self.plan_is_active(),
             plan_shimmer_phase: self.plan_shimmer_phase(),
             plan_agent: self.active_turn_agent,
@@ -8931,8 +8927,9 @@ impl AppState {
                     name,
                     description,
                     vibe: self.subagent_vibe_mode(),
-                    fold_progress_groups: self.subagent_vibe_mode() == VibeMode::SuperVibe
-                        && self.response_display_mode == ResponseDisplayMode::Completed,
+                    // 기록에는 실행 중이라는 표시가 없어, 끝나기 전에 접히지 않게 여기서 막는다.
+                    fold_progress_groups: self.folds_progress(self.subagent_vibe_mode())
+                        && !self.subagents.iter().any(|running| running.id == id),
                 }
             }),
             artifacts: self
@@ -11028,6 +11025,7 @@ impl AppState {
         if let Some(id) = source_block_id {
             self.committed.retain(|block| block.id() != id);
             self.turn_response_blocks.retain(|block| block.id() != id);
+            self.turn_rows.retain(|block| block.id() != id);
             self.discarded_prompt_ids.push(id);
         }
         Some(if self.busy { self.request_interrupt() } else { Action::None })
@@ -12407,9 +12405,7 @@ impl AppState {
                     "Context compacted",
                     tr("대화 컨텍스트가 압축되었습니다.", "The conversation context was compacted."),
                 );
-                if self.push_unique_operation(block.clone()) {
-                    self.turn_response_blocks.push(block);
-                }
+                self.push_unique_operation(block);
             }
             _ => {}
         }
@@ -12852,8 +12848,8 @@ impl AppState {
                     BlockKind::System,
                     "Commands",
                     tr(
-                        format!("/provider [claude|codex|opencode|antigravity]  provider 선택\n/provider [claude|codex|opencode|antigravity] MODEL  provider와 모델 선택\n/model [MODEL] [EFFORT]  현재 provider의 모델과 effort 선택\n{provider_help}{fast_help}/auto-knowledge [on|off]  지식 자동 기록 켜기·끄기\n{effort_help}/Response [All|Completed]  응답 압축 방식\n/shell [hide|collapse|expand]  Shell 표시 방식\n/diff [hide|collapse|expand]  Diff 표시 방식\n/vibemode [off|on|super]  응답·Shell·Diff 표시 한 번에 설정\n/theme [minimal|soft|dark|gray|softpink|midnight]  화면 테마\n/language [korean|english]  화면 언어\n/skin  모델 색 스킨\n/agent [builder|planner|goal-runner|reviewer|researcher]  에이전트 역할 선택\n/statusline  하단 상태줄 항목 표시\n/side-panel  우측 사이드패널 열기·닫기\n{integration_help}/btw [MESSAGE]  임시 사이드 대화\n/compact  컨텍스트 압축\n/copy  마지막 답변 복사\n/worktree [NAME]  git 작업 트리에서 대화 이어 가기\n/resume [SESSION]  이전 세션 선택\n/continue  /resume 별칭\n{rename_help}/new  새 대화\n/clear  /new 별칭\n{login_help}/status  현재 설정\n/usage  사용 한도\n/quit  종료\n/exit  /quit 별칭\n\n$  Plugin·Skill·App 검색\n@  Plugin·Skill·파일·폴더 검색\nEsc 또는 Ctrl+C  실행 중단\nCtrl+Enter / Shift+Enter  줄바꿈\nTab  에이전트 역할 전환\nAlt+Enter  응답 중 프롬프트 대기열에 추가\nCtrl+Z / Ctrl+Y  입력 실행 취소·다시 실행\nCtrl+S  입력 초안 보관·되돌리기\nCtrl+R  프롬프트 이력 검색\nShift+Space 또는 Alt+W  작업 단계 접기/펴기\nAlt+P  우측 사이드패널 열기·닫기(폭은 패널 머리글의 [◀][▶])\nShift+Tab  Claude 권한 모드 전환"),
-                        format!("/provider [claude|codex|opencode|antigravity]  Select a provider\n/provider [claude|codex|opencode|antigravity] MODEL  Select a provider and model\n/model [MODEL] [EFFORT]  Select the current provider's model and effort\n{provider_help}{fast_help}/auto-knowledge [on|off]  Turn automatic knowledge recording on or off\n{effort_help}/Response [All|Completed]  Response compression\n/shell [hide|collapse|expand]  Shell display\n/diff [hide|collapse|expand]  Diff display\n/vibemode [off|on|super]  Set response, shell, and diff display at once\n/theme [minimal|soft|dark|gray|softpink|midnight]  Screen theme\n/language [korean|english]  Screen language\n/skin  Model color skin\n/agent [builder|planner|goal-runner|reviewer|researcher]  Choose the agent role\n/statusline  Status line items\n/side-panel  Open or close the right side panel\n{integration_help}/btw [MESSAGE]  Ephemeral side conversation\n/compact  Compact the context\n/copy  Copy the last response\n/worktree [NAME]  Continue the conversation in a git worktree\n/resume [SESSION]  Pick an earlier session\n/continue  Alias for /resume\n{rename_help}/new  New conversation\n/clear  Alias for /new\n{login_help}/status  Current settings\n/usage  Usage limits\n/quit  Quit\n/exit  Alias for /quit\n\n$  Search plugins, skills, and apps\n@  Search plugins, skills, files, and folders\nEsc or Ctrl+C  Stop the run\nCtrl+Enter / Shift+Enter  New line\nTab  Switch the agent role\nAlt+Enter  Queue a prompt while a response runs\nCtrl+Z / Ctrl+Y  Undo or redo input\nCtrl+S  Stash or restore the input draft\nCtrl+R  Search prompt history\nShift+Space or Alt+W  Collapse or expand task steps\nAlt+P  Open or close the right side panel (resize with [◀][▶] in the panel header)\nShift+Tab  Switch the Claude permission mode"),
+                        format!("/provider [claude|codex|opencode|antigravity]  provider 선택\n/provider [claude|codex|opencode|antigravity] MODEL  provider와 모델 선택\n/model [MODEL] [EFFORT]  현재 provider의 모델과 effort 선택\n{provider_help}{fast_help}/auto-knowledge [on|off]  지식 자동 기록 켜기·끄기\n{effort_help}/Response [All|Fold]  끝난 턴 접기\n/shell [hide|collapse|expand]  Shell 표시 방식\n/diff [hide|collapse|expand]  Diff 표시 방식\n/vibemode [off|on|super]  응답·Shell·Diff 표시 한 번에 설정\n/theme [minimal|soft|dark|gray|softpink|midnight]  화면 테마\n/language [korean|english]  화면 언어\n/skin  모델 색 스킨\n/agent [builder|planner|goal-runner|reviewer|researcher]  에이전트 역할 선택\n/statusline  하단 상태줄 항목 표시\n/side-panel  우측 사이드패널 열기·닫기\n{integration_help}/btw [MESSAGE]  임시 사이드 대화\n/compact  컨텍스트 압축\n/copy  마지막 답변 복사\n/worktree [NAME]  git 작업 트리에서 대화 이어 가기\n/resume [SESSION]  이전 세션 선택\n/continue  /resume 별칭\n{rename_help}/new  새 대화\n/clear  /new 별칭\n{login_help}/status  현재 설정\n/usage  사용 한도\n/quit  종료\n/exit  /quit 별칭\n\n$  Plugin·Skill·App 검색\n@  Plugin·Skill·파일·폴더 검색\nEsc 또는 Ctrl+C  실행 중단\nCtrl+Enter / Shift+Enter  줄바꿈\nTab  에이전트 역할 전환\nAlt+Enter  응답 중 프롬프트 대기열에 추가\nCtrl+Z / Ctrl+Y  입력 실행 취소·다시 실행\nCtrl+S  입력 초안 보관·되돌리기\nCtrl+R  프롬프트 이력 검색\nShift+Space 또는 Alt+W  작업 단계 접기/펴기\nAlt+P  우측 사이드패널 열기·닫기(폭은 패널 머리글의 [◀][▶])\nShift+Tab  Claude 권한 모드 전환"),
+                        format!("/provider [claude|codex|opencode|antigravity]  Select a provider\n/provider [claude|codex|opencode|antigravity] MODEL  Select a provider and model\n/model [MODEL] [EFFORT]  Select the current provider's model and effort\n{provider_help}{fast_help}/auto-knowledge [on|off]  Turn automatic knowledge recording on or off\n{effort_help}/Response [All|Fold]  Fold finished turns\n/shell [hide|collapse|expand]  Shell display\n/diff [hide|collapse|expand]  Diff display\n/vibemode [off|on|super]  Set response, shell, and diff display at once\n/theme [minimal|soft|dark|gray|softpink|midnight]  Screen theme\n/language [korean|english]  Screen language\n/skin  Model color skin\n/agent [builder|planner|goal-runner|reviewer|researcher]  Choose the agent role\n/statusline  Status line items\n/side-panel  Open or close the right side panel\n{integration_help}/btw [MESSAGE]  Ephemeral side conversation\n/compact  Compact the context\n/copy  Copy the last response\n/worktree [NAME]  Continue the conversation in a git worktree\n/resume [SESSION]  Pick an earlier session\n/continue  Alias for /resume\n{rename_help}/new  New conversation\n/clear  Alias for /new\n{login_help}/status  Current settings\n/usage  Usage limits\n/quit  Quit\n/exit  Alias for /quit\n\n$  Search plugins, skills, and apps\n@  Search plugins, skills, files, and folders\nEsc or Ctrl+C  Stop the run\nCtrl+Enter / Shift+Enter  New line\nTab  Switch the agent role\nAlt+Enter  Queue a prompt while a response runs\nCtrl+Z / Ctrl+Y  Undo or redo input\nCtrl+S  Stash or restore the input draft\nCtrl+R  Search prompt history\nShift+Space or Alt+W  Collapse or expand task steps\nAlt+P  Open or close the right side panel (resize with [◀][▶] in the panel header)\nShift+Tab  Switch the Claude permission mode"),
                     ),
                 ));
                 Action::None
@@ -13158,13 +13154,15 @@ impl AppState {
                 Action::None
             }
             "/Response" | "/response" if parts.len() == 2 => {
-                self.set_display_setting(DisplaySetting::Response, parts[1])
+                // 이름을 Fold로 바꾸기 전에 쓰던 값도 계속 받는다.
+                let value = if parts[1].eq_ignore_ascii_case("completed") { "Fold" } else { parts[1] };
+                self.set_display_setting(DisplaySetting::Response, value)
             }
             "/Response" | "/response" => {
                 self.committed.push(Block::new(
                     BlockKind::Error,
                     "Usage",
-                    "/Response [All|Completed]",
+                    "/Response [All|Fold]",
                 ));
                 Action::None
             }
@@ -17362,13 +17360,31 @@ impl AppState {
         self.response_length
     }
 
-    #[cfg(test)]
-    pub const fn response_display_mode(&self) -> ResponseDisplayMode {
-        self.response_display_mode
+    /// 화면에 보이는 대화의 Vibe. 하위 에이전트를 보는 동안에는 그쪽 것이다.
+    fn shown_vibe_mode(&self) -> VibeMode {
+        if self.viewing_subagent.is_some() { self.subagent_vibe_mode() } else { self.vibe_mode }
     }
 
-    fn set_response_display_mode(&mut self, mode: ResponseDisplayMode) {
-        self.response_display_mode = mode;
+    pub fn response_display_mode(&self) -> ResponseDisplayMode {
+        self.response_display_modes[self.shown_vibe_mode().picker_index()]
+    }
+
+    fn folds_progress(&self, vibe: VibeMode) -> bool {
+        self.response_display_modes[vibe.picker_index()] == ResponseDisplayMode::Completed
+    }
+
+    /// 화면에 보이는 Vibe 모드의 Fold/All만 바꾼다.
+    fn set_response_display_mode(&mut self, mode: ResponseDisplayMode) -> Action {
+        let vibe = self.shown_vibe_mode();
+        self.response_display_modes[vibe.picker_index()] = mode;
+        Action::PersistResponseDisplayMode(vibe, mode)
+    }
+
+    pub fn toggle_response_display_mode(&mut self) -> Action {
+        self.set_response_display_mode(match self.response_display_mode() {
+            ResponseDisplayMode::All => ResponseDisplayMode::Completed,
+            ResponseDisplayMode::Completed => ResponseDisplayMode::All,
+        })
     }
 
     pub fn is_viewing_subagent(&self) -> bool {
@@ -17388,7 +17404,9 @@ impl AppState {
         let mode = self.subagent_vibe_mode().next();
         self.subagent_vibe = Some(mode);
         // 슈퍼 바이브는 기록을 블록으로 바꿀 때 일부 항목을 빼므로 전체 기록을 다시 받는다.
+        // Codex와 OpenCode는 받아 둔 항목으로 다시 만든다.
         self.watched_subagent = None;
+        self.refresh_codex_subagent_view();
         if !cfg!(test)
             && let Err(error) = write_vibe_config_value(SUBAGENT_VIBE_KEY, mode.config_value())
         {
@@ -17488,31 +17506,28 @@ impl AppState {
     /// Records this session's vibe/response modes beside its thread id so a later
     /// resume reopens on them. Called after any change that persists a mode.
     pub fn persist_session_modes(&self) {
-        let _ = write_session_modes(
-            &self.thread_id,
-            vec![
-                (
-                    "vibe_mode".to_owned(),
-                    self.vibe_mode.config_value().to_owned(),
-                ),
-                (
-                    "model_verbosity".to_owned(),
-                    self.response_length.model_verbosity().to_owned(),
-                ),
-                (
-                    "response_display_mode".to_owned(),
-                    self.response_display_mode.config_value().to_owned(),
-                ),
-                (
-                    "shell_display_mode".to_owned(),
-                    self.shell_display_mode.config_value().to_owned(),
-                ),
-                (
-                    "diff_display_mode".to_owned(),
-                    self.diff_display_mode.config_value().to_owned(),
-                ),
-            ],
-        );
+        let mut modes = vec![
+            (
+                "vibe_mode".to_owned(),
+                self.vibe_mode.config_value().to_owned(),
+            ),
+            (
+                "model_verbosity".to_owned(),
+                self.response_length.model_verbosity().to_owned(),
+            ),
+            (
+                "shell_display_mode".to_owned(),
+                self.shell_display_mode.config_value().to_owned(),
+            ),
+            (
+                "diff_display_mode".to_owned(),
+                self.diff_display_mode.config_value().to_owned(),
+            ),
+        ];
+        modes.extend(VibeMode::PICKER_CHOICES.into_iter().zip(self.response_display_modes).map(
+            |(vibe, mode)| (vibe.response_display_key().to_owned(), mode.config_value().to_owned()),
+        ));
+        let _ = write_session_modes(&self.thread_id, modes);
     }
 
     /// Restores the vibe/response modes this session was last left on. A thread
@@ -17538,11 +17553,6 @@ impl AppState {
                         _ => ResponseLength::Short,
                     };
                 }
-                "response_display_mode" => {
-                    if let Some(mode) = ResponseDisplayMode::from_config_value(&value) {
-                        self.response_display_mode = mode;
-                    }
-                }
                 "shell_display_mode" => {
                     if let Some(mode) = ShellDisplayMode::from_config_value(&value) {
                         self.shell_display_mode = mode;
@@ -17553,7 +17563,15 @@ impl AppState {
                         self.diff_display_mode = mode;
                     }
                 }
-                _ => {}
+                _ => {
+                    if let Some(vibe) = VibeMode::PICKER_CHOICES
+                        .into_iter()
+                        .find(|vibe| vibe.response_display_key() == key)
+                        && let Some(mode) = ResponseDisplayMode::from_config_value(&value)
+                    {
+                        self.response_display_modes[vibe.picker_index()] = mode;
+                    }
+                }
             }
         }
     }
@@ -18374,12 +18392,21 @@ impl AppState {
                 None
             };
             let all = restored.as_deref().unwrap_or(items);
-            let blocks = if super_vibe {
+            let mut blocks = if super_vibe {
                 let kept = all.iter().filter(|item| !is_unread_edit_refusal(item)).cloned().collect::<Vec<_>>();
                 merged_turn_blocks(&self.cwd, turn, &kept, None)
             } else {
                 merged_turn_blocks(&self.cwd, turn, all, None)
             };
+            // 계획(Updated Plan)은 메인 대화에서만 보인다.
+            blocks.retain(|block| match block.kind {
+                BlockKind::Plan => false,
+                BlockKind::Reasoning => !super_vibe,
+                _ => true,
+            });
+            if turn_folds(turn) {
+                blocks = group_turn_response(blocks, |_| false);
+            }
             self.subagent_view_blocks.extend(blocks);
             self.subagent_turn_ends.push(self.subagent_view_blocks.len());
             if keep.is_some() && index + 1 == turns.len() && let Some(id) = turn["id"].as_str() {
@@ -19064,10 +19091,9 @@ impl AppState {
                 let mode = match selected {
                     0 => ResponseDisplayMode::All,
                     1 => ResponseDisplayMode::Completed,
-                    _ => self.response_display_mode,
+                    _ => self.response_display_mode(),
                 };
-                self.set_response_display_mode(mode);
-                Action::PersistResponseDisplayMode(mode)
+                self.set_response_display_mode(mode)
             }
             DisplaySetting::Shell => {
                 let mode = match selected {
@@ -19346,12 +19372,6 @@ impl AppState {
                 }
                 self.last_assistant_markdown = Some(block.body.clone());
                 self.turn_response_blocks.push(block.clone());
-            }
-            if is_context_compaction(&block) {
-                if self.push_unique_operation(block.clone()) {
-                    self.turn_response_blocks.push(block);
-                }
-                return;
             }
             if matches!(block.kind, BlockKind::FileChange) {
                 if let Some(signature) = operation_signature(&block)
@@ -19674,7 +19694,6 @@ impl AppState {
     fn settle_web_search_run(&mut self) {
         if let Some(run) = self.active.remove(WEB_SEARCH_RUN_ID) {
             self.active_order.retain(|id| id != WEB_SEARCH_RUN_ID);
-            self.turn_response_blocks.push(run.block.clone());
             self.committed.push(run.block);
         }
     }
@@ -19782,12 +19801,6 @@ impl AppState {
                     }
                     self.last_assistant_markdown = Some(item.block.body.clone());
                     self.turn_response_blocks.push(item.block.clone());
-                }
-                if is_context_compaction(&item.block) {
-                    if self.push_unique_operation(item.block.clone()) {
-                        self.turn_response_blocks.push(item.block);
-                    }
-                    continue;
                 }
                 if matches!(item.block.kind, BlockKind::FileChange) {
                     if operation_signature(&item.block)
@@ -20564,6 +20577,52 @@ fn set_vibe_tool_row(block: &mut Block, title: &str, count: usize, hidden: usize
     block.body.clear();
 }
 
+/// 다시 연 대화도 라이브와 같게 답변 사이의 도구, Update, 마지막 생각을 한 줄씩 모은다.
+fn gather_vibe_rows(blocks: Vec<Block>) -> Vec<Block> {
+    let mut rows = Vec::with_capacity(blocks.len());
+    // 모은 키, 보일 줄, 호출 수, 숨긴 줄 수.
+    let mut gathered: Vec<(String, Block, usize, usize)> = Vec::new();
+    for block in blocks {
+        let tool = block.title.starts_with("Tool ·");
+        let key = if tool {
+            Some(block.title.clone())
+        } else if matches!(block.kind, BlockKind::FileChange) {
+            Some("Update".to_owned())
+        } else if is_thinking(&block) && !block.body.trim().is_empty() {
+            Some("Thinking".to_owned())
+        } else {
+            None
+        };
+        let Some(key) = key else {
+            if matches!(block.kind, BlockKind::User)
+                || (matches!(block.kind, BlockKind::Assistant) && !block.body.trim().is_empty())
+            {
+                rows.extend(gathered.drain(..).map(|(_, row, ..)| row));
+            }
+            rows.push(block);
+            continue;
+        };
+        let lines = block.body.lines().count();
+        match gathered.iter_mut().find(|(gathered_key, ..)| *gathered_key == key) {
+            Some((_, row, count, hidden)) if tool => {
+                *count += 1;
+                *hidden += lines;
+                set_vibe_tool_row(row, &key, *count, *hidden);
+            }
+            Some((_, row, ..)) => *row = block,
+            None => {
+                let mut row = block;
+                if tool {
+                    set_vibe_tool_row(&mut row, &key, 1, lines);
+                }
+                gathered.push((key, row, 1, lines));
+            }
+        }
+    }
+    rows.extend(gathered.into_iter().map(|(_, row, ..)| row));
+    rows
+}
+
 /// Super Vibe 화면에 실제로 나타나는 블록. 이런 블록이 끼어들면 웹 검색 줄을 새로 센다.
 /// Claude Code가 읽지 않은 파일의 수정을 거부한 결과. 에이전트가 읽고 다시
 /// 고치는 일상 과정이라 Super Vibe에서는 실패 경고로 띄우지 않는다.
@@ -20842,7 +20901,7 @@ fn completed_item_block(cwd: &str, item: &Value) -> Option<Block> {
             ) {
                 return Some(Block::new(
                     BlockKind::Warning,
-                    format!("Failed · {}", file_changes_title(cwd, changes)),
+                    format!("{}{}", crate::renderer::FAILED_CHANGE_PREFIX, file_changes_title(cwd, changes)),
                     tr(
                         "파일 변경이 적용되지 않았습니다.",
                         "The file change wasn't applied.",
@@ -20960,17 +21019,7 @@ fn merged_turn_blocks(
     }
     // The timestamps are a fixed-width UTC format, so string order is time order.
     rows.sort_by(|left, right| (&left.0, left.1).cmp(&(&right.0, right.1)));
-    let blocks = normalized_turn_blocks(rows.into_iter().map(|(_, _, block)| block).collect());
-    let successful = turn
-        .get("status")
-        .and_then(Value::as_str)
-        .is_none_or(|status| status == "completed")
-        && turn.get("error").is_none_or(Value::is_null);
-    if successful && turn.get("peerResponse").and_then(Value::as_bool) != Some(true) {
-        group_turn_response(blocks)
-    } else {
-        blocks
-    }
+    normalized_turn_blocks(rows.into_iter().map(|(_, _, block)| block).collect())
 }
 
 /// Pasted text enters the editor buffer verbatim, but terminals and the width
@@ -21000,33 +21049,51 @@ fn sanitize_pasted_text(text: &str) -> String {
     sanitized
 }
 
-fn progress_groups_for_prompts(response: Vec<Block>, prompts: &[Block]) -> Vec<Block> {
-    let mut groups: Vec<(usize, Vec<Block>)> = Vec::new();
-    for block in response {
-        let boundary = prompts.partition_point(|prompt| prompt.id() < block.id());
-        if groups
-            .last()
-            .is_none_or(|(current, _)| *current != boundary)
-        {
-            groups.push((boundary, Vec::new()));
+/// 질문마다 답 앞의 줄을 나온 순서 그대로 한 묶음으로 바꾼다. 턴 전체의 마지막 글만 남기면,
+/// 작업 중에 질문을 더 보냈을 때 앞 질문이 답을 받지 못한 것처럼 보인다. `splits`는 질문 말고도
+/// 묶음을 나눌 줄이다.
+fn group_turn_response(rows: Vec<Block>, splits: impl Fn(&Block) -> bool) -> Vec<Block> {
+    let mut grouped = Vec::with_capacity(rows.len());
+    let mut segment = Vec::new();
+    for row in rows {
+        if matches!(row.kind, BlockKind::User) || splits(&row) {
+            close_answer_segment(&mut grouped, std::mem::take(&mut segment), true);
+            grouped.push(row);
+        } else {
+            segment.push(row);
         }
-        groups.last_mut().expect("progress group").1.push(block);
     }
-    groups
-        .into_iter()
-        .filter_map(|(_, blocks)| progress_before_answer(blocks))
-        .collect()
+    close_answer_segment(&mut grouped, segment, false);
+    grouped
 }
 
-/// 질문 하나에 이어진 글에서 답 앞의 진행만 묶는다. 턴 전체의 마지막 글만 남기면, 작업 중에
-/// 질문을 더 보냈을 때 앞 질문이 답을 받지 못한 것처럼 보인다.
-fn progress_before_answer(mut blocks: Vec<Block>) -> Option<Block> {
-    let answer = blocks
+/// 구간의 마지막 글만 남기고 그 앞을 묶는다. `cut`은 하던 일이 끝나기 전에 질문이 끼어든
+/// 구간이다. 그때는 마지막 글이 답이 아니라 중간 보고라, 그 뒤에 하던 일도 따로 묶는다.
+fn close_answer_segment(grouped: &mut Vec<Block>, mut rows: Vec<Block>, cut: bool) {
+    let written = |row: &Block| matches!(row.kind, BlockKind::Assistant) && !row.body.trim().is_empty();
+    let answer = rows
         .iter()
-        .rposition(|block| block.assistant_phase() == AssistantPhase::FinalAnswer)
-        .or_else(|| blocks.iter().rposition(|block| matches!(block.kind, BlockKind::Assistant)))?;
-    blocks.truncate(answer);
-    (!blocks.is_empty()).then(|| Block::progress_group(blocks))
+        .rposition(|row| written(row) && row.assistant_phase() == AssistantPhase::FinalAnswer)
+        .or_else(|| rows.iter().rposition(written));
+    let mut after = Vec::new();
+    if cut {
+        after = rows.split_off(answer.map_or(0, |answer| answer + 1));
+    }
+    if let Some(answer) = answer.filter(|answer| *answer > 0) {
+        let rest = rows.split_off(answer);
+        grouped.push(Block::progress_group(std::mem::replace(&mut rows, rest)));
+    }
+    grouped.append(&mut rows);
+    if !after.is_empty() {
+        grouped.push(Block::progress_group(after));
+    }
+}
+
+/// 끝까지 마친 턴만 접는다. 다른 세션에 보낸 답은 따로 묶여 있다.
+fn turn_folds(turn: &Value) -> bool {
+    turn.get("status").and_then(Value::as_str).is_none_or(|status| status == "completed")
+        && turn.get("error").is_none_or(Value::is_null)
+        && turn.get("peerResponse").and_then(Value::as_bool) != Some(true)
 }
 
 fn completed_turn_duration(turn: &Value) -> Option<Duration> {
@@ -21066,34 +21133,6 @@ fn unanswered_cancelled_turn(turn: &Value) -> bool {
                         .and_then(Value::as_str)
                         .is_some_and(|text| !text.trim().is_empty())
             })
-}
-
-fn group_turn_response(blocks: Vec<Block>) -> Vec<Block> {
-    // 되살린 블록은 시간순으로 다시 놓여 id 순서와 다를 수 있으므로 놓인 자리로 나눈다.
-    let mut replacements = blocks
-        .split(|block| matches!(block.kind, BlockKind::User))
-        .filter_map(|response| {
-            let response = response.iter().filter(|block| {
-                is_context_compaction(block)
-                    || (matches!(block.kind, BlockKind::Assistant) && !block.body.trim().is_empty())
-            });
-            progress_before_answer(response.cloned().collect())
-        })
-        .map(|group| (group.id(), group))
-        .collect::<HashMap<_, _>>();
-    let progress_ids = replacements
-        .values()
-        .flat_map(|group| group.children().iter().map(Block::id))
-        .collect::<HashSet<_>>();
-    let mut grouped = Vec::with_capacity(blocks.len());
-    for block in blocks {
-        if let Some(group) = replacements.remove(&block.id()) {
-            grouped.push(group);
-        } else if !progress_ids.contains(&block.id()) {
-            grouped.push(block);
-        }
-    }
-    grouped
 }
 
 /// The turn's `startedAt` (unix seconds), formatted the same way the rollout's
@@ -24656,6 +24695,200 @@ mod tests {
         assert_eq!(state.view().activity, None);
     }
 
+    /// 다시 연 대화도 On과 Off에서 진행 글과 도구 줄이 나온 순서대로 한 묶음에 담긴다.
+    #[test]
+    fn a_resumed_turn_groups_its_rows_in_order() {
+        let say = |id: &str| json!({ "id": id, "type": "agentMessage", "text": id });
+        let tool = |id: &str, name: &str| json!({
+            "id": id, "type": "dynamicToolCall", "tool": name, "contentItems": [{ "type": "text", "text": id }]
+        });
+        let turn = json!({ "turns": [{ "status": "completed", "durationMs": 9000, "items": [
+            { "id": "q", "type": "userMessage", "content": [{ "type": "text", "text": "질문" }] },
+            say("첫 글"), tool("r1", "Read"), say("둘째 글"), tool("r2", "Read"), tool("r3", "Read"), say("최종"),
+        ] }] });
+        for (vibe, expected) in [
+            (VibeMode::Normal, &["첫 글", "Read", "둘째 글", "Read", "Read"][..]),
+            (VibeMode::Vibe, &["첫 글", "Read 1", "둘째 글", "Read 2"][..]),
+            (VibeMode::SuperVibe, &["첫 글", "둘째 글"][..]),
+        ] {
+            let mut state = test_state();
+            state.show_welcome = false;
+            state.apply_vibe_mode(vibe);
+            state.load_history(&turn, None);
+            let blocks = state.drain_committed();
+            assert_eq!(blocks.len(), 3, "{vibe:?}");
+            assert!(blocks[0].response_duration().is_some() && matches!(blocks[1].kind, BlockKind::ProgressGroup));
+            let rows = blocks[1].children().iter().map(|row| format!("{}{}", row.title, row.body)).collect::<Vec<_>>();
+            assert_eq!(rows.len(), expected.len(), "{rows:?}");
+            assert!(rows.iter().zip(expected).all(|(row, text)| row.contains(text)), "{rows:?}");
+            assert_eq!(blocks[2].body, "최종");
+        }
+    }
+
+    /// 앞 답변의 글자가 남은 채 다음 질문을 보내도, 앞 턴의 묶음은 다시 묶이거나 시간이 바뀌지 않는다.
+    #[test]
+    fn a_follow_up_sent_while_the_answer_streams_leaves_the_last_group_alone() {
+        let mut state = test_state();
+        let say = |state: &mut AppState, id: &str, text: &str| {
+            state.complete_item(&json!({ "id": id, "type": "agentMessage", "text": text }));
+        };
+        state.editor.set_text("첫 질문");
+        assert!(matches!(state.submit_editor(), Action::Submit(_)));
+        state.handle_notification("turn/started", &json!({ "turn": { "id": "first" } }));
+        say(&mut state, "p1", "첫 진행");
+        let mut blocks = state.drain_committed();
+        state.handle_notification("item/agentMessage/delta", &json!({ "itemId": "a1", "delta": "첫 답변".repeat(100) }));
+        drain_frames(&mut state, 30);
+        state.handle_notification("turn/completed", &json!({ "turn": { "id": "first", "status": "completed" } }));
+        state.editor.set_text("다음 질문");
+        assert!(matches!(state.submit_editor(), Action::Submit(_)));
+        assert!(state.finished_stream.is_some());
+        state.handle_notification("turn/started", &json!({ "turn": { "id": "second" } }));
+        while state.finished_stream.is_some() {
+            state.drain_stream_text(TEST_FRAME);
+            blocks.extend(state.drain_committed());
+        }
+        say(&mut state, "p2", "둘째 진행");
+        blocks.extend(state.drain_committed());
+        say(&mut state, "a2", "둘째 답변");
+        state.handle_notification("turn/completed", &json!({ "turn": { "id": "second", "status": "completed" } }));
+        blocks.extend(state.drain_committed());
+
+        let groups = blocks.iter().filter(|block| matches!(block.kind, BlockKind::ProgressGroup)).collect::<Vec<_>>();
+        let bodies = groups.iter().map(|group| group.children().iter().map(|row| row.body.as_str()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(bodies, [["첫 진행"], ["둘째 진행"]]);
+        // 질문이 있는 턴의 시간은 질문 상자가 가진다.
+        assert!(groups.iter().all(|group| group.response_duration().is_none()));
+    }
+
+    /// 대화를 불러오는 동안 보낸 질문의 턴이 끝나도, 되살린 대화는 다시 묶이지 않는다.
+    #[test]
+    fn a_turn_sent_while_history_loads_groups_only_its_own_rows() {
+        let mut state = test_state();
+        state.prepare_resume();
+        state.begin_thread_switch();
+        state.set_host_loading(true);
+        state.editor.set_text("새 질문");
+        assert!(matches!(state.submit_editor(), Action::Submit(_)));
+        state.drain_committed();
+        state.attach_thread("restored".into(), "cwd".into(), "gpt-5.6-sol", Some("high"));
+        let say = |id: &str| json!({ "type": "agentMessage", "id": id, "text": id });
+        state.load_history(&json!({ "turns": [
+            { "id": "old", "items": [say("옛 진행"), say("옛 답변")] },
+            { "id": "cut", "status": "interrupted", "items": [say("끊긴 진행"), say("끊긴 답변")] },
+        ] }), None);
+        state.set_host_loading(false);
+        state.drain_committed();
+        state.handle_notification("turn/started", &json!({ "turn": { "id": "new" } }));
+        for id in ["새 진행", "새 답변"] {
+            state.complete_item(&say(id));
+            state.drain_committed();
+        }
+        state.handle_notification("turn/completed", &json!({ "turn": { "id": "new", "status": "completed" } }));
+        let groups = state.drain_committed().into_iter()
+            .filter(|block| matches!(block.kind, BlockKind::ProgressGroup)).collect::<Vec<_>>();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].children().iter().map(|row| row.body.as_str()).collect::<Vec<_>>(), ["새 진행"]);
+        assert!(groups[0].response_duration().is_none());
+    }
+
+    /// 앞 턴의 줄이 늦게 넘어와도 이번 턴의 묶음에 섞이지 않고, 사용자가 `!`로 돌린 명령은
+    /// 묶음을 나눠 앞뒤 줄의 순서를 지킨다.
+    #[test]
+    fn a_turn_groups_only_its_own_rows() {
+        let mut state = test_state();
+        state.apply_vibe_mode(VibeMode::Normal);
+        let say = |state: &mut AppState, text: &str| {
+            state.complete_item(&json!({ "id": text, "type": "agentMessage", "text": text }));
+        };
+        let finish = |state: &mut AppState| {
+            state.handle_notification("turn/completed", &json!({ "turn": { "status": "completed" } }));
+        };
+        state.set_turn_started("first".to_owned());
+        say(&mut state, "앞 턴 진행");
+        say(&mut state, "앞 턴 답변");
+        finish(&mut state);
+        // 앞 턴을 화면에 넘기기 전에 다음 턴이 저절로 시작된다.
+        state.set_turn_started("second".to_owned());
+        say(&mut state, "이번 진행");
+        say(&mut state, "명령 앞");
+        state.drain_committed();
+        let anchor = state.begin_local_shell("git status");
+        state.drain_committed();
+        state.finish_local_shell(&anchor, "git status", "clean".to_owned(), Some(0), 5);
+        say(&mut state, "명령 뒤");
+        say(&mut state, "이번 답변");
+        finish(&mut state);
+        let groups = state.drain_committed().into_iter()
+            .filter(|block| matches!(block.kind, BlockKind::ProgressGroup)).collect::<Vec<_>>();
+        let rows = groups.iter().map(|group| group.children().iter().map(|row| row.body.as_str()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(rows, [["이번 진행"], ["명령 뒤"]]);
+    }
+
+    /// 하위 에이전트도 일하는 동안에는 진행을 모두 보이고, 끝난 뒤에 접는다.
+    #[test]
+    fn a_running_subagent_stays_unfolded_until_it_ends() {
+        let mut state = state_with_a_running_subagent();
+        state.view_subagent(Some("toolu_1".to_owned()));
+        state.set_response_display_mode(ResponseDisplayMode::Completed);
+        assert!(!state.view().subagent_view.unwrap().fold_progress_groups);
+        state.subagents.clear();
+        assert!(state.view().subagent_view.unwrap().fold_progress_groups);
+    }
+
+    /// Fold와 All은 Vibe 모드마다 따로 기억한다.
+    #[test]
+    fn each_vibe_mode_keeps_its_own_fold_setting() {
+        let mut state = test_state();
+        // 고른 적이 없으면 Super Vibe만 접는다.
+        assert_eq!(VibeMode::PICKER_CHOICES.map(|vibe| state.folds_progress(vibe)), [false, false, true]);
+        for (vibe, mode) in [
+            (VibeMode::Normal, ResponseDisplayMode::Completed),
+            (VibeMode::Vibe, ResponseDisplayMode::All),
+            (VibeMode::SuperVibe, ResponseDisplayMode::Completed),
+        ] {
+            state.apply_vibe_mode(vibe);
+            let action = state.set_response_display_mode(mode);
+            assert!(matches!(action, Action::PersistResponseDisplayMode(saved, value) if saved == vibe && value == mode));
+        }
+        for (vibe, folds) in [(VibeMode::Normal, true), (VibeMode::Vibe, false), (VibeMode::SuperVibe, true)] {
+            state.apply_vibe_mode(vibe);
+            assert_eq!(state.view().fold_progress_groups, folds, "{vibe:?}");
+            assert_eq!(state.composer_mode().response, Some(state.response_display_mode()));
+        }
+
+        // 하위 에이전트를 보는 동안에는 그 화면의 모드가 바뀌고 메인은 그대로다.
+        state.viewing_subagent = Some("child".to_owned());
+        state.subagent_vibe = Some(VibeMode::Vibe);
+        assert!(matches!(
+            state.toggle_response_display_mode(),
+            Action::PersistResponseDisplayMode(VibeMode::Vibe, ResponseDisplayMode::Completed)
+        ));
+        assert!(state.view().subagent_view.unwrap().fold_progress_groups);
+        assert_eq!(state.response_display_modes[VibeMode::SuperVibe.picker_index()], ResponseDisplayMode::Completed);
+    }
+
+    /// 세션을 준비하는 동안 여러 모드에서 누른 값은 모드마다 마지막 것만 남는다.
+    #[test]
+    fn startup_keeps_the_last_fold_click_of_each_vibe_mode() {
+        let mut state = test_state();
+        for (vibe, mode) in [
+            (VibeMode::Vibe, ResponseDisplayMode::Completed),
+            (VibeMode::Normal, ResponseDisplayMode::Completed),
+            (VibeMode::Vibe, ResponseDisplayMode::All),
+        ] {
+            state.defer_startup_action(Action::PersistResponseDisplayMode(vibe, mode));
+        }
+        let held = state.take_deferred_startup_actions();
+        assert!(matches!(
+            held[..],
+            [
+                Action::PersistResponseDisplayMode(VibeMode::Normal, ResponseDisplayMode::Completed),
+                Action::PersistResponseDisplayMode(VibeMode::Vibe, ResponseDisplayMode::All),
+            ]
+        ));
+    }
+
     #[test]
     fn response_command_shows_descriptions_and_applies_both_modes() {
         let mut state = test_state();
@@ -24665,33 +24898,33 @@ mod tests {
         let overlay = state.overlay_view().expect("Response picker");
         let slider = overlay.slider.expect("Response choices");
         assert_eq!(overlay.title, "Response");
-        assert_eq!(slider.efforts, ["All", "Completed"]);
+        assert_eq!(slider.efforts, ["All", "Fold"]);
         assert_eq!(slider.selected, 1);
         assert_eq!(
             slider.detail.as_deref(),
-            Some("Super Vibe 모드 전용입니다. 완료되면 최종 답변만 남기고 앞선 응답을 접습니다.")
+            Some("완료되면 최종 답변만 남기고 나머지를 한 줄로 접습니다. Vibe 모드마다 따로 기억합니다.")
         );
         assert_eq!(
             DisplaySetting::Response.detail(0).as_deref(),
-            Some("Super Vibe 모드 전용입니다. 진행 응답을 모두 표시합니다.")
+            Some("진행 글과 도구 줄을 모두 표시합니다. Vibe 모드마다 따로 기억합니다.")
         );
 
         let action = state.click_effort_step(0);
         assert!(matches!(
             action,
-            Action::PersistResponseDisplayMode(ResponseDisplayMode::All)
+            Action::PersistResponseDisplayMode(VibeMode::Vibe, ResponseDisplayMode::All)
         ));
         assert_eq!(state.response_display_mode(), ResponseDisplayMode::All);
 
-        let action = state.run_slash_command("/response Completed");
-        assert!(matches!(
-            action,
-            Action::PersistResponseDisplayMode(ResponseDisplayMode::Completed)
-        ));
-        assert_eq!(
-            state.response_display_mode(),
-            ResponseDisplayMode::Completed
-        );
+        for command in ["/response fold", "/response Completed"] {
+            state.set_response_display_mode(ResponseDisplayMode::All);
+            let action = state.run_slash_command(command);
+            assert!(matches!(
+                action,
+                Action::PersistResponseDisplayMode(VibeMode::Vibe, ResponseDisplayMode::Completed)
+            ));
+            assert_eq!(state.response_display_mode(), ResponseDisplayMode::Completed);
+        }
     }
 
     #[test]
@@ -26444,9 +26677,9 @@ mod tests {
             None,
         );
         let restored = state.drain_committed();
-        assert_eq!(rows(restored[..2].to_vec()), [row("Grep", 2), row("Read", 1)]);
-        assert_eq!(restored[2].body, "답변");
-        assert_eq!(restored[3].title, row("Read", 1));
+        assert_eq!(rows(restored[0].children().to_vec()), [row("Grep", 2), row("Read", 1)]);
+        assert_eq!(restored[1].body, "답변");
+        assert_eq!(restored[2].title, row("Read", 1));
     }
 
     #[test]
@@ -27072,26 +27305,21 @@ mod tests {
 
         state.load_history(&history_thread(), Some(&rollout));
 
-        let titles = state
-            .committed
-            .iter()
-            .map(|block| block.title.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(titles[0], "1 earlier update");
-        assert_eq!(titles[1], "Shell · 1 command · completed · 1.6s");
-        assert_eq!(titles[3], "Codex");
         assert!(matches!(state.committed[0].kind, BlockKind::ProgressGroup));
-        assert_eq!(state.committed[0].children().len(), 1);
-        assert!(matches!(state.committed[1].kind, BlockKind::Tool));
-        assert_eq!(state.committed[1].children().len(), 1);
+        assert_eq!(state.committed[1].title, "Codex");
+        let rows = state.committed[0].children();
+        let titles = rows.iter().map(|block| block.title.as_str()).collect::<Vec<_>>();
+        assert_eq!(titles, ["Codex", "Shell · 1 command · completed · 1.6s", "Update(0 files)"]);
+        assert!(matches!(rows[1].kind, BlockKind::Tool));
+        assert_eq!(rows[1].children().len(), 1);
         assert_eq!(
-            state.committed[1].children()[0].title,
+            rows[1].children()[0].title,
             "Shell · cargo test · exit 0 · 1.6s"
         );
-        assert_eq!(state.committed[1].children()[0].body, "ok");
+        assert_eq!(rows[1].children()[0].body, "ok");
         // The file change sorts by its `patch_apply_end` time: after the shell run
         // at 15:08:36, before the message at 15:09:58.
-        assert!(matches!(state.committed[2].kind, BlockKind::FileChange));
+        assert!(matches!(rows[2].kind, BlockKind::FileChange));
     }
 
     /// The turn's own items already hold the shell run and the thinking, so the
@@ -27125,13 +27353,12 @@ mod tests {
 
         state.load_history(&thread, Some(&rollout));
 
-        let shells = state
-            .committed
+        let rows = state.committed[0].children();
+        let shells = rows
             .iter()
             .filter(|block| block.title.starts_with("Shell ·"))
             .count();
-        let thinking = state
-            .committed
+        let thinking = rows
             .iter()
             .filter(|block| is_thinking(block))
             .count();
@@ -27267,8 +27494,8 @@ mod tests {
         // turn's start time and the shell run — the only thing with a real
         // timestamp — sorts after them. Asserting the position (not just
         // finding the block by title) is what catches an order regression.
-        assert_eq!(state.committed.len(), 4);
-        let bash = &state.committed[3];
+        assert_eq!(state.committed.len(), 3);
+        let bash = &state.committed[2];
         assert_eq!(bash.title, "Shell · 1 command · 1 failed · 2.0s");
         assert!(matches!(bash.kind, BlockKind::Warning));
         assert_eq!(bash.children().len(), 1);
@@ -29314,16 +29541,10 @@ mod tests {
 
         state.load_history(&history_thread(), None);
 
-        let titles = state
-            .committed
-            .iter()
-            .map(|block| block.title.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(titles.len(), 3);
-        assert_eq!(titles[0], "1 earlier update");
-        assert_eq!(state.committed[0].children().len(), 1);
-        assert_eq!(titles[1], "Update(0 files)");
-        assert_eq!(titles[2], "Codex");
+        let titles = |blocks: &[Block]| blocks.iter().map(|block| block.title.clone()).collect::<Vec<_>>();
+        assert_eq!(state.committed.len(), 2);
+        assert_eq!(titles(state.committed[0].children()), ["Codex", "Update(0 files)"]);
+        assert_eq!(state.committed[1].title, "Codex");
     }
 
     #[test]
@@ -31782,18 +32003,16 @@ mod tests {
     }
 
     #[test]
-    fn composer_badge_carries_only_the_vibe_mode() {
+    fn composer_badge_carries_the_vibe_mode_and_its_fold_setting() {
         let mut state = test_state();
         state.set_fast_mode(false);
-        state.set_response_display_mode(ResponseDisplayMode::Completed);
+        state.set_response_display_mode(ResponseDisplayMode::All);
 
         let badge = state.composer_mode();
 
         assert_eq!(badge.label, "Full access");
         assert_eq!(badge.vibe_mode, "On");
-        assert_eq!(badge.response, None);
-        state.apply_vibe_mode(VibeMode::SuperVibe);
-        assert_eq!(state.composer_mode().response, Some(ResponseDisplayMode::Completed));
+        assert_eq!(badge.response, Some(ResponseDisplayMode::All));
 
         state.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
         assert_eq!(state.composer_mode().label, "Full access");
@@ -31815,6 +32034,19 @@ mod tests {
             assert_eq!(state.composer_mode().vibe_mode, expected);
             assert_eq!(state.vibe_mode(), VibeMode::Normal);
         }
+        // 받아 둔 항목으로 그리는 하위 에이전트는 모드를 바꾸면 숨긴 생각이 바로 돌아온다.
+        state.codex_subagent_items.insert("child".to_owned(), vec![
+            json!({ "id": "r", "type": "reasoning", "summary": ["생각"] }),
+            json!({ "id": "a", "type": "agentMessage", "text": "답" }),
+        ]);
+        state.refresh_codex_subagent_view();
+        assert_eq!(state.subagent_view_blocks.len(), 1);
+        state.cycle_subagent_vibe_mode();
+        assert_eq!(state.subagent_view_blocks.len(), 2);
+        while state.subagent_vibe_mode() != VibeMode::SuperVibe {
+            state.cycle_subagent_vibe_mode();
+        }
+
         state.viewing_subagent = Some("other".to_owned());
         assert_eq!(state.composer_mode().vibe_mode, "SuperVibe");
         assert!(state.view().subagent_view.unwrap().fold_progress_groups);
@@ -31843,20 +32075,25 @@ mod tests {
         let history = json!({ "id": "toolu_1", "turns": [{ "id": "t1", "items": [
             { "type": "fileChange", "id": "e1", "status": "failed", "result": "File has not been read yet. Read it first before writing to it.",
               "changes": [{ "path": "cwd/a.rs", "kind": { "type": "update" }, "diff": "" }] },
+            { "type": "reasoning", "id": "r1", "summary": ["a thought"] },
             { "type": "agentMessage", "id": "a1", "text": "done" },
         ] }] });
-        let warned = |state: &AppState| {
-            state.subagent_view_blocks.iter().any(|block| matches!(block.kind, BlockKind::Warning))
+        // 답변 앞의 줄은 한 묶음에 들어 있다.
+        let kinds = |state: &AppState, wanted: fn(&BlockKind) -> bool| {
+            state.subagent_view_blocks.iter().flat_map(|block| block.children()).any(|row| wanted(&row.kind))
         };
+        let warned = |state: &AppState| kinds(state, |kind| matches!(kind, BlockKind::Warning));
+        let thought = |state: &AppState| kinds(state, |kind| matches!(kind, BlockKind::Reasoning));
         state.handle_notification("turn/subagent/history", &history);
-        assert!(warned(&state));
+        assert!(warned(&state) && thought(&state));
 
         while state.subagent_vibe_mode() != VibeMode::SuperVibe {
             state.cycle_subagent_vibe_mode();
         }
         assert_eq!(state.take_subagent_watch_change(), Some(Some("toolu_1".to_owned())));
         state.handle_notification("turn/subagent/history", &history);
-        assert!(!warned(&state) && state.subagent_view_blocks.iter().any(|block| block.body == "done"));
+        assert!(!warned(&state) && !thought(&state));
+        assert!(state.subagent_view_blocks.iter().any(|block| block.body == "done"));
     }
 
     #[test]
@@ -34346,7 +34583,6 @@ mod tests {
             .expect("progress group");
 
         assert_eq!(group.children().len(), 2);
-        assert_eq!(group.title, "2 earlier updates");
     }
 
     /// 진행 글은 턴이 끝날 때까지 모두 보이고, 끝나면 최종 답변만 남기고 한 번에 접힌다.
@@ -34406,7 +34642,7 @@ mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(groups.len(), expected, "{provider}");
                 if let [group] = &groups[..] {
-                    assert_eq!(group.title, "3 earlier updates");
+                    assert_eq!(group.children().len(), 3);
                     assert_eq!(group.children()[0].title, "Context compacted");
                     assert_eq!(group.children()[1].body, "글 0");
                     assert_eq!(group.children()[2].body, "글 1");
@@ -34491,6 +34727,47 @@ mod tests {
                 .collect::<Vec<_>>();
 
             assert_eq!(groups, [vec!["첫 요청 확인"], vec!["끝 요청 확인", "끝 요청 수정"]], "{labelled}");
+        }
+    }
+
+    /// 작업 도중 질문이 끼어들면 마지막 글 뒤에 하던 일도 따로 묶는다. 글 없이 일만 했으면
+    /// 통째로 묶고, 최종 답변 뒤에 남은 줄은 묶지 않는다.
+    #[test]
+    fn work_before_a_steer_gets_a_group_of_its_own() {
+        for automatic in [false, true] {
+            let mut state = test_state();
+            state.apply_vibe_mode(VibeMode::Normal);
+            let ask = |state: &mut AppState, text: &str| state.submit_text(text.to_owned(), text.to_owned());
+            if automatic {
+                state.handle_notification("turn/started", &json!({ "turn": { "id": "turn" } }));
+            } else {
+                assert!(matches!(ask(&mut state, "첫 질문"), Action::Submit(_)));
+                state.set_turn_started("turn".to_owned());
+            }
+            for row in ["진행", "Read", "마지막 글", "Grep", "Glob", "+", "LS", "+", "끝 진행", "답변", "Task"] {
+                let item = match row {
+                    "+" => {
+                        assert!(matches!(ask(&mut state, "추가"), Action::Steer(_)));
+                        continue;
+                    }
+                    tool if tool.is_ascii() => json!({ "id": tool, "type": "dynamicToolCall", "tool": tool }),
+                    text => json!({ "id": text, "type": "agentMessage", "text": text }),
+                };
+                state.handle_notification("item/completed", &json!({ "item": item }));
+                state.drain_committed();
+            }
+            state.handle_notification("turn/completed", &json!({ "turn": { "id": "turn", "status": "completed" } }));
+            let groups = state.drain_committed().into_iter()
+                .filter(|block| matches!(block.kind, BlockKind::ProgressGroup)).collect::<Vec<_>>();
+            let rows = groups.iter().map(|group| {
+                group.children().iter().map(|row| row.title.clone() + &row.body).map(|row| row.replace("Codex", "")).collect::<Vec<_>>()
+            }).collect::<Vec<_>>();
+            assert_eq!(rows, [
+                vec!["진행", "Tool · Read"], vec!["Tool · Grep", "Tool · Glob"], vec!["Tool · LS"], vec!["끝 진행"],
+            ], "{automatic}");
+            // 질문 없이 시작된 턴의 시간은 첫 묶음에만 적는다.
+            let timed = groups.iter().map(|group| group.response_duration().is_some()).collect::<Vec<_>>();
+            assert_eq!(timed, [automatic, false, false, false]);
         }
     }
 
@@ -34779,8 +35056,8 @@ mod tests {
         assert_eq!(groups[0].children().len(), 1);
         assert_eq!(groups[0].children()[0].body, "질문 전 응답");
         assert_eq!(groups[1].children()[0].body, "질문 뒤 응답");
-        assert!(groups[0].id() < answer.id());
-        assert!(groups[1].id() > answer.id());
+        assert!(groups[0].children()[0].id() < answer.id());
+        assert!(groups[1].children()[0].id() > answer.id());
     }
 
     #[test]
@@ -34877,8 +35154,8 @@ mod tests {
         assert_eq!(groups[0].children().len(), 1);
         assert_eq!(groups[0].children()[0].body, "질문 전 응답");
         assert_eq!(groups[1].children()[0].body, "질문 뒤 응답");
-        assert!(groups[0].id() < answer.id());
-        assert!(groups[1].id() > answer.id());
+        assert!(groups[0].children()[0].id() < answer.id());
+        assert!(groups[1].children()[0].id() > answer.id());
     }
 
     #[test]
@@ -34890,7 +35167,7 @@ mod tests {
             bool,
             bool,
             usize,
-            &'static str,
+            usize,
         );
         let cases: &[Case] = &[
             (
@@ -34900,7 +35177,7 @@ mod tests {
                 true,
                 false,
                 1,
-                "3 earlier updates",
+                3,
             ),
             (
                 "before the first update",
@@ -34909,7 +35186,7 @@ mod tests {
                 true,
                 true,
                 0,
-                "3 earlier updates",
+                3,
             ),
             (
                 "without an update",
@@ -34918,7 +35195,7 @@ mod tests {
                 false,
                 false,
                 0,
-                "1 earlier update",
+                1,
             ),
         ];
 
@@ -34929,7 +35206,7 @@ mod tests {
             report_boundary,
             submit_prompt,
             compact_index,
-            expected_title,
+            expected_rows,
         ) in cases
         {
             let mut state = test_state();
@@ -35005,7 +35282,7 @@ mod tests {
                 .find(|block| matches!(block.kind, BlockKind::ProgressGroup))
                 .unwrap_or_else(|| panic!("missing progress group: {name}"));
 
-            assert_eq!(group.title, expected_title, "{name}");
+            assert_eq!(group.children().len(), expected_rows, "{name}");
             assert_eq!(
                 group.children()[compact_index].title,
                 "Context compacted",
@@ -35016,7 +35293,7 @@ mod tests {
 
     #[test]
     fn context_compaction_positions_fold_into_resumed_history() {
-        for (name, blocks, expected_title, compact_index) in [
+        for (name, blocks, expected_rows, compact_index) in [
             (
                 "between updates",
                 vec![
@@ -35028,7 +35305,7 @@ mod tests {
                     Block::new(BlockKind::Assistant, "Codex", "최종 답변")
                         .with_assistant_phase(AssistantPhase::FinalAnswer),
                 ],
-                "3 earlier updates",
+                3,
                 1,
             ),
             (
@@ -35040,17 +35317,17 @@ mod tests {
                     Block::new(BlockKind::Assistant, "Codex", "최종 답변")
                         .with_assistant_phase(AssistantPhase::FinalAnswer),
                 ],
-                "2 earlier updates",
+                2,
                 0,
             ),
         ] {
-            let grouped = group_turn_response(blocks);
+            let grouped = group_turn_response(blocks, |_| false);
             let group = grouped
                 .iter()
                 .find(|block| matches!(block.kind, BlockKind::ProgressGroup))
                 .unwrap_or_else(|| panic!("missing progress group: {name}"));
 
-            assert_eq!(group.title, expected_title, "{name}");
+            assert_eq!(group.children().len(), expected_rows, "{name}");
             assert_eq!(
                 group.children()[compact_index].title,
                 "Context compacted",
@@ -35076,7 +35353,7 @@ mod tests {
             Block::new(BlockKind::System, "Context compacted", ""),
             Block::new(BlockKind::Assistant, "Codex", "최종 답변")
                 .with_assistant_phase(AssistantPhase::FinalAnswer),
-        ])
+        ], |_| false)
         .iter()
         .map(|block| match block.children() {
             [] => block.body.clone(),
@@ -35621,7 +35898,7 @@ mod tests {
             state.drain_committed();
             if steer {
                 assert!(matches!(state.submit_text("추가".to_owned(), "추가".to_owned()), Action::Steer(_)));
-                let prompt = state.turn_response_boundaries[0].id();
+                let prompt = state.turn_prompts[0].id();
                 state.turn_prompt_started_at.insert(prompt, Instant::now() - Duration::from_secs(20));
                 state.handle_notification("item/completed", &message("추가 진행", "commentary"));
             }

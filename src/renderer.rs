@@ -118,8 +118,8 @@ pub enum BlockKind {
     Update,
     User,
     Assistant,
-    /// Earlier assistant updates from one completed turn, folded behind a
-    /// disclosure row while the final answer stays visible below it.
+    /// Everything a completed turn showed above its final answer, in order. Folded
+    /// behind a disclosure row, or drawn in place when the fold is off.
     ProgressGroup,
     PeerResponse,
     Reasoning,
@@ -206,6 +206,12 @@ pub struct LiveBlockView<'a> {
 }
 
 static NEXT_BLOCK_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The id the next block will get, so every block made from now on has at least this one.
+pub fn next_block_id() -> u64 {
+    NEXT_BLOCK_ID.load(Ordering::Relaxed)
+}
+
 #[cfg(not(test))]
 static CHAT_LAYOUT: AtomicBool = AtomicBool::new(true);
 #[cfg(test)]
@@ -341,17 +347,9 @@ impl Block {
         block
     }
 
+    /// Keeps an id of its own: its first row may be a tool row that opens separately.
     pub fn progress_group(children: Vec<Block>) -> Self {
-        let count = children.len();
-        let child_id = children.first().map(Block::id);
-        let mut block = Self::new(
-            BlockKind::ProgressGroup,
-            format!("{count} earlier update{}", if count == 1 { "" } else { "s" }),
-            "",
-        );
-        if let Some(child_id) = child_id {
-            block.id = child_id;
-        }
+        let mut block = Self::new(BlockKind::ProgressGroup, "", "");
         block.children = children;
         block
     }
@@ -1717,15 +1715,28 @@ pub(crate) enum SelectionResult {
     None,
 }
 
+/// Where `block` lands in the history: the row it replaces, the progress group that
+/// already holds that row, or the first of the rows it gathers.
+fn history_position(history: &[Block], block: &Block) -> Option<usize> {
+    let holds = |group: &Block, row: &Block| {
+        matches!(group.kind, BlockKind::ProgressGroup)
+            && group.children().iter().any(|child| child.id() == row.id())
+    };
+    history
+        .iter()
+        .position(|existing| existing.id() == block.id() || holds(existing, block) || holds(block, existing))
+}
+
 fn replace_history_block(history: &mut Vec<Block>, incoming: Block) -> bool {
-    let Some(existing) = history
-        .iter_mut()
-        .find(|existing| existing.id() == incoming.id())
-    else {
+    let Some(index) = history_position(history, &incoming) else {
         history.push(incoming);
         return false;
     };
-    *existing = incoming;
+    let existing = &mut history[index];
+    match existing.children.iter().position(|child| child.id() == incoming.id()) {
+        Some(row) if matches!(existing.kind, BlockKind::ProgressGroup) => existing.children[row] = incoming,
+        _ => *existing = incoming,
+    }
     true
 }
 
@@ -1738,11 +1749,18 @@ fn merge_history_block(history: &mut Vec<Block>, incoming: Block) -> bool {
         .iter()
         .map(Block::id)
         .collect::<HashSet<_>>();
-    let insertion = history
-        .iter()
-        .position(|block| child_ids.contains(&block.id()) || block.id() == incoming.id());
-    let Some(insertion) = insertion else {
-        history.push(incoming);
+    let Some(insertion) = history_position(history, &incoming) else {
+        // A long turn can push all of these rows out of the display before it ends. The
+        // transcript then ends in a newer answer, and appending them would put old progress
+        // below it. A resumed group comes before its answer.
+        let last = history.iter().rfind(|block| matches!(block.kind, BlockKind::User | BlockKind::Assistant));
+        let outlived = last.is_some_and(|last| {
+            matches!(last.kind, BlockKind::Assistant)
+                && incoming.children().iter().all(|row| row.id() < last.id())
+        });
+        if !outlived {
+            history.push(incoming);
+        }
         return false;
     };
     history.retain(|block| !child_ids.contains(&block.id()) && block.id() != incoming.id());
@@ -1819,22 +1837,46 @@ fn trim_transcript_history(
     let mut changed = false;
 
     for block in &mut history[payload_start..] {
-        changed |= fit_history_block(block, &mut (max_blocks / 2).max(1), &mut (max_bytes / 2));
+        // 묶음은 낱개이던 줄을 모은 것이라, 한 줄의 한도를 통째로 걸면 턴이 끝날 때 앞부분이 사라진다.
+        let rows = if matches!(block.kind, BlockKind::ProgressGroup) {
+            block.children.as_mut_slice()
+        } else {
+            std::slice::from_mut(block)
+        };
+        for row in rows {
+            changed |= fit_history_block(row, &mut (max_blocks / 2).max(1), &mut (max_bytes / 2));
+        }
     }
+    let is_prompt = |block: &Block| matches!(block.kind, BlockKind::User)
+        && block.children.is_empty() && block.title != "Question answers";
+    let latest_prompt = history.iter().rposition(is_prompt);
     let mut usage = (0, 0);
     let mut start = history.len();
-    for block in history[payload_start..].iter().rev() {
-        let next = block_history_usage(block);
-        if usage.0 + next.0 > max_blocks || usage.1 + next.1 > max_bytes {
+    while start > payload_start {
+        let index = start - 1;
+        let overflows = |next: (usize, usize)| usage.0 + next.0 > max_blocks || usage.1 + next.1 > max_bytes;
+        let mut next = block_history_usage(&history[index]);
+        if overflows(next)
+            && matches!(history[index].kind, BlockKind::ProgressGroup)
+            && latest_prompt.is_none_or(|prompt| prompt < index)
+        {
+            // 마지막 질문의 묶음은 낱개일 때처럼 오래된 줄부터 빼고, 질문이 들어갈 자리를 남긴다.
+            let prompt = latest_prompt.map_or((0, 0), |prompt| block_history_usage(&history[prompt]));
+            changed |= fit_history_block(
+                &mut history[index],
+                &mut max_blocks.saturating_sub(usage.0 + prompt.0),
+                &mut max_bytes.saturating_sub(usage.1 + prompt.1),
+            );
+            next = block_history_usage(&history[index]);
+        }
+        if overflows(next) {
             break;
         }
         usage.0 += next.0;
         usage.1 += next.1;
-        start -= 1;
+        start = index;
     }
     if start > payload_start {
-        let is_prompt = |block: &Block| matches!(block.kind, BlockKind::User)
-            && block.children.is_empty() && block.title != "Question answers";
         if let Some(offset) = history[start..].iter().position(is_prompt) {
             start += offset;
             history.drain(payload_start..start);
@@ -3730,22 +3772,6 @@ impl Renderer {
 
     /// `history_block_lines` for a block of `history`, which a relayout has moved out.
     fn history_block_lines_in(&self, history: &[Block], block: &Block, width: u16) -> Vec<PaintLine> {
-        if matches!(block.kind, BlockKind::ProgressGroup) && !self.fold_progress_groups {
-            let mut lines = Vec::new();
-            let mut previous = None;
-            for child in block.children() {
-                let child_lines = block_group_lines(
-                    child,
-                    width,
-                    self.shell_display_mode,
-                    self.diff_display_mode,
-                    self.expanded_tools.contains(&child.id()),
-                );
-                append_compact_open_code_response(&mut lines, previous, child, child_lines);
-                previous = Some(child);
-            }
-            return lines;
-        }
         folded_history_lines(
             history,
             block,
@@ -3753,8 +3779,12 @@ impl Renderer {
             self.shell_display_mode,
             self.diff_display_mode,
             self.fold_progress_groups,
-            self.expanded_tools.contains(&block.id()),
+            &self.expanded_tools,
         )
+    }
+
+    fn draws_fold_line(&self, block: &Block) -> bool {
+        self.fold_progress_groups && has_folded_rows(block, self.shell_display_mode, self.diff_display_mode)
     }
 
     fn remove_startup_update_from_history(&mut self, include_welcome: bool) -> bool {
@@ -4134,16 +4164,7 @@ impl Renderer {
                 PaintLine::blank(),
             ];
             let header_rows = lines.len();
-            // 계획(Updated Plan)은 메인 대화에서만 보인다.
-            for block in visible_transcript_blocks(
-                view.blocks.iter().filter(|block| match block.kind {
-                    BlockKind::Plan => false,
-                    BlockKind::Reasoning => view.vibe != VibeMode::SuperVibe,
-                    _ => true,
-                }),
-                self.shell_display_mode,
-                self.diff_display_mode,
-            ) {
+            for block in visible_transcript_blocks(view.blocks, self.shell_display_mode, self.diff_display_mode) {
                 lines.extend(self.history_block_lines(block, width));
             }
             if lines.len() == header_rows {
@@ -5049,10 +5070,7 @@ impl Renderer {
 
         for block in committed {
             let before = self.wrapped.len();
-            let replacement = self
-                .history
-                .iter()
-                .position(|existing| existing.id() == block.id());
+            let replacement = history_position(&self.history, block);
             // Where the old block sat only matters to a reader scrolled back, and
             // finding it means rendering every block before it, so a reader at the
             // bottom skips that pass.
@@ -5098,8 +5116,9 @@ impl Renderer {
                     let row_delta = self.wrapped.len() as isize - before as isize;
                     self.scroll_back = self.scroll_back.saturating_add_signed(row_delta);
                 }
-            } else if matches!(block.kind, BlockKind::ProgressGroup) && self.fold_progress_groups {
-                // The elapsed time moves from the already wrapped prompt to the fold line.
+            } else if matches!(block.kind, BlockKind::ProgressGroup) {
+                // The elapsed time moves from the already wrapped prompt to the fold line,
+                // or the group arrived too late to be drawn at all.
                 self.rewrap(width);
                 if self.scroll_back > 0 {
                     let row_delta = self.wrapped.len() as isize - before as isize;
@@ -5156,7 +5175,7 @@ impl Renderer {
         ) {
             let lines = self.history_block_lines(block, width);
             let range = append_compact_open_code_response(&mut wrapped, previous, block, lines);
-            if matches!(block.kind, BlockKind::ProgressGroup) && self.fold_progress_groups {
+            if self.draws_fold_line(block) {
                 let content_end = range.end.saturating_sub(usize::from(
                     wrapped.get(range.end.saturating_sub(1)) == Some(&PaintLine::blank()),
                 ));
@@ -6614,11 +6633,17 @@ fn compact_split_activity_spacer(frame: &mut Frame) {
 
 /// The block whose elapsed time goes on the fold line of a prompt's own answer,
 /// asked of either block. A turn that started without a prompt keeps its time on the group,
-/// and that one is never replaced by an earlier prompt's.
-fn folded_time_holder<'a>(history: &'a [Block], block: &'a Block) -> Option<&'a Block> {
+/// and that one is never replaced by an earlier prompt's. `folds` tells the groups that
+/// draw a fold line; the others leave the time on their prompt.
+fn folded_time_holder<'a>(
+    history: &'a [Block],
+    block: &'a Block,
+    folds: impl Fn(&Block) -> bool,
+) -> Option<&'a Block> {
     let index = history.iter().position(|other| other.id() == block.id())?;
     let ends = |other: &&Block| {
-        matches!(other.kind, BlockKind::User | BlockKind::ProgressGroup)
+        matches!(other.kind, BlockKind::User)
+            || folds(other)
             || (matches!(other.kind, BlockKind::Assistant) && !other.body.trim().is_empty())
     };
     match block.kind {
@@ -6637,8 +6662,34 @@ fn folded_time_holder<'a>(history: &'a [Block], block: &'a Block) -> Option<&'a 
     }
 }
 
+/// How the row of a file change that never landed starts.
+pub const FAILED_CHANGE_PREFIX: &str = "Failed \u{b7} ";
+
+/// What stays on screen when its turn folds: a notice from the app or an error, rather
+/// than something the turn did. With file changes hidden, a failed one is the only trace
+/// that change leaves, so it stays too.
+fn is_turn_notice(block: &Block, diff_display_mode: DiffDisplayMode) -> bool {
+    match block.kind {
+        BlockKind::Assistant | BlockKind::Reasoning | BlockKind::Plan | BlockKind::Tool | BlockKind::FileChange => false,
+        BlockKind::Warning if block.title.starts_with(FAILED_CHANGE_PREFIX) => {
+            diff_display_mode == DiffDisplayMode::Hide
+        }
+        _ => !(is_bash_block(block) || is_context_compaction_block(block)),
+    }
+}
+
+/// Whether folding this group hides anything the current modes show. Super Vibe already
+/// hides the file changes of a turn that wrote no progress, so its fold line would open
+/// onto nothing.
+fn has_folded_rows(block: &Block, shell_display_mode: ShellDisplayMode, diff_display_mode: DiffDisplayMode) -> bool {
+    matches!(block.kind, BlockKind::ProgressGroup)
+        && visible_transcript_blocks(block.children(), shell_display_mode, diff_display_mode)
+            .into_iter()
+            .any(|row| !is_turn_notice(row, diff_display_mode))
+}
+
 /// One transcript block, with a folded answer's elapsed time on its fold line
-/// instead of its prompt.
+/// instead of its prompt. A group that does not fold is drawn as the rows it holds.
 fn folded_history_lines(
     history: &[Block],
     block: &Block,
@@ -6646,15 +6697,25 @@ fn folded_history_lines(
     shell_display_mode: ShellDisplayMode,
     diff_display_mode: DiffDisplayMode,
     fold_progress_groups: bool,
-    expanded: bool,
+    expanded_tools: &HashSet<u64>,
 ) -> Vec<PaintLine> {
-    let holder = fold_progress_groups.then(|| folded_time_holder(history, block)).flatten();
+    let folds = |block: &Block| fold_progress_groups && has_folded_rows(block, shell_display_mode, diff_display_mode);
+    let expanded = expanded_tools.contains(&block.id());
+    let holder = fold_progress_groups.then(|| folded_time_holder(history, block, folds)).flatten();
     if holder.is_some() && matches!(block.kind, BlockKind::User) {
         let mut prompt = block.clone();
         prompt.response_duration = None;
         return block_group_lines(&prompt, width, shell_display_mode, diff_display_mode, expanded);
     }
-    let mut lines = block_group_lines(block, width, shell_display_mode, diff_display_mode, expanded);
+    if !matches!(block.kind, BlockKind::ProgressGroup) {
+        return block_group_lines(block, width, shell_display_mode, diff_display_mode, expanded);
+    }
+    if !folds(block) {
+        let rows = visible_transcript_blocks(block.children(), shell_display_mode, diff_display_mode);
+        return stacked_block_lines(rows, width, shell_display_mode, diff_display_mode, expanded_tools);
+    }
+    let mut lines = progress_group_lines(block, width, shell_display_mode, diff_display_mode, expanded, expanded_tools);
+    lines.push(PaintLine::blank());
     if let Some(holder) = holder
         && let Some(time) = holder.response_duration
     {
@@ -6678,38 +6739,15 @@ fn split_history_lines(
     let mut lines = Vec::new();
     let mut previous = None;
     for block in visible_transcript_blocks(history, shell_display_mode, diff_display_mode) {
-        let block_lines = if matches!(block.kind, BlockKind::ProgressGroup) && !fold_progress_groups
-        {
-            let mut child_lines = Vec::new();
-            let mut previous_child = None;
-            for child in block.children() {
-                let rendered = block_group_lines(
-                    child,
-                    width,
-                    shell_display_mode,
-                    diff_display_mode,
-                    expanded_tools.contains(&child.id()),
-                );
-                append_compact_open_code_response(
-                    &mut child_lines,
-                    previous_child,
-                    child,
-                    rendered,
-                );
-                previous_child = Some(child);
-            }
-            child_lines
-        } else {
-            folded_history_lines(
-                history,
-                block,
-                width,
-                shell_display_mode,
-                diff_display_mode,
-                fold_progress_groups,
-                expanded_tools.contains(&block.id()),
-            )
-        };
+        let block_lines = folded_history_lines(
+            history,
+            block,
+            width,
+            shell_display_mode,
+            diff_display_mode,
+            fold_progress_groups,
+            expanded_tools,
+        );
         append_compact_open_code_response(&mut lines, previous, block, block_lines);
         previous = Some(block);
     }
@@ -7273,6 +7311,8 @@ pub enum Pick {
     DismissArtifacts,
     /// The Vibe preset applies its response and transcript display settings.
     VibeMode,
+    /// Vibe 옆의 Fold/All: 누를 때마다 서로 바꾼다.
+    ResponseDisplayMode,
     /// Opens the same service-tier picker as `/fast`.
     FastMode,
     AutoKnowledge,
@@ -8301,6 +8341,11 @@ fn activity_line_with_composer_controls(
                 badge
                     .vibe_mode_index
                     .map(|index| (badge_start + index, Pick::VibeMode)),
+            );
+            picks.extend(
+                badge
+                    .response_index
+                    .map(|index| (badge_start + index, Pick::ResponseDisplayMode)),
             );
             line.tail.push(rule_gap(gap));
             line.tail.extend(badge.spans);
@@ -11146,21 +11191,7 @@ fn hidden_thinking_merge_at_history_boundary(
 }
 
 fn replaces_inline_history(history: &[Block], committed: &[Block]) -> bool {
-    committed.iter().any(|incoming| {
-        let child_ids = matches!(incoming.kind, BlockKind::ProgressGroup).then(|| {
-            incoming
-                .children()
-                .iter()
-                .map(Block::id)
-                .collect::<HashSet<_>>()
-        });
-        history.iter().any(|existing| {
-            existing.id() == incoming.id()
-                || child_ids
-                    .as_ref()
-                    .is_some_and(|ids| ids.contains(&existing.id()))
-        })
-    })
+    committed.iter().any(|incoming| history_position(history, incoming).is_some())
 }
 
 fn bash_lines(block: &Block, width: u16, expanded: bool) -> Vec<PaintLine> {
@@ -12830,8 +12861,12 @@ const FOLD_RAIL_TONE: Tone = Tone::Border;
 fn progress_group_lines(
     block: &Block,
     width: u16,
+    shell_display_mode: ShellDisplayMode,
+    diff_display_mode: DiffDisplayMode,
     expanded: bool,
+    expanded_tools: &HashSet<u64>,
 ) -> Vec<PaintLine> {
+    let rows = visible_transcript_blocks(block.children(), shell_display_mode, diff_display_mode);
     let marker = if expanded { "▾ " } else { "▸ " };
     let mut heading = PaintLine {
         prefix: marker.to_owned(),
@@ -12843,13 +12878,27 @@ fn progress_group_lines(
         pick: None,
         tail: Vec::new(),
     };
-    set_fold_label(&mut heading, block.id(), block.title.clone());
+    let label = if matches!(block.kind, BlockKind::ProgressGroup) {
+        let count = rows.iter().filter(|row| !is_turn_notice(row, diff_display_mode)).count();
+        format!("{count} earlier update{}", if count == 1 { "" } else { "s" })
+    } else {
+        block.title.clone()
+    };
+    set_fold_label(&mut heading, block.id(), label);
     let mut lines = vec![heading];
-    if !expanded {
+    let shown = rows.into_iter().filter(|row| expanded || is_turn_notice(row, diff_display_mode));
+    let mut body = stacked_block_lines(shown, width, shell_display_mode, diff_display_mode, expanded_tools);
+    while body.last().is_some_and(paint_line_is_visually_blank) {
+        body.pop();
+    }
+    if body.is_empty() {
         return lines;
     }
+    if expanded {
+        draw_fold_rail(&mut body);
+    }
     lines.push(PaintLine::blank());
-    lines.extend(progress_group_body_lines(block, width));
+    lines.extend(body);
     lines
 }
 
@@ -12864,34 +12913,38 @@ fn set_fold_label(line: &mut PaintLine, id: u64, label: String) {
     line.pick = Some(PickRegions::span(0, painted_line_width(line), Pick::History(id)));
 }
 
-fn progress_group_body_lines(block: &Block, width: u16) -> Vec<PaintLine> {
-    let mut body = Vec::new();
+/// Blocks one under another, spaced as they are in the transcript.
+fn stacked_block_lines<'a>(
+    blocks: impl IntoIterator<Item = &'a Block>,
+    width: u16,
+    shell_display_mode: ShellDisplayMode,
+    diff_display_mode: DiffDisplayMode,
+    expanded_tools: &HashSet<u64>,
+) -> Vec<PaintLine> {
+    let mut lines = Vec::new();
     let mut previous = None;
-    for child in block.children() {
-        let lines = block_group_lines(
-            child,
-            width,
-            ShellDisplayMode::Collapse,
-            DiffDisplayMode::Expand,
-            false,
-        );
-        append_compact_open_code_response(&mut body, previous, child, lines);
-        previous = Some(child);
+    for block in blocks {
+        let expanded = expanded_tools.contains(&block.id());
+        let rows = block_group_lines(block, width, shell_display_mode, diff_display_mode, expanded);
+        append_compact_open_code_response(&mut lines, previous, block, rows);
+        previous = Some(block);
     }
-    while body.last().is_some_and(paint_line_is_visually_blank) {
-        body.pop();
+    lines
+}
+
+/// 줄마다 뜻이 다른 표식(펼침 화살표, 경고, 코드 선)은 세로선으로 덮지 않는다.
+fn draw_fold_rail(body: &mut [PaintLine]) {
+    if chat_layout() {
+        return;
     }
-    if !chat_layout() {
-        for line in &mut body {
-            if line.prefix != CODE_RAIL_PREFIX
-                && UnicodeWidthStr::width(line.prefix.as_str()) <= UnicodeWidthStr::width(FOLD_RAIL_PREFIX)
-            {
-                line.prefix = FOLD_RAIL_PREFIX.to_owned();
-                line.prefix_tone = FOLD_RAIL_TONE;
-            }
+    for line in body {
+        if !["▸ ", "▾ ", "▲ ", CODE_RAIL_PREFIX].contains(&line.prefix.as_str())
+            && UnicodeWidthStr::width(line.prefix.as_str()) <= UnicodeWidthStr::width(FOLD_RAIL_PREFIX)
+        {
+            line.prefix = FOLD_RAIL_PREFIX.to_owned();
+            line.prefix_tone = FOLD_RAIL_TONE;
         }
     }
-    body
 }
 
 fn block_group_lines(
@@ -13039,7 +13092,14 @@ fn block_lines_with_mode_at(
         return user_prompt_lines(block, width);
     }
     if matches!(block.kind, BlockKind::ProgressGroup | BlockKind::PeerResponse) {
-        return progress_group_lines(block, width, expanded);
+        return progress_group_lines(
+            block,
+            width,
+            shell_display_mode,
+            diff_display_mode,
+            expanded,
+            &HashSet::new(),
+        );
     }
     if matches!(block.kind, BlockKind::Reasoning) {
         return reasoning_lines(block, width);
@@ -15683,6 +15743,11 @@ fn input_top_line_with_controls(
         );
         picks.extend(
             badge
+                .response_index
+                .map(|index| (badge_start + index, Pick::ResponseDisplayMode)),
+        );
+        picks.extend(
+            badge
                 .auto_knowledge_index
                 .map(|index| (badge_start + index, Pick::AutoKnowledge)),
         );
@@ -15848,18 +15913,21 @@ fn full_badge_spans(mode: &ComposerMode, include_branch: bool, include_response:
         tone: vibe_tone(mode.vibe_tone),
         bold: false,
     });
-    if let Some(response) = mode.response.filter(|_| include_response) {
+    let response_index = mode.response.filter(|_| include_response).map(|response| {
         let (label, tone) = match response {
+            // 턴 종료 줄의 `Completed`와 헷갈리지 않게 Fold라고 쓴다.
             ResponseDisplayMode::All => ("All", Tone::Plain),
-            ResponseDisplayMode::Completed => ("Completed", vibe_tone(VibeTone::On)),
+            ResponseDisplayMode::Completed => ("Fold", vibe_tone(VibeTone::On)),
         };
         spans.push(display_separator_span());
+        let index = spans.len();
         spans.push(PaintSpan {
             text: label.to_owned(),
             tone,
             bold: false,
         });
-    }
+        index
+    });
     let auto_knowledge_index = mode.auto_knowledge.then(|| {
         spans.push(PaintSpan {
             text: " · ".to_owned(),
@@ -15877,18 +15945,20 @@ fn full_badge_spans(mode: &ComposerMode, include_branch: bool, include_response:
     BadgeSpans {
         spans,
         vibe_mode_index: Some(vibe_mode_index),
+        response_index,
         auto_knowledge_index,
         shell_display_mode_index: None,
         diff_display_mode_index: None,
     }
 }
 
-/// The badge as painted, plus where its two clickable parts sit inside it. The
+/// The badge as painted, plus where its clickable parts sit inside it. The
 /// separators and the cost shift those positions around, and only the ladder
 /// that picked the candidate knows which rung it settled on.
 struct BadgeSpans {
     spans: Vec<PaintSpan>,
     vibe_mode_index: Option<usize>,
+    response_index: Option<usize>,
     auto_knowledge_index: Option<usize>,
     shell_display_mode_index: Option<usize>,
     diff_display_mode_index: Option<usize>,
@@ -22854,7 +22924,7 @@ mod tests {
 
         let super_vibe = paint(&mut renderer, VibeMode::SuperVibe);
         assert!(has(&super_vibe, "Find auth code") && has(&super_vibe, "final answer"));
-        for text in ["Agent", "Shell", "a.rs", "a thought", "progress note", "main prompt"] {
+        for text in ["Agent", "Shell", "a.rs", "progress note", "main prompt"] {
             assert!(!has(&super_vibe, text), "{text}");
         }
         let lines = renderer.subagent_view_lines.as_ref().unwrap();
@@ -23335,10 +23405,7 @@ mod tests {
     fn viewing_a_subagent_swaps_the_body_lines_and_resets_the_scroll() {
         let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
         renderer.scroll_back = 7;
-        let blocks = [
-            Block::new(BlockKind::Plan, "작업 단계", "□ 1. 원인 확인"),
-            Block::new(BlockKind::Assistant, "Claude", "child answer"),
-        ];
+        let blocks = [Block::new(BlockKind::Assistant, "Claude", "child answer")];
         let shown = |renderer: &Renderer| {
             renderer
                 .subagent_view_lines
@@ -23352,10 +23419,6 @@ mod tests {
         );
         assert_eq!(renderer.scroll_back, 0);
         assert!(shown(&renderer));
-        assert!(
-            renderer.subagent_view_lines.as_ref().unwrap().iter().all(|line| !painted(line).contains("Updated Plan")),
-            "a subagent's plan stays off its body"
-        );
 
         renderer.update_subagent_view(
             Some(&SubagentTranscript { id: "toolu_1", revision: 1, blocks: &[], name: "explore", description: "Find auth code", vibe: VibeMode::Normal, fold_progress_groups: false }),
@@ -23573,7 +23636,7 @@ mod tests {
                     diff_reference_lines: Some(3),
                     side_panel_open: false,
                     composer_notice: None,
-                    composer_mode: Some(test_mode("Full Access", ModeAccent::Danger, false)),
+                    composer_mode: Some(super_vibe_mode("Full Access", ModeAccent::Danger, false)),
                 },
                 160,
                 usize::MAX,
@@ -23594,12 +23657,13 @@ mod tests {
             assert!(find(&frame, "Queue :") < find(&frame, "from diff view"));
             assert!(find(&frame, "from diff view") < activity_row);
             assert!(frame.lines[activity_row - 1] == PaintLine::blank());
-            assert_eq!(pick_on(&frame.lines[activity_row], "On"), Some(Pick::VibeMode));
+            assert_eq!(pick_on(&frame.lines[activity_row], "SuperVibe"), Some(Pick::VibeMode));
+            assert_eq!(pick_on(&frame.lines[activity_row], "Fold"), Some(Pick::ResponseDisplayMode));
             assert_eq!(frame.composer_index, Some(activity_row + 1));
         }
 
         let idle = frame(None);
-        let controls = find(&idle, " On ");
+        let controls = find(&idle, "SuperVibe");
         assert!(find(&idle, "from diff view") < controls);
         assert_eq!(idle.composer_index, Some(controls + 1));
     }
@@ -23923,7 +23987,7 @@ mod tests {
                 "  ",
                 "SuperVibe",
                 " | ",
-                "Completed",
+                "Fold",
                 " ",
                 "──"
             ]
@@ -23941,8 +24005,9 @@ mod tests {
         assert!(!painted(&off).contains(" · "));
         mode.auto_knowledge = true;
         let on = input_top_line(120, "", Some(&mode));
-        assert!(painted(&on).contains("* main | SuperVibe | Completed · Auto Knowledge"));
+        assert!(painted(&on).contains("* main | SuperVibe | Fold · Auto Knowledge"));
         assert_eq!(pick_on(&on, "SuperVibe"), Some(Pick::VibeMode));
+        assert_eq!(pick_on(&on, "Fold"), Some(Pick::ResponseDisplayMode));
         assert_eq!(pick_on(&on, "Auto Knowledge"), Some(Pick::AutoKnowledge));
         for width in [24, 40, 60, 80, 120] {
             assert_eq!(rule_width(&input_top_line(width, "", Some(&mode))), width);
@@ -24015,7 +24080,7 @@ mod tests {
         assert!(!on.iter().any(|(text, _)| text == "View: Chat"));
         assert!(!on.iter().any(|(text, _)| text.starts_with("Response:")));
         assert!(!on.iter().any(|(text, _)| text.starts_with("Fast:")));
-        assert!(on.contains(&("Completed".to_owned(), Tone::FastOn)));
+        assert!(on.contains(&("Fold".to_owned(), Tone::FastOn)));
         mode.response = Some(ResponseDisplayMode::All);
         assert!(tones(&mode).contains(&("All".to_owned(), Tone::Plain)));
         // 좁으면 Response, 브랜치 순서로 빼고 누를 수 있는 Vibe는 남긴다.
@@ -24116,7 +24181,7 @@ mod tests {
                 "  ",
                 "SuperVibe",
                 " | ",
-                "Completed",
+                "Fold",
                 " ",
                 "──"
             ]
@@ -33283,6 +33348,11 @@ mod tests {
         theme::set_current(ThemeKind::Dark);
     }
 
+    /// 펼친 접기 줄 아래에 그려지는 줄.
+    fn open_fold_rows(group: &Block) -> Vec<PaintLine> {
+        progress_group_lines(group, 80, ShellDisplayMode::Hide, DiffDisplayMode::Hide, true, &HashSet::new()).split_off(2)
+    }
+
     #[test]
     fn an_unfolded_web_search_line_shares_the_rail() {
         set_chat_layout(false);
@@ -33291,7 +33361,7 @@ mod tests {
             Block::new(BlockKind::Tool, "Web search · 2 searches · tokio select", ""),
             Block::new(BlockKind::System, "Context compacted", ""),
         ]);
-        let lines = progress_group_body_lines(&group, 80);
+        let lines = open_fold_rows(&group);
         let rows = lines.iter().map(painted).collect::<Vec<_>>();
         assert!(rows.iter().any(|row| row.starts_with("│ Web search · 2 searches")), "{rows:?}");
         assert!(rows.iter().all(|row| row.starts_with('│')), "{rows:?}");
@@ -33664,6 +33734,207 @@ mod tests {
         }
     }
 
+    /// 글, 생각, 도구, 명령, 파일 변경이 섞인 턴을 실제 상태 코드로 흘려 보낸다. 턴이 끝나기
+    /// 직전의 줄과, 끝난 뒤의 렌더러를 돌려준다.
+    fn renderer_after_a_mixed_turn(vibe: VibeMode, first: &[serde_json::Value]) -> (Vec<String>, Renderer) {
+        use serde_json::json;
+        let text = |lines: usize| (0..lines).map(|line| format!("output {line}")).collect::<Vec<_>>().join("\n");
+        let say = |id: &str| json!({ "id": id, "type": "agentMessage", "provider": "Claude", "text": id });
+        let tool = |id: &str, name: &str| json!({
+            "id": id, "type": "dynamicToolCall", "tool": name, "contentItems": [{ "type": "text", "text": id }]
+        });
+        let edit = |id: &str, status: &str| json!({
+            "id": id, "type": "fileChange", "status": status,
+            "changes": [{ "path": format!("cwd/{id}.rs"), "kind": { "type": "update" }, "diff": "@@ -1 +1 @@\n-a\n+b\n" }]
+        });
+        let shell = |id: &str| json!({
+            "id": id, "type": "commandExecution", "status": "completed", "command": id, "exitCode": 0,
+            "durationMs": 1200, "aggregatedOutput": text(3)
+        });
+        let mut state = crate::state::AppState::new(
+            "thread".into(), "cwd".into(), "account".into(), Vec::new(), "claude:opus", None,
+        );
+        while state.vibe_mode() != vibe {
+            state.cycle_vibe_mode();
+        }
+        let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
+        renderer.shell_display_mode = state.view().shell_display_mode;
+        renderer.diff_display_mode = state.view().diff_display_mode;
+        renderer.last_width = 80;
+        let rows = |renderer: &Renderer| renderer.wrapped.iter().map(painted).collect::<Vec<_>>();
+
+        state.begin_side_prompt("질문".to_owned());
+        state.handle_notification("turn/started", &json!({ "turn": { "id": "turn" } }));
+        renderer.commit_fullscreen_blocks(&state.drain_committed(), 80, 200);
+        let items = [
+            say("첫 진행"), json!({ "id": "thought", "type": "reasoning", "summary": ["앞선 생각"] }),
+            tool("r1", "Read"), shell("cargo check"),
+            say("둘째 진행"), edit("a", "completed"), edit("b", "failed"),
+            say("셋째 진행"), tool("g1", "Grep"), shell("cargo test"),
+            say("최종 답변"),
+        ];
+        for item in first.iter().chain(&items) {
+            if let Some(steer) = item["steer"].as_str() {
+                use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+                for key in steer.chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
+                    state.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+                }
+                continue;
+            }
+            for step in ["item/started", "item/completed"] {
+                state.handle_notification(step, &json!({ "item": item }));
+            }
+            renderer.commit_fullscreen_blocks(&state.drain_committed(), 80, 200);
+        }
+        let working = rows(&renderer);
+        state.handle_notification("turn/completed", &json!({ "turn": { "id": "turn", "status": "completed" } }));
+        renderer.commit_fullscreen_blocks(&state.drain_committed(), 80, 200);
+        (working, renderer)
+    }
+
+    /// 질문 상자 아래의 줄. 상자에는 끝난 뒤에야 걸린 시간이 붙는다.
+    fn rows_under_the_prompt(rows: &[String]) -> Vec<String> {
+        let prompt = rows.iter().rposition(|row| row.starts_with('▌')).expect("질문 상자");
+        rows[prompt + 1..].to_vec()
+    }
+
+    /// 턴이 끝나도 진행 글과 도구 줄은 작업 중에 보이던 순서 그대로고, 접으면 최종 답변만
+    /// 남는다. 펼치면 접기 전의 줄이 그 모드의 모양으로 돌아온다.
+    #[test]
+    fn a_finished_turn_keeps_its_rows_in_order_and_folds_them_all() {
+        set_chat_layout(false);
+        for vibe in [VibeMode::Normal, VibeMode::Vibe, VibeMode::SuperVibe] {
+            let (working, mut renderer) = renderer_after_a_mixed_turn(vibe, &[]);
+            let rows = |renderer: &Renderer| {
+                rows_under_the_prompt(&renderer.wrapped.iter().map(painted).collect::<Vec<_>>())
+            };
+            let working = rows_under_the_prompt(&working);
+            assert_eq!(rows(&renderer), working, "{vibe:?}");
+            for shown in ["앞선 생각", "Read", "Update(", "cargo test"] {
+                // On의 명령 줄은 개수만 보이고, Super Vibe는 글과 실패한 변경만 보인다.
+                let visible = vibe == VibeMode::Normal || (vibe == VibeMode::Vibe && shown != "cargo test") || shown == "Update(";
+                assert_eq!(working.iter().any(|row| row.contains(shown)), visible, "{vibe:?} {shown}");
+            }
+
+            renderer.fold_progress_groups = true;
+            renderer.rewrap(80);
+            let folded = rows(&renderer).into_iter().filter(|row| !row.trim().is_empty()).collect::<Vec<_>>();
+            assert!(folded[0].starts_with("▸ Worked for "), "{folded:?}");
+            assert_eq!(folded.last().map(String::as_str), Some("• 최종 답변"));
+            // 파일 변경을 숨기는 모드에서는 실패한 변경이 이 줄로만 드러나므로 남긴다.
+            let kept = folded[1..folded.len() - 1].iter().any(|row| row.contains("b.rs"));
+            assert_eq!((folded.len() == 2, kept), if vibe == VibeMode::SuperVibe { (false, true) } else { (true, false) }, "{folded:?}");
+
+            let group = renderer.history.iter().find(|block| matches!(block.kind, BlockKind::ProgressGroup)).unwrap().id();
+            assert!(renderer.toggle_fold(group));
+            let body = |rows: &[String]| rows.iter().map(|row| row.chars().skip(2).collect::<String>()).collect::<Vec<_>>();
+            assert_eq!(body(&rows(&renderer)[3..]), body(&working[1..]), "{vibe:?}");
+        }
+        set_chat_layout(true);
+    }
+
+    /// 작업 도중 질문이 끼어들어도 접으면 그 앞에는 마지막 글만 남고, 하던 일은 제자리에서
+    /// 따로 접힌다. 접지 않으면 끝나기 전의 줄이 그대로다.
+    #[test]
+    fn work_before_a_steer_folds_in_place() {
+        use serde_json::json;
+        set_chat_layout(false);
+        let tool = |id: &str| json!({
+            "id": id, "type": "dynamicToolCall", "tool": "Glob", "contentItems": [{ "type": "text", "text": id }]
+        });
+        let say = |id: &str| json!({ "id": id, "type": "agentMessage", "provider": "Claude", "text": id });
+        let first = [
+            say("앞 글"), tool("glob-1"), say("남는 글"), tool("glob-2"), json!({ "steer": "둘째 질문" }),
+            tool("glob-3"), json!({ "steer": "셋째 질문" }),
+        ];
+        for vibe in [VibeMode::Normal, VibeMode::Vibe, VibeMode::SuperVibe] {
+            let (working, mut renderer) = renderer_after_a_mixed_turn(vibe, &first);
+            // 질문 상자는 끝난 뒤에 걸린 시간이 붙어 글만 견준다.
+            let rows = |rows: &[String]| {
+                rows.iter().map(|row| row.trim_end().trim_end_matches("0s").trim_end().to_owned())
+                    .filter(|row| !row.is_empty() && row != "▌").collect::<Vec<_>>()
+            };
+            let shown = |renderer: &Renderer| rows(&renderer.wrapped.iter().map(painted).collect::<Vec<_>>());
+            assert_eq!(shown(&renderer), rows(&working), "{vibe:?}");
+
+            renderer.fold_progress_groups = true;
+            renderer.rewrap(80);
+            let folded = shown(&renderer).into_iter()
+                .map(|row| if row.starts_with("▸ Worked for ") { "▸ Worked for".to_owned() } else { row })
+                .skip_while(|row| row != "▌ 질문").filter(|row| !row.contains("b.rs") && !row.contains("적용되지"))
+                .collect::<Vec<_>>();
+            // Super Vibe는 도구 줄을 보이지 않아 도구뿐인 구간에는 접을 것이 없다.
+            let expected: &[&str] = if vibe == VibeMode::SuperVibe {
+                &["▌ 질문", "▸ Worked for", "• 남는 글", "▌ 둘째 질문", "▌ 셋째 질문", "▸ Worked for", "• 최종 답변"]
+            } else {
+                &["▌ 질문", "▸ Worked for", "• 남는 글", "▸ 1 earlier update", "▌ 둘째 질문", "▸ Worked for",
+                    "▌ 셋째 질문", "▸ Worked for", "• 최종 답변"]
+            };
+            assert_eq!(folded, expected, "{vibe:?}");
+        }
+        set_chat_layout(true);
+    }
+
+    /// 묶음의 첫 줄이 도구 줄이어도 접기 줄과 따로 펼쳐진다.
+    #[test]
+    fn a_tool_row_inside_an_open_fold_opens_on_its_own() {
+        set_chat_layout(false);
+        let shell = serde_json::json!({
+            "id": "first", "type": "commandExecution", "status": "completed", "command": "git status",
+            "exitCode": 0, "durationMs": 900, "aggregatedOutput": "clean"
+        });
+        let (_, mut renderer) = renderer_after_a_mixed_turn(VibeMode::Vibe, &[shell]);
+        renderer.fold_progress_groups = true;
+        renderer.rewrap(80);
+        let group = renderer.history.iter().find(|block| matches!(block.kind, BlockKind::ProgressGroup)).unwrap();
+        let (group, first) = (group.id(), group.children()[0].id());
+        let row = |renderer: &Renderer, text: &str| renderer.wrapped.iter().position(|line| painted(line).contains(text));
+
+        renderer.toggle_fold(group);
+        assert!(row(&renderer, "▸ Shell").is_some() && row(&renderer, "git status").is_none());
+        renderer.previous_lines = renderer.wrapped.clone();
+        assert!(renderer.toggle_tool_at(row(&renderer, "▸ Shell").unwrap() as u16));
+        assert!(renderer.expanded_tools.contains(&first));
+        assert!(row(&renderer, "git status").is_some() && row(&renderer, "첫 진행").is_some());
+
+        // 접었다 다시 펼쳐도 펼쳐 둔 명령은 그대로다.
+        renderer.toggle_fold(group);
+        assert!(row(&renderer, "git status").is_none());
+        renderer.toggle_fold(group);
+        assert!(row(&renderer, "git status").is_some());
+        set_chat_layout(true);
+    }
+
+    /// 앱이 알린 안내와 오류는 접어도 접기 줄 아래에 남고, 접을 줄이 보이지 않는 턴에는
+    /// 접기 줄을 만들지 않아 걸린 시간이 질문에 남는다.
+    #[test]
+    fn a_fold_keeps_notices_and_needs_something_to_hide() {
+        set_chat_layout(false);
+        let answer = || Block::new(BlockKind::Assistant, "Claude", "최종 답변");
+        let mut prompt = Block::new(BlockKind::User, "Claude", "질문");
+        prompt.set_response_duration(Duration::from_secs(112));
+        let notice = || Block::new(BlockKind::Warning, "Permission adjusted", "안내");
+        let change = || Block::new(BlockKind::FileChange, "Update(src/a.rs)", "Added 1 line");
+        for (rows, diff, folds) in [
+            (vec![change(), notice()], DiffDisplayMode::Collapse, true),
+            (vec![change()], DiffDisplayMode::Hide, false),
+            (vec![notice()], DiffDisplayMode::Collapse, false),
+        ] {
+            let has_notice = rows.iter().any(|row| matches!(row.kind, BlockKind::Warning));
+            let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
+            renderer.fold_progress_groups = true;
+            renderer.diff_display_mode = diff;
+            renderer.history = vec![prompt.clone(), Block::progress_group(rows), answer()];
+            renderer.rewrap(80);
+            let lines = renderer.wrapped.iter().map(painted).collect::<Vec<_>>();
+            assert_eq!(lines.iter().any(|line| line == "▸ Worked for 1m 52s"), folds, "{lines:?}");
+            assert_eq!(lines.iter().any(|line| line.starts_with('▌') && line.contains("1m 52s")), !folds, "{lines:?}");
+            assert_eq!(lines.iter().any(|line| line.contains("Permission adjusted")), has_notice, "{lines:?}");
+            assert!(!lines.iter().any(|line| line.contains("src/a.rs")), "{lines:?}");
+        }
+        set_chat_layout(true);
+    }
+
     #[test]
     fn progress_group_is_a_disclosure_row_only_in_super_vibe() {
         let progress = Block::progress_group(vec![
@@ -33714,7 +33985,7 @@ mod tests {
                 let mut unfolded = renderer.history_block_lines(&group, 80);
                 unfolded.pop();
                 renderer.fold_progress_groups = true;
-                let expanded = progress_group_body_lines(&group, 80);
+                let expanded = open_fold_rows(&group);
                 let body = |line: &PaintLine| painted(line).chars().skip(2).collect::<String>();
                 assert_eq!(
                     expanded.iter().map(body).collect::<Vec<_>>(),
@@ -34372,6 +34643,53 @@ mod tests {
         renderer.remove_history_blocks(&[new.id()]).unwrap();
         assert!(!renderer.provider_handoff_blocks().iter().any(|block| block.id == new.id()));
         assert_eq!(renderer.last_history_block_id(), blocks.last().unwrap().id());
+    }
+
+    /// 턴이 끝나 줄들이 한 묶음이 되어도, 낱개였을 때 보이던 만큼 남는다.
+    #[test]
+    fn transcript_cache_keeps_as_much_of_a_group_as_of_its_loose_rows() {
+        for (count, limit) in [(9, 12), (30, 12)] {
+            let rows = (0..count).map(|row| Block::new(BlockKind::Tool, format!("row {row}"), "")).collect::<Vec<_>>();
+            let around = |middle: Vec<Block>| {
+                let mut history = vec![Block::new(BlockKind::User, "Claude", "질문")];
+                history.extend(middle);
+                history.push(Block::new(BlockKind::Assistant, "Claude", "답변"));
+                trim_transcript_history(&mut history, limit, usize::MAX);
+                history
+            };
+            let titles = |blocks: &[Block]| {
+                blocks.iter().filter(|block| matches!(block.kind, BlockKind::Tool)).map(|block| block.title.clone()).collect::<Vec<_>>()
+            };
+            let loose = titles(&around(rows.clone()));
+            let grouped = around(vec![Block::progress_group(rows)]);
+            assert!(grouped.iter().any(|block| matches!(block.kind, BlockKind::User)) && grouped.last().unwrap().body == "답변");
+            let group = grouped.iter().find(|block| matches!(block.kind, BlockKind::ProgressGroup)).expect("묶음");
+            // 묶음 자신이 한 자리를 쓴다.
+            let kept = titles(group.children());
+            assert_eq!(kept.len(), loose.len().min(limit - 3), "{count}");
+            assert!(loose.ends_with(&kept), "{kept:?} {loose:?}");
+        }
+    }
+
+    /// 긴 턴에서 앞 질문의 줄이 모두 밀려났으면, 그 묶음은 최종 답변 뒤에 붙지 않는다.
+    #[test]
+    fn a_group_whose_rows_are_gone_does_not_land_below_the_answer() {
+        let gone = Block::progress_group(vec![Block::new(BlockKind::Tool, "old row", "")]);
+        let answer = Block::new(BlockKind::Assistant, "Claude", "최종 답변");
+        // 다시 연 대화의 묶음은 답변보다 먼저 오므로 그대로 넣는다.
+        let resumed = Block::progress_group(vec![Block::new(BlockKind::Tool, "resumed row", "")]);
+        for fold in [false, true] {
+            let mut renderer = Renderer::new(ThemeKind::Minimal, RenderMode::Fullscreen);
+            renderer.fold_progress_groups = fold;
+            renderer.wrapped_width = 80;
+            for block in [&answer, &gone, &resumed] {
+                renderer.commit_fullscreen_blocks(std::slice::from_ref(block), 80, 20);
+            }
+            assert_eq!(renderer.history.iter().map(Block::id).collect::<Vec<_>>(), [answer.id(), resumed.id()]);
+            let rows = renderer.wrapped.iter().map(painted).collect::<Vec<_>>();
+            assert!(!rows.iter().any(|row| row.contains("old row")), "{rows:?}");
+            assert_eq!(rows.iter().any(|row| row.contains("resumed row")), !fold, "{rows:?}");
+        }
     }
 
     #[test]
