@@ -11892,6 +11892,15 @@ const PLAN_TOGGLE_HINT: &str = " Alt + W ";
 /// so the frame around the plan looks the same wherever the plan is shown.
 const PLAN_BORDER_TONE: Tone = Tone::Plain;
 
+/// 진행이나 완료 표시가 붙은 단계가 하나라도 있는지. 없으면 계획은 표시 칸을 비워
+/// 두지 않고 단계 글을 왼쪽으로 붙인다.
+fn plan_shows_status_marks(summary: &PlanSummary) -> bool {
+    summary
+        .steps
+        .iter()
+        .any(|step| step.status != PlanStepStatus::Pending)
+}
+
 /// Reasoning summaries use a narrow `∴` gutter and a single dim italic
 /// paragraph. Plan blocks keep their heading and one physical row per step.
 fn fixed_plan_summary_lines(
@@ -11960,6 +11969,11 @@ fn fixed_plan_summary_lines(
             PaintLine::blank(),
         ];
     }
+    let pending_prefix = if plan_shows_status_marks(summary) {
+        "     "
+    } else {
+        "  "
+    };
     let mut lines = Vec::new();
     let steps = summary.steps.iter().collect::<Vec<_>>();
     let last_step_index = steps.len().saturating_sub(1);
@@ -12003,7 +12017,7 @@ fn fixed_plan_summary_lines(
                 true,
             ),
             PlanStepStatus::InProgress => ("  ▸  ".to_owned(), false),
-            PlanStepStatus::Pending => ("     ".to_owned(), false),
+            PlanStepStatus::Pending => (pending_prefix.to_owned(), false),
         };
         let elapsed_text = step.elapsed.map(format_plan_elapsed);
         let elapsed = elapsed_text.as_deref();
@@ -12099,7 +12113,7 @@ fn fixed_plan_summary_lines(
         if hidden {
             PaintLine {
                 tone: Tone::Muted,
-                ..PaintLine::plain("     …")
+                ..PaintLine::plain(format!("{pending_prefix}…"))
             }
         } else {
             PaintLine::blank()
@@ -12203,6 +12217,11 @@ fn side_panel_plan_lines(
             side_panel_divider(content_width),
         ];
     }
+    let pending_mark = if plan_shows_status_marks(summary) {
+        "  "
+    } else {
+        ""
+    };
     // 제목과 내용 사이는 한 줄 띄운다.
     let mut lines = vec![heading, PaintLine::blank()];
     let last_step_index = summary.steps.len().saturating_sub(1);
@@ -12215,8 +12234,8 @@ fn side_panel_plan_lines(
         let response_cleanup_step = plan_active && all_completed && index == last_step_index;
         let is_completed = step.status == PlanStepStatus::Completed && !response_cleanup_step;
         let in_progress = step.status == PlanStepStatus::InProgress || response_cleanup_step;
-        // The status mark keeps its own gutter so every step's text starts on the
-        // same column, whether or not the step carries a mark.
+        // Once any step carries a status mark, the mark keeps its own gutter so
+        // every step's text starts on the same column.
         let (mark, bold) = match step.status {
             PlanStepStatus::Completed if response_cleanup_step => (
                 format!(
@@ -12236,7 +12255,7 @@ fn side_panel_plan_lines(
                 true,
             ),
             PlanStepStatus::InProgress => ("▸ ".to_owned(), false),
-            PlanStepStatus::Pending => ("  ".to_owned(), false),
+            PlanStepStatus::Pending => (pending_mark.to_owned(), false),
         };
         let mark_width = UnicodeWidthStr::width(mark.as_str());
         let prefix_tone = if is_completed {
@@ -32427,7 +32446,7 @@ mod tests {
         assert!(lines[0].tail.iter().any(|span| span.text == " Alt + W "));
         assert!(lines[0].tail.iter().any(|span| span.tone == Tone::FastOff));
         assert!(lines[1].text.is_empty());
-        assert!(painted(&lines[8]).contains("     Task 7"));
+        assert!(painted(&lines[8]).starts_with("  Task 7"));
         assert!(!painted(&lines[8]).ends_with('┃'));
         assert!(lines[9].text.is_empty());
         assert!(painted(&lines[10]).starts_with('└'));
@@ -32435,11 +32454,58 @@ mod tests {
     }
 
     #[test]
+    fn plan_steps_open_the_mark_gutter_only_after_a_step_starts() {
+        let mut summary = PlanSummary {
+            explanation: None,
+            steps: (1..=3)
+                .map(|index| PlanStep {
+                    id: None,
+                    text: format!("Task {index}"),
+                    status: PlanStepStatus::Pending,
+                    started_at: None,
+                    elapsed: None,
+                })
+                .collect(),
+            expanded: true,
+            started_at: Instant::now(),
+            elapsed: None,
+        };
+        let rows = |summary: &PlanSummary, max_rows| {
+            let card = fixed_plan_summary_lines(
+                summary, 80, 0.0, false, None, AgentMode::Standard, max_rows,
+            );
+            let panel = side_panel_plan_lines(summary, 44, 0.0, false);
+            (
+                card.iter().map(painted).collect::<Vec<_>>(),
+                panel.iter().map(painted).collect::<Vec<_>>(),
+            )
+        };
+
+        let (card, panel) = rows(&summary, usize::MAX);
+        assert_eq!(card[2..5], ["  Task 1", "  Task 2", "  Task 3"]);
+        assert_eq!(panel[2..5], ["Task 1", "Task 2", "Task 3"]);
+        // 접힌 단계를 알리는 …도 단계 글과 같은 칸에서 시작한다.
+        assert_eq!(rows(&summary, 6).0[4], "  …");
+
+        for (status, mark) in [
+            (PlanStepStatus::InProgress, "▸"),
+            (PlanStepStatus::Completed, "✔"),
+        ] {
+            summary.steps[0].status = status;
+            let (card, panel) = rows(&summary, usize::MAX);
+            assert_eq!(card[2], format!("  {mark}  Task 1"));
+            assert_eq!(card[3..5], ["     Task 2", "     Task 3"]);
+            assert_eq!(panel[2], format!("{mark} Task 1"));
+            assert_eq!(panel[3..5], ["  Task 2", "  Task 3"]);
+        }
+    }
+
+    #[test]
     fn expanded_plan_steps_leave_two_blank_columns_on_the_right() {
         let step = |text: &str, elapsed| PlanStep {
             id: None,
             text: text.to_owned(),
-            status: PlanStepStatus::Pending,
+            status: PlanStepStatus::InProgress,
             started_at: None,
             elapsed,
         };
@@ -33030,7 +33096,7 @@ mod tests {
         assert_eq!(rows.len(), 1, "one step keeps one row before the divider");
         assert!(painted(&rows[0]).ends_with('…'));
         assert!(painted_line_width(&rows[0]) <= layout.content_width());
-        assert_eq!(rows[0].prefix, "  ");
+        assert_eq!(rows[0].prefix, "");
         assert_eq!(
             painted(content.last().unwrap()),
             "─".repeat(layout.content_width())
