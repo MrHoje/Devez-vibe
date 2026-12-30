@@ -6101,6 +6101,7 @@ const DEVEZ_INSTRUCTIONS: &str = concat!(
     "- When reporting only from records you were given, say so in the first item (based on the provided records), and never claim you did what the records describe.\n",
     "- Separate the current implementation, past causes, and guesses, and label what is unverified.\n",
     "- Do not claim external work completed, was cancelled, or failed before an actual response or error. If a question gets no answer, restate it in plain text and hold changes that depend on it.\n",
+    "- To see or control Windows desktop apps, use the devez-computer MCP tool when available, not the Computer Use plugin or its skill, unless the user asks for that one.\n",
     "- For Windows Computer Use on Codex, leave control-release reporting to Devez Vibe's post-turn Windows check.\n",
     "Browser use:\n",
     "- Use Google Chrome unless the user explicitly requests another browser. A Chrome connection failure does not authorize switching to DevezCode's embedded browser or bypassing browser access checks.\n",
@@ -6126,9 +6127,9 @@ const CLAUDE_DEVEZ_INSTRUCTIONS: &str = concat!(
     "Answers:\n",
     "- Put one blank line between paragraphs and between bullet items, except inside code blocks and tables, and start a new paragraph or bullet when the topic changes.\n",
     "- Lead with the conclusion. No preamble, greetings, closing summaries, or emoji. Restate item names, statuses, verdicts, verdict codes, and other agents' reports in plain words.\n",
-    "- Bold the key conclusion of each answer, one phrase or short sentence such as the verdict, cause, or result, and leave item labels and section titles unbolded. In a progress message, bold only a new finding, never a plan.\n",
     // 순정 Codex 기본 지침과 같은 문장이다. Codex는 이미 받으므로 `DEVEZ_INSTRUCTIONS`에는 넣지 않는다.
     "- The final answer must always be fully self-contained: users should never need to read earlier commentary updates for context, since they are collapsed when the final answer is shown to the user.\n",
+    "- Bold the key conclusion of each answer, one phrase or short sentence such as the verdict, cause, or result, and leave item labels and section titles unbolded. In a progress message, bold only a new finding, never a plan.\n",
     "- Write tables as Markdown pipe tables with a `|---|` separator row, never space-aligned columns in a code block.\n",
     "- One issue per bullet, user impact and required action first. Use technical identifiers, paths, commands, and code only when the user asked or a decision needs them. Keep the evidence, unverified scope, and follow-ups a decision needs.\n",
     "- Ask for a choice between alternatives with AskUserQuestion when it is available, keeping each option description within two sentences; longer input is cut off and the call fails. Skip the tool and ask in the last sentence instead when it is a yes-or-no approval, when the user must first read a draft or list in the body, or when the tool is unavailable, fails, or cannot hold every option. Never treat no answer as approval.\n",
@@ -10183,10 +10184,10 @@ b");
             assert!(!rules.contains("browser_*"));
             assert!(!rules.contains("Browser plugin"));
         }
-    }
         // 두 문장은 한 벌이다. 앞 문장만 넣은 시험에서는 Claude가 여전히 대기 문구만 남겼다.
         assert!(CLAUDE_DEVEZ_INSTRUCTIONS.contains("since they are collapsed when the final answer is shown to the user"));
         assert!(CLAUDE_DEVEZ_INSTRUCTIONS.contains("When that line ends the turn it is the final answer"));
+    }
 
     #[test]
     fn resumed_threads_carry_the_current_rules() {

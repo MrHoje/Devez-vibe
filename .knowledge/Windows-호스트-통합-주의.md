@@ -78,20 +78,32 @@
 ## Claude Computer Use(`devez-computer`)
 
 - 번들 Claude Code CLI(2.1.292)에도 내장 `computer-use` 서버 코드가 있지만 SDK 빌드에서는 활성화 조건이 꺼져 있고 기본값이 macOS다. 켜는 방법을 찾지 말고 브리지의 자체 MCP 도구(`mcp__devez-computer__computer`)를 고친다. 문서의 `BetaAbstractComputerToolset20260801`은 Messages API 루프 전용이라 Agent SDK 세션에 넣을 수 없다.
-- 도구는 따로 묻지 않고 세션 권한 모드를 따른다. 사용자가 Codex처럼 묻지 않기를 요청해(2026-10-08) 자체 승인 창을 없앴으므로 다시 넣지 않는다. 사람에게 묻는 경우는 default 모드의 일반 권한 카드뿐이다.
-- 도구 선택과 위험 행동 기준은 서버 지침(`computerServer`의 `instructions`)에만 둔다(2026-12-30). 웹사이트는 브라우저 도구 우선, 메일과 문서 속 링크 누르지 않기, 결제와 송금은 사용자에게 맡기기, 요청받지 않은 삭제와 전송은 먼저 묻기다. 모델이 지키는 지침일 뿐 코드로 막지 않으며, 위의 승인 창을 되살린 것이 아니다.
+- **Claude와 Codex 모두 사용 전에 승인을 받는다(2026-12-30 사용자 결정).** 2026-10-08에는 묻지 않기로 해 승인 창을 없앴으나 이 결정으로 바뀌었다. 화면 보기까지 포함해 턴의 첫 호출에서 한 번 묻고, 답은 그 턴 또는 세션 동안 유지한다. 거부하면 그 호출만 막는다.
+  - Claude는 `toolPolicyHook`(`PreToolUse`)이 `ask`를 돌려준다. auto 모드와 사용자의 허용 규칙보다 앞서며, 승인 뒤에는 전처럼 auto 판정기를 거친다. 답은 권한 규칙이 아니라 `session.computerConsent`에 둔다. 규칙으로 저장해도 훅은 계속 묻기 때문이다.
+  - Codex는 아래 「Codex 연결」을 따른다.
+  - 카드는 제공자와 관계없이 하나다(2026-12-30 사용자 요청). 제공자는 컴퓨터 사용이라는 표시만 보내고(Claude는 `computerUse`, Codex는 `connector_id`) 제목, 설명, 선택지는 `src/state.rs`의 `computer_approval`이 `/language`에 맞춰 만든다. 도구 인자 JSON은 보여 주지 않는다. Codex 자체 Computer Use는 앱 이름 줄과 `항상 허용`이 더 있고, 소리 녹음처럼 `tool_name`이 있는 요청은 제 문구를 그대로 쓴다. 일반 승인 카드 형식이라 휴대폰에서도 답할 수 있다.
+- 도구 선택과 위험 행동 기준은 서버 지침(`computerServer`의 `instructions`)에만 둔다(2026-12-30). 웹사이트는 브라우저 도구 우선, 메일과 문서 속 링크 누르지 않기, 결제와 송금은 사용자에게 맡기기, 요청받지 않은 삭제와 전송은 먼저 묻기다. 모델이 지키는 지침일 뿐 코드로 막지 않으며, 위의 승인과는 별개다.
 - 한 번에 모니터 하나를 다룬다. `screenshot`의 `display`로 전환하고, 이후 좌표·확대는 마지막으로 찍은 모니터 기준이다. 모든 모니터를 한 장에 담으면(개발 PC 4대, 5760×2168) 1280 폭으로 줄였을 때 읽을 수 없다. 기본 CLI의 `computer-use` 서버도 `switch_display`로 전환한다.
 - 기본 CLI는 auto·bypass 모드에서도 `computer-use` 도구를 일괄 허용하지 않고 auto 판정기로 넘긴다. 사람에게 매번 묻지는 않는다.
 - Claude Code는 MCP 이미지 결과를 `~/.claude/projects` 아래에 저장하고 도구 결과에 `[Image: source: …]` 문구를 덧붙인다. 브리지는 호스트로 보내기 전에 이미지 데이터를 지운다.
-- 사용자 화면을 모델에 보내지 않고 검증한다. 도우미는 화면 변화가 없는 `displays`·`cursor`·`shot`·제자리 `move`만 직접 실행한다. 도구가 묻지 않으므로 auto 모드의 실제 모델 턴은 전체 화면을 보낼 수 있다. 모델 턴과 클릭·입력 시험은 사용자 동의 없이 하지 않는다.
+- 사용자 화면을 모델에 보내지 않고 검증한다. 도우미는 화면 변화가 없는 `displays`·`cursor`·`shot`·제자리 `move`만 직접 실행한다. 승인한 턴에서는 실제 모델이 전체 화면을 받을 수 있다. 모델 턴과 클릭·입력 시험은 사용자 동의 없이 하지 않는다.
 
 ### OpenCode 연결(2026-12-30)
 
-- 같은 도구를 브리지의 `--computer-mcp` 모드가 stdio MCP 서버로 제공하고, `ClaudeServer::computer_mcp`가 만든 등록 정보를 OpenCode의 `session/new`, `session/load`, `session/fork`에 넘긴다. Codex는 자체 기능이 있고 Antigravity에는 넘기지 않는다.
+- 같은 도구를 브리지의 `--computer-mcp` 모드가 stdio MCP 서버로 제공하고, `ClaudeServer::computer_mcp`가 만든 등록 정보를 OpenCode의 `session/new`, `session/load`, `session/fork`에 넘긴다. Antigravity에는 넘기지 않는다.
 - 턴 경계를 알 수 없어 호출 단위로 정리한다. 버튼은 호출이 끝나면 놓으므로 누른 채 옮기려면 batch 하나에 넣어야 하고, 동시에 온 호출은 순서대로 실행하며, 실패하면 뒤에 줄 선 호출만 건너뛴다. 모델을 알 수 없어 스크린샷은 1280x800 이하로 고정한다.
-- 승인은 OpenCode의 `permission` 설정을 따른다. 허용이면 묻지 않고, Claude의 auto 판정기 같은 검사도 없다. 읽기 전용 역할의 도구 제한(`toolPolicy`)도 OpenCode에는 적용되지 않는다.
+- 승인은 OpenCode의 `permission` 설정을 따른다(Claude, Codex와 달리 서버가 묻지 않는다). 허용이면 묻지 않고, Claude의 auto 판정기 같은 검사도 없다. 읽기 전용 역할의 도구 제한(`toolPolicy`)도 OpenCode에는 적용되지 않는다.
 - OpenCode 2.7.0 실측: 세션마다 서버를 하나 띄우고(시작 0.4초, 약 86MB) 세션을 닫으면 끝낸다. GPT-6 Luna가 합성 이미지의 글자를 읽어 이미지가 모델까지 전달됨을 확인했고, `session/cancel`은 `notifications/cancelled`로 전달돼 실행 중인 batch가 멈췄다. 모델은 도구를 `execute` 코드 안에서 부르므로 화면에는 `execute` 행으로 보인다.
 - 미검증: 실제 화면 캡처와 클릭, 이미지를 읽지 못하는 모델의 동작, OpenCode 1.x.
+
+### Codex 연결(2026-12-30)
+
+- `AppServerClient::serve_computer`가 같은 서버를 `--computer-mcp --ask`로 바꿔 두고, `add_chrome_to_thread`가 새 대화, 재개, 분기에 `mcp_servers.devez-computer`로 넣는다. 지침은 Codex 자체 Computer Use 대신 이 도구를 쓰라고 하되 자체 기능을 끄지는 않는다.
+- `--ask` 서버는 MCP 확인 요청(`elicitation/create`)으로 직접 묻고, 턴은 호출 `_meta`의 `x-codex-turn-metadata.turn_id`로 구분한다. 물을 수 없으면 실행하지 않는다.
+- **승인 정책을 `never`로 되돌리지 않는다.** `never`와 전체 접근이 함께면 Codex가 확인 요청을 화면에 띄우지 않고 스스로 수락한다. 자체 Computer Use의 앱별 승인(`Allow Codex to use …?`)이 뜨지 않던 이유도 이것이다. 이제 `granular`에서 `mcp_elicitations`만 켠다.
+- 그러면 다른 MCP 도구의 확인도 넘어오므로 `accepts_unasked`가 전처럼 대신 수락한다. `connector_id`가 `computer-use`인 것과 `node_repl`, `cua_repl`의 이름 없는 요청만 사용자에게 간다. 전체 접근이 적용된 때만 대신 수락하고, 읽기 전용 역할의 턴에는 `mcp_elicitations`를 꺼서 보낸다. 정책이 대화에 남아, 끄지 않으면 막혀 있던 MCP 도구가 열린다.
+- 달라지는 점: 위험 명령은 `never`에서 바로 거절됐지만 이제 승인 카드가 뜬다(0.180.0 소스 확인, 실행 시험은 하지 않음). `~/.codex/computer-use/config.toml`에 항상 허용으로 저장된 앱은 자체 Computer Use가 다시 묻지 않는다.
+- 0.180.0 실측(화면 캡처와 입력을 막은 상태): 한 턴에 두 번 불러도 카드 한 번, 다음 턴에 다시 카드, 거부하면 실행 안 됨, 읽기 전용은 카드 없이 거부, 자체 Computer Use는 메모장 실행 전에 카드. 셸 명령과 파일 수정은 묻지 않았다.
 
 ### 앱 단위 조작과 누른 자리 이름(2026-12-30)
 
@@ -128,7 +140,7 @@
   - dvz에서 바로 띄우면 작업 객체(KILL_ON_JOB_CLOSE)가 감시까지 함께 끝내므로, 도우미가 탐색기 COM(`ShellWindows` → `ShellExecute`)에 부탁해 작업 객체 밖에서 띄운다. 관리자 dvz에서도 일반 권한 감시가 도우미를 기다릴 수 있음을 확인했다. `dvz.exe`를 이름으로 한꺼번에 끝내도 남도록 하드링크 `devez-cursor-guard.exe`로 실행하고, 경로는 `DEVEZ_CURSOR_GUARD`로 넘긴다(OpenCode는 MCP `env`). 그 파일이 없으면 띄우지 않는다. 없는 경로를 탐색기에 넘기면 탐색기가 사용자에게 오류창을 띄우며, 업데이트가 이전 버전 폴더를 지운 뒤 계속 쓰는 세션에서 생길 수 있다.
   - 도우미는 10ms마다 감시가 쥔 뮤텍스(`Local\DevezCursorGuard-<pid>`)를 확인해 감시가 죽으면 바로 되돌리고 더 숨기지 않는다. `GetCursorPos`가 실패하면(UAC, 잠금 화면) 되돌렸다가 돌아오면 다시 숨긴다. 시작 메뉴처럼 더 높은 층(`GetWindowBand` 1 초과)의 창 위에서도 되돌린다. 주황 커서가 그 아래에 깔리기 때문이다.
   - 감시까지 함께 죽으면 `%LOCALAPPDATA%\DevezVibe\cursor-guard-<pid>` 표식이 남고, 다음 dvz 시작 때 `restore_abandoned`가 되돌린다.
-  - OpenCode는 턴 끝을 알 수 없어 마지막 호출 뒤 20초에 `hide`를 보낸다. Claude는 턴 끝과 60초 유휴에서 되돌린다.
+  - 되돌리는 시점은 제공자와 관계없이 호출이 끝나고 0.3초 뒤다(`COMPUTER_REST`, 2026-12-30 사용자 요청). 그 안에 다음 호출이 오면 이어진다. 전에는 Claude가 턴 끝, OpenCode가 20초 뒤라 조작이 끝나도 오래 숨어 있었다. 모델이 다음 조작을 생각하는 동안에는 기본 커서가 보인다. 도우미의 60초 유휴 숨김은 안전장치로 남는다.
   - `MagShowSystemCursor`는 쓰지 않는다. 강제로 꺼지면 커서가 숨은 채 남는다(실측에서도 바로 돌아오지 않았다).
   - 시험: `node scripts/test-computer-cursor.mjs`가 실제 도우미와 감시로 턴 끝, 유휴, 도우미/브리지/감시 강제 종료, 작업 객체 종료, 두 도우미 동시, 감시 없음에서 커서 14종 그림이 전과 같은지 비교한다. 모두 0.1초 안에 돌아왔다. 포인터 크기 96도 그대로 돌아온다. 다른 프로그램이 커서를 숨긴 동안에는 시작하지 않는다. 디버그 `dvz.exe`를 먼저 빌드해야 한다.
   - 한계: 프로그램이 직접 만든 커서는 숨지 않는다. 실제 UAC 창과 잠금 화면은 다른 데스크톱으로 바꾸는 모의 시험으로만 확인했다.

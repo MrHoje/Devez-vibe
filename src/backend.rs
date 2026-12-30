@@ -385,6 +385,9 @@ impl BackendServer {
             })?,
         };
         self.codex_unavailable_reason = None;
+        if let Some(computer) = self.claude.computer_mcp() {
+            codex.client().serve_computer(&computer);
+        }
         self.codex = Some(codex);
         Ok(())
     }

@@ -1243,7 +1243,7 @@ mod tests {
         // policy the host sends with each prompt, whatever the permission mode.
         assert!(bridge.contains("PreToolUse: [{ onFailure: \"block\", hooks: [(input) => toolPolicyHook(currentId(), input)] }]"));
         assert!(bridge.contains("session.toolPolicy = "));
-        assert!(bridge.contains("permissionDecision: \"deny\""));
+        assert!(bridge.contains("permissionDecision: asks ? \"ask\" : \"deny\""));
         assert!(bridge.contains("if (CLAUDE_TASK_TOOLS.includes(name))"));
         assert!(bridge.contains("[\"TaskGet\", \"TaskList\", \"AskUserQuestion\"]"));
     }

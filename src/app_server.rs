@@ -12,7 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::{Child, Command},
@@ -63,9 +63,67 @@ pub struct AppServerClient {
     // Only threads with the injected server use Devez Vibe's toggle. A user
     // registration of the same name still belongs to Codex.
     default_chrome: Arc<StdMutex<HashMap<String, bool>>>,
+    computer: Arc<ComputerUse>,
+}
+
+/// What asking the user before computer use needs to know about this app-server.
+#[derive(Default)]
+struct ComputerUse {
+    /// The bridge's `devez-computer` tool in Codex's config form.
+    server: std::sync::OnceLock<Value>,
+    /// Whether Codex last took full access, and so passes on the MCP approvals it
+    /// would accept by itself under `never`.
+    full_access: AtomicBool,
+}
+
+/// Codex accepts or refuses every MCP approval by itself under `never`, computer use
+/// included. This is `never` for everything else, with those passed on when `asked`.
+fn approval_policy(asked: bool) -> Value {
+    json!({ "granular": {
+        "mcp_elicitations": asked, "rules": false, "sandbox_approval": false,
+        "request_permissions": false, "skill_approval": false
+    } })
+}
+
+/// The app approvals of Codex's own Computer Use and the `devez-computer` server's.
+/// Its REPL also serves browsers, whose approvals name their own connector.
+fn is_computer_approval(params: &Value) -> bool {
+    match params.pointer("/_meta/connector_id").and_then(Value::as_str) {
+        Some(connector) => connector == "computer-use",
+        // An approval of the tool call itself names the tool.
+        None => matches!(params["serverName"].as_str(), Some("node_repl" | "cua_repl"))
+            && params.pointer("/_meta/tool_name").is_none(),
+    }
 }
 
 impl AppServerClient {
+    /// `registration` is the ACP form `ClaudeServer::computer_mcp` makes.
+    pub fn serve_computer(&self, registration: &Value) {
+        let mut args = registration["args"].as_array().cloned().unwrap_or_default();
+        args.push(json!("--ask"));
+        let env: Map<String, Value> = registration["env"].as_array().into_iter().flatten()
+            .filter_map(|entry| Some((entry["name"].as_str()?.to_owned(), entry["value"].clone())))
+            .collect();
+        let _ = self.computer.server.set(json!({
+            "command": registration["command"], "args": args, "env": env,
+            // The server asks, so Codex's own card for the call would be a second one.
+            "default_tools_approval_mode": "approve",
+            // A batch may hold several waits of up to a minute.
+            "tool_timeout_sec": 600
+        }));
+    }
+
+    /// An approval Codex accepted by itself before it was told to pass them on.
+    fn accepts_unasked(&self, message: &Value) -> bool {
+        let params = &message["params"];
+        self.computer.full_access.load(Ordering::Acquire)
+            && message["method"] == "mcpServer/elicitation/request"
+            && params["mode"] == "form"
+            && params.pointer("/requestedSchema/properties").and_then(Value::as_object).is_some_and(Map::is_empty)
+            && params.pointer("/_meta/codex_conversation_grant").is_none()
+            && !is_computer_approval(params)
+    }
+
     pub fn default_chrome_at_start(&self, thread: &str) -> Option<bool> {
         self.default_chrome.lock().unwrap().get(thread).copied()
     }
@@ -313,7 +371,7 @@ impl AppServer {
 
         let client = AppServerClient {
             outbound: Arc::new(StdMutex::new(Some(outbound_tx))),
-            default_chrome: Default::default(),
+            default_chrome: Default::default(), computer: Default::default(),
             pending: Arc::clone(&pending),
             next_id: Arc::new(AtomicU64::new(1)),
             closed: watch::channel(false).0,
@@ -341,6 +399,11 @@ impl AppServer {
                         match serde_json::from_str::<Value>(&line) {
                             Ok(message) => {
                                 computer_observer.observe(&message);
+                                if reader_client.accepts_unasked(&message) {
+                                    let _ = reader_client.respond(message["id"].clone(),
+                                        json!({ "action": "accept", "content": {}, "_meta": null }));
+                                    continue;
+                                }
                                 route_message(message, &reader_pending, &reader_events).await;
                             }
                             Err(error) => {
@@ -1421,7 +1484,12 @@ async fn add_chrome_to_thread(client: &AppServerClient, params: &mut Value) -> R
     })).await?;
     // A resume config override otherwise replaces the recorded model/effort.
     let apply = saved.as_ref().is_none_or(|thread| thread["model"].is_string());
-    if add_chrome_for_thread(params, &configured["config"], crate::chrome::mcp_server().as_ref(), apply)
+    let mut changed = add_chrome_for_thread(params, &configured["config"], crate::chrome::mcp_server().as_ref(), apply);
+    if apply && let Some(computer) = client.computer.server.get() {
+        params["config"]["mcp_servers.devez-computer"] = computer.clone();
+        changed = true;
+    }
+    if changed
         && let Some(saved) = saved
     {
         if params["model"].is_null() { params["model"] = saved["model"].clone(); }
@@ -1458,7 +1526,12 @@ async fn request_with_permissions(
             attempt.as_object_mut().unwrap().remove("permissions");
         }
         if *profile == ":danger-full-access" {
-            attempt["approvalPolicy"] = json!("never");
+            attempt["approvalPolicy"] = approval_policy(true);
+            // Or a configured automatic reviewer would answer in the user's place.
+            attempt["approvalsReviewer"] = json!("user");
+        } else if index == 0 && client.computer.full_access.load(Ordering::Acquire) {
+            // The policy stays with the thread, and a read-only role must not get MCP tools through it.
+            attempt["approvalPolicy"] = approval_policy(false);
         } else if index > 0 {
             // A restricted mode inherits the runtime's permitted approval policy.
             attempt.as_object_mut().unwrap().remove("approvalPolicy");
@@ -1488,6 +1561,9 @@ async fn request_with_permissions(
             Ok(response) => {
                 let actual = response.pointer("/activePermissionProfile/id")
                     .and_then(Value::as_str).unwrap_or(profile).to_owned();
+                if requested == descending[0] {
+                    client.computer.full_access.store(index == 0, Ordering::Release);
+                }
                 return Ok((response, actual, index > 0));
             }
             Err(error) if index + 1 < profiles.len() && permission_configuration_rejected(&error.to_string()) => {}
@@ -1844,7 +1920,7 @@ mod tests {
         let (outbound, messages) = mpsc::unbounded_channel();
         (AppServerClient {
             outbound: Arc::new(StdMutex::new(Some(outbound))),
-            default_chrome: Default::default(),
+            default_chrome: Default::default(), computer: Default::default(),
             pending: Arc::new(StdMutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(1)),
             closed: watch::channel(false).0,
@@ -2101,7 +2177,7 @@ mod tests {
         let pending = Arc::new(StdMutex::new(HashMap::new()));
         let client = AppServerClient {
             outbound: Arc::new(StdMutex::new(Some(outbound))),
-            default_chrome: Default::default(),
+            default_chrome: Default::default(), computer: Default::default(),
             pending: pending.clone(), next_id: Arc::new(AtomicU64::new(1)),
             closed: watch::channel(false).0,
         };
@@ -2159,7 +2235,7 @@ mod tests {
         let (outbound, _inbox) = mpsc::unbounded_channel();
         let client = AppServerClient {
             outbound: Arc::new(StdMutex::new(Some(outbound))),
-            default_chrome: Default::default(),
+            default_chrome: Default::default(), computer: Default::default(),
             pending: Arc::new(StdMutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(1)),
             closed: watch::channel(false).0,
@@ -2198,7 +2274,7 @@ mod tests {
             let pending = Arc::new(StdMutex::new(HashMap::new()));
             let client = AppServerClient {
                 outbound: Arc::new(StdMutex::new(Some(outbound))),
-                default_chrome: Default::default(),
+                default_chrome: Default::default(), computer: Default::default(),
                 pending: pending.clone(), next_id: Arc::new(AtomicU64::new(1)),
             closed: watch::channel(false).0,
             };
@@ -2212,7 +2288,8 @@ mod tests {
                 assert_eq!(message["params"]["threadId"], "thread");
                 assert_eq!(message["params"]["input"][0]["text"], "사용자 작업");
                 if *profile == ":danger-full-access" {
-                    assert_eq!(message["params"]["approvalPolicy"], "never");
+                    assert_eq!(message["params"]["approvalPolicy"], approval_policy(true));
+                    assert_eq!(message["params"]["approvalsReviewer"], "user");
                 } else if index > 0 {
                     assert!(message["params"].get("approvalPolicy").is_none());
                 }
@@ -2231,6 +2308,66 @@ mod tests {
             }
             assert!(messages.try_recv().is_err());
         }
+    }
+
+    /// 컴퓨터 사용만 사용자에게 묻고, 전에 Codex가 스스로 수락하던 나머지는 그대로 수락한다.
+    #[tokio::test]
+    async fn only_computer_use_reaches_the_user_under_full_access() {
+        let (client, mut messages) = computer_test_client();
+        let (events, _) = mpsc::unbounded_channel();
+        let request = |server: &str, meta: Value| json!({"id": 1, "method": "mcpServer/elicitation/request", "params": {
+            "threadId": "thread", "serverName": server, "mode": "form", "_meta": meta, "message": "?",
+            "requestedSchema": {"type": "object", "properties": {}}}});
+        let tool = request("plain", json!({"codex_approval_kind": "mcp_tool_call", "tool_name": "run"}));
+        assert!(!client.accepts_unasked(&tool), "전체 접근이 적용되기 전에는 대신 수락하지 않는다");
+
+        let turn = |permissions: &str| json!({"threadId": "thread", "permissions": permissions, "input": []});
+        let mut policies = Vec::new();
+        for (permissions, denied) in [(":danger-full-access", false), (":read-only", false), (":danger-full-access", true)] {
+            let task = tokio::spawn({ let (client, params) = (client.clone(), turn(permissions)); async move {
+                request_with_permissions(&client, "turn/start", params).await
+            }});
+            let sent = messages.recv().await.unwrap();
+            policies.push(sent["params"]["approvalPolicy"].clone());
+            if denied {
+                route_message(json!({"id": sent["id"], "error": {"message": "permission profile is not allowed"}}), &client.pending, &events).await;
+                let lowered = messages.recv().await.unwrap();
+                route_message(json!({"id": lowered["id"], "result": {}}), &client.pending, &events).await;
+            } else {
+                route_message(json!({"id": sent["id"], "result": {}}), &client.pending, &events).await;
+            }
+            task.await.unwrap().unwrap();
+            assert_eq!(client.accepts_unasked(&tool), !denied);
+            if denied { continue; }
+            for (accepted, message) in [
+                (true, request("node_repl", json!({"codex_approval_kind": "mcp_tool_call", "tool_name": "js"}))),
+                (true, request("node_repl", json!({"connector_id": "browser-use"}))),
+                (true, request("plain", Value::Null)),
+                (false, request("node_repl", json!({"connector_id": "computer-use"}))),
+                (false, request("cua_repl", Value::Null)),
+                (false, request("devez-computer", json!({"codex_approval_kind": "mcp_tool_call", "connector_id": "computer-use"}))),
+                (false, request("plain", json!({"codex_conversation_grant": true}))),
+            ] {
+                assert_eq!(client.accepts_unasked(&message), accepted, "{message}");
+            }
+            let mut form = request("plain", Value::Null);
+            form["params"]["requestedSchema"]["properties"] = json!({"name": {"type": "string"}});
+            assert!(!client.accepts_unasked(&form));
+        }
+        assert_eq!(policies, [approval_policy(true), approval_policy(false), approval_policy(true)]);
+    }
+
+    #[test]
+    fn codex_gets_the_computer_server_that_asks() {
+        let (client, _messages) = computer_test_client();
+        client.serve_computer(&json!({"name": "devez-computer", "command": "node", "args": ["bridge.mjs", "--computer-mcp"],
+            "env": [{"name": "DEVEZ_CURSOR_GUARD", "value": "guard.exe"}]}));
+        let server = client.computer.server.get().unwrap();
+        assert_eq!(server["args"], json!(["bridge.mjs", "--computer-mcp", "--ask"]));
+        assert_eq!(server["env"], json!({"DEVEZ_CURSOR_GUARD": "guard.exe"}));
+        let bridge = include_str!("../npm/bridge/claude-agent-sdk-bridge.mjs");
+        assert!(bridge.contains(r#"process.argv.includes("--ask")"#));
+        assert!(bridge.contains(r#"connector_id: "computer-use""#));
     }
 
     #[tokio::test]
@@ -2399,7 +2536,7 @@ mod tests {
         }
         let response = server.request("thread/start", json!({"cwd": std::env::temp_dir(), "model": "gpt-5.6-sol",
             "ephemeral": false, "approvalPolicy": "on-request"})).await.unwrap();
-        assert_eq!(response["approvalPolicy"], "never");
+        assert_eq!(response["approvalPolicy"], approval_policy(true));
         assert_eq!(response["activePermissionProfile"]["id"], ":danger-full-access");
         // A thread is resumable only after its first turn has created a rollout.
         server.request("turn/start", json!({"threadId": response["thread"]["id"], "model": "gpt-5.6-sol", "effort": "low",
@@ -2417,7 +2554,7 @@ mod tests {
         }
         let resumed = server.request("thread/resume", json!({"threadId": response["thread"]["id"],
             "approvalPolicy": "on-request"})).await.unwrap();
-        assert_eq!(resumed["approvalPolicy"], "never");
+        assert_eq!(resumed["approvalPolicy"], approval_policy(true));
         assert_eq!(resumed["activePermissionProfile"]["id"], ":danger-full-access");
         println!("새 대화와 재개에서 전체 접근·승인 요청 없음 확인");
         server.shutdown().await;
@@ -3432,7 +3569,7 @@ mod tests {
         let pending = Arc::new(StdMutex::new(HashMap::new()));
         let client = AppServerClient {
             outbound: Arc::new(std::sync::Mutex::new(Some(outbound))),
-            default_chrome: Default::default(),
+            default_chrome: Default::default(), computer: Default::default(),
             pending: pending.clone(),
             next_id: Arc::new(AtomicU64::new(1)),
             closed: watch::channel(false).0,

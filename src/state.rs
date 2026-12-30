@@ -10553,6 +10553,16 @@ impl AppState {
                     .get("permissions")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
+                if params["computerUse"] == true {
+                    let answer = |permissions: &Value, scope: &str| json!({ "permissions": permissions, "scope": scope });
+                    self.pending = Some(computer_approval(
+                        id,
+                        None,
+                        [answer(&requested, "turn"), answer(&requested, "session"), answer(&json!({}), "turn")],
+                        None,
+                    ));
+                    return Action::None;
+                }
                 let mut detail = params
                     .get("reason")
                     .and_then(Value::as_str)
@@ -10712,6 +10722,10 @@ impl AppState {
                                 .to_owned(),
                             url: url.to_owned(),
                         });
+                        return Action::None;
+                    }
+                    if let Some(card) = computer_elicitation(id.clone(), meta) {
+                        self.pending = Some(card);
                         return Action::None;
                     }
                     if let Some(approval) = McpApproval::parse(id.clone(), params) {
@@ -14788,6 +14802,7 @@ impl AppState {
                 KeyCode::Esc => {
                     let decline = choices.iter().find(|choice| {
                         choice.result.get("decision").and_then(Value::as_str) == Some("decline")
+                            || choice.result.get("action").and_then(Value::as_str) == Some("decline")
                             || (choice.result.get("permissions") == Some(&json!({}))
                                 && choice.result.get("scope").and_then(Value::as_str) == Some("turn"))
                     }).or_else(|| choices.iter().find(|choice|
@@ -21526,6 +21541,56 @@ fn approval_choices(
         result: decline,
     });
     choices
+}
+
+/// The one card for computer use: Claude's bridge, the `devez-computer` server under Codex
+/// and Codex's own Computer Use differ only in the answers they take. Unlike other approval
+/// cards, its title and choices follow the screen language too.
+fn computer_approval(id: Value, app: Option<&str>, [once, session, decline]: [Value; 3], always: Option<Value>) -> PendingInteraction {
+    let mut detail = vec![tr(
+        "에이전트가 화면을 보고 마우스와 키보드를 조작합니다.",
+        "The agent will see your screen and control your mouse and keyboard.",
+    ).to_owned()];
+    // Codex's own Computer Use asks for each app, and how long one yes lasts is up to it.
+    let once_label = if let Some(app) = app {
+        detail.push(tr(format!("앱: {app}"), format!("App: {app}")));
+        tr("이번만 허용", "Allow once")
+    } else {
+        tr("이번 턴만 허용", "Allow for this turn")
+    };
+    let choices = [
+        Some((once_label, once)),
+        Some((tr("이 세션 동안 허용", "Allow for this session"), session)),
+        always.map(|result| (tr("항상 허용", "Always allow"), result)),
+        Some((tr("거부", "Deny"), decline)),
+    ];
+    PendingInteraction::Approval {
+        id,
+        title: tr("컴퓨터 사용을 허용할까요?", "Allow computer use?").to_owned(),
+        detail,
+        selected: 0,
+        choices: choices.into_iter().flatten()
+            .map(|(label, result)| ApprovalChoice { label: label.to_owned(), result }).collect(),
+        guarded: false,
+        confirming: false,
+    }
+}
+
+/// The same card for an MCP request, if it asks for computer use. One that names a tool,
+/// such as recording audio, asks for something else and keeps its own words.
+fn computer_elicitation(id: Value, meta: Option<&Map<String, Value>>) -> Option<PendingInteraction> {
+    let map = meta?;
+    if map.get("connector_id")? != "computer-use" || map.contains_key("tool_name") {
+        return None;
+    }
+    let accept = |persist: &str| mcp_elicitation_response_with_meta("accept", None, Some(json!({ "persist": persist })));
+    let app = map.get("tool_params_display").and_then(|params| params.pointer("/0/value")).and_then(Value::as_str);
+    Some(computer_approval(
+        id,
+        app,
+        [mcp_elicitation_response("accept", None), accept("session"), mcp_elicitation_response("decline", None)],
+        mcp_persist_supported(meta, "always").then(|| accept("always")),
+    ))
 }
 
 fn approval_is_allow(choice: &ApprovalChoice) -> bool {
@@ -41407,6 +41472,60 @@ mod tests {
             Action::RpcResponse { result, .. }
                 if result.get("decision").and_then(Value::as_str) == Some("accept")
         ));
+    }
+
+    /// 컴퓨터 사용 승인은 제공자와 관계없이 같은 카드이고, 화면 언어를 따른다.
+    #[test]
+    fn computer_use_shows_one_card_for_every_provider() {
+        let claude = ("item/permissions/requestApproval",
+            json!({ "claudePermission": true, "computerUse": true, "permissions": { "tool": "devez-computer" } }));
+        let elicit = |meta: Value| ("mcpServer/elicitation/request", json!({ "serverName": "devez-computer", "mode": "form",
+            "message": "Allow computer use?", "requestedSchema": { "type": "object", "properties": {} }, "_meta": meta }));
+        let codex = elicit(json!({ "codex_approval_kind": "mcp_tool_call", "connector_id": "computer-use", "persist": ["session"] }));
+        let own = elicit(json!({ "codex_approval_kind": "mcp_tool_call", "connector_id": "computer-use", "persist": ["session", "always"],
+            "tool_params_display": [{ "name": "app", "display_name": "App", "value": "notepad" }] }));
+        let open = |(method, params): &(&str, Value)| {
+            let mut state = test_state();
+            assert!(matches!(state.begin_server_request(json!(1), method, params), Action::None));
+            state
+        };
+        let card = |request| {
+            let state = open(request);
+            let view = state.overlay_view().unwrap();
+            let lines: Vec<_> = view.lines.iter().map(|line| line.text.clone()).collect();
+            (view.title, lines)
+        };
+        let shown = ("컴퓨터 사용을 허용할까요?".to_owned(), ["에이전트가 화면을 보고 마우스와 키보드를 조작합니다.",
+            "1. 이번 턴만 허용", "2. 이 세션 동안 허용", "3. 거부"].map(str::to_owned).to_vec());
+        assert_eq!(card(&claude), shown);
+        assert_eq!(card(&codex), shown);
+        assert_eq!(card(&own).1[1..], ["앱: notepad", "1. 이번만 허용", "2. 이 세션 동안 허용", "3. 항상 허용", "4. 거부"]);
+        crate::language::set_english(true);
+        let english = ("Allow computer use?".to_owned(), ["The agent will see your screen and control your mouse and keyboard.",
+            "1. Allow for this turn", "2. Allow for this session", "3. Deny"].map(str::to_owned).to_vec());
+        assert_eq!(card(&claude), english);
+        assert_eq!(card(&codex), english);
+        crate::language::set_english(false);
+
+        let press = |request, code| match open(request).handle_key(KeyEvent::from(code)) {
+            Action::RpcResponse { result, .. } => result,
+            _ => panic!("the card should answer"),
+        };
+        let grant = json!({ "tool": "devez-computer" });
+        for (code, permissions, scope, action, persist) in [
+            (KeyCode::Char('1'), &grant, "turn", "accept", Value::Null),
+            (KeyCode::Char('2'), &grant, "session", "accept", json!({ "persist": "session" })),
+            (KeyCode::Char('3'), &json!({}), "turn", "decline", Value::Null),
+            (KeyCode::Esc, &json!({}), "turn", "decline", Value::Null),
+        ] {
+            assert_eq!(press(&claude, code), json!({ "permissions": permissions, "scope": scope }));
+            assert_eq!(press(&codex, code), json!({ "action": action, "content": null, "_meta": persist }));
+        }
+        assert_eq!(press(&own, KeyCode::Char('3'))["_meta"]["persist"], "always");
+
+        // 소리 녹음처럼 다른 것을 묻는 요청은 제 문구를 그대로 보여 준다.
+        let audio = elicit(json!({ "connector_id": "computer-use", "persist": ["session"], "tool_name": "start_audio_recording" }));
+        assert!(matches!(open(&audio).pending, Some(PendingInteraction::McpApproval(_))));
     }
 
     #[test]

@@ -1125,14 +1125,22 @@ async function toolPolicyHook(sessionId, input) {
     input?.tool_name,
     input?.tool_input,
   );
-  if (!reason) return {};
+  // Auto mode never asks about this tool by itself, and an allow rule would skip the card.
+  const asks = !reason && input?.tool_name === COMPUTER_TOOL && !computerAllowed(session);
+  if (!reason && !asks) return {};
   return {
     hookSpecificOutput: {
       hookEventName: "PreToolUse",
-      permissionDecision: "deny",
-      permissionDecisionReason: reason,
+      permissionDecision: asks ? "ask" : "deny",
+      permissionDecisionReason: asks ? "Computer use needs the user's approval." : reason,
     },
   };
+}
+
+// Whether the user let Claude use the computer in this session or this turn.
+function computerAllowed(session) {
+  return Boolean(session?.computerConsent)
+    && (session.computerConsent === "session" || session.computerConsent === session.turn?.id);
 }
 
 // Tool results carry no folder, so the hook adds the one the shell stopped in to
@@ -1288,6 +1296,17 @@ async function requestToolPermission(toolName, input, permission, sessionId) {
     return { behavior: "allow", updatedInput: { ...input, answers } };
   }
 
+  const session = lookupSession(sessionId);
+  if (toolName === COMPUTER_TOOL && !computerAllowed(session)) {
+    // The host words this card, the same one for every provider (`computer_approval` in state.rs).
+    const response = await hostRequest("item/permissions/requestApproval",
+      { claudePermission: true, computerUse: true, permissions: { tool: COMPUTER_SERVER } }, permission.signal, sessionId);
+    if (!approvalGranted(response)) return { behavior: "deny", message: "사용자가 작업을 거부했습니다." };
+    // Kept here: a permission rule would not stop the hook asking.
+    if (session) session.computerConsent = response.scope === "session" ? "session" : session.turn?.id;
+    return { behavior: "allow", updatedInput: input };
+  }
+
   // Claude calls this callback only after its selected mode and permission rules
   // decide that a human answer is needed. Forward every such request to the host;
   // auto-allowing the ordinary cases here would silently defeat default/auto mode.
@@ -1361,8 +1380,8 @@ function approvalGranted(response) {
 // Computer use. The Claude API's computer toolset needs a Messages API loop, but
 // this provider runs Claude Code, so the same actions are served as an in-process
 // MCP tool. A Windows PowerShell helper captures one display at a time and sends
-// the input. Like Claude Code's own computer use, a call follows the session's
-// permission mode: auto mode hands it to the classifier instead of asking.
+// the input. The user is asked before the first call of a turn; after that a call follows
+// the session's permission mode, and auto mode hands it to the classifier.
 const COMPUTER_SERVER = "devez-computer";
 const COMPUTER_TOOL = `mcp__${COMPUTER_SERVER}__computer`;
 const COMPUTER_ACTIONS = [
@@ -1393,6 +1412,8 @@ const COMPUTER_MODIFIER_HOLD = 50;
 // one per action, as Claude Code's own computer_batch does. It stays inside the
 // computer tool, so rules the user set for that tool cover it too.
 const COMPUTER_BATCH_LIMIT = 20;
+// The user's own pointer is back this soon after a call; calls sent together stay in one stretch.
+const COMPUTER_REST = 300;
 const COMPUTER_CLICKS = {
   left_click: ["left", 1], right_click: ["right", 1], middle_click: ["middle", 1],
   double_click: ["left", 2], triple_click: ["left", 3],
@@ -2578,6 +2599,15 @@ function sleep(ms, signal) {
 // stops at the first failure, an interrupt or a closed session.
 async function runComputerActions(sessionId, actions, extra) {
   const session = lookupSession(sessionId);
+  clearTimeout(session?.computerRest);
+  try {
+    return await runComputerSteps(session, actions, extra);
+  } finally {
+    if (session) session.computerRest = setTimeout(() => hideComputerPointer(session), COMPUTER_REST).unref();
+  }
+}
+
+async function runComputerSteps(session, actions, extra) {
   if (session?.computerHalted) return computerResult(COMPUTER_SKIPPED, true);
   if (!actions.length) return computerResult("batch needs actions.", true);
   // Claude wrote this call's coordinates against what it had seen before the
@@ -2642,10 +2672,14 @@ function releaseComputer(session) {
     // Through a new helper if the old one died: the press it sent still holds.
     desktop(`mouse ${MOUSE_BUTTONS.left[1]} 0`).catch(() => {});
   }
-  if (session.computerPointerShown) {
-    session.computerPointerShown = false;
-    desktopHelper?.("hide").catch(() => {});
-  }
+  hideComputerPointer(session);
+}
+
+function hideComputerPointer(session) {
+  clearTimeout(session.computerRest);
+  if (!session.computerPointerShown) return;
+  session.computerPointerShown = false;
+  desktopHelper?.("hide").catch(() => {});
 }
 
 async function performComputerStep(session, input, signal) {
@@ -2990,10 +3024,10 @@ function computerServer(currentId, run = runComputerActions) {
 }
 
 // `--computer-mcp` serves the same tool over stdio to a provider this bridge does
-// not run (OpenCode). No turn is visible from there, so each call cleans up after itself.
+// not run (OpenCode, Codex). No turn is visible from there, so each call cleans up after itself.
 const COMPUTER_ALONE = "computer-mcp";
 const COMPUTER_BUTTON_RELEASED = "The left button was released when this call ended. To hold it across actions, put left_mouse_down, the moves and left_mouse_up in one batch.";
-const computerAlone = { queue: Promise.resolve(), waiting: 0, stops: new Set(), idle: null };
+const computerAlone = { queue: Promise.resolve(), waiting: 0, stops: new Set() };
 
 function runComputerAlone(sessionId, actions, extra) {
   const session = lookupSession(sessionId);
@@ -3002,7 +3036,6 @@ function runComputerAlone(sessionId, actions, extra) {
   extra?.signal?.addEventListener("abort", () => stop.abort(), { once: true });
   computerAlone.stops.add(stop);
   computerAlone.waiting += 1;
-  clearTimeout(computerAlone.idle);
   // One at a time: calls sent together would mix their clicks and keys.
   const call = computerAlone.queue.then(async () => {
     try {
@@ -3017,16 +3050,42 @@ function runComputerAlone(sessionId, actions, extra) {
       computerAlone.stops.delete(stop);
       computerAlone.waiting -= 1;
       // Calls queued behind a failure were planned with it and are skipped; the next ones start fresh.
-      if (!computerAlone.waiting) {
-        session.computerHalted = false;
-        // Nor is the turn's end, so the user's own pointer comes back after a while without a call.
-        computerAlone.idle = setTimeout(() => desktopHelper?.("hide").catch(() => {}), 20_000);
-        computerAlone.idle.unref();
-      }
+      if (!computerAlone.waiting) session.computerHalted = false;
     }
   });
   computerAlone.queue = call.catch(() => {});
   return call;
+}
+
+// Codex has no permission mode that asks about this tool, so for Codex (`--ask`) the server
+// asks through it. Anything but the user's own yes, a client that cannot ask included, refuses.
+function askedComputerRun(ask, run = runComputerAlone) {
+  let consent = null;
+  let asking = Promise.resolve();
+  const allowed = async (extra) => {
+    const turn = extra?._meta?.["x-codex-turn-metadata"]?.turn_id;
+    if (consent === "session" || (turn && consent === turn)) return true;
+    const reply = await ask({
+      message: "Allow computer use?",
+      requestedSchema: { type: "object", properties: {} },
+      // The host knows computer use by the connector and words the card itself.
+      _meta: { codex_approval_kind: "mcp_tool_call", connector_id: "computer-use", connector_name: COMPUTER_SERVER, persist: ["session"] },
+    }, { signal: extra?.signal, timeout: 2 ** 31 - 1 });
+    if (reply.action !== "accept") return false;
+    consent = reply._meta?.persist === "session" ? "session" : turn;
+    return true;
+  };
+  return async (sessionId, actions, extra) => {
+    // One card at a time: calls sent together share its answer.
+    const answer = asking.then(() => allowed(extra));
+    asking = answer.catch(() => {});
+    try {
+      if (!(await answer)) return computerResult("Computer use was not allowed. Do not try again unless the user asks for it.", true);
+    } catch (error) {
+      return computerResult(`Computer use could not be approved: ${error.message}`, true);
+    }
+    return run(sessionId, actions, extra);
+  };
 }
 
 async function serveComputerAlone() {
@@ -3038,7 +3097,10 @@ async function serveComputerAlone() {
     process.stdin.once("end", resolve);
     process.stdin.once("close", resolve);
   });
-  await computerServer(() => COMPUTER_ALONE, runComputerAlone).instance.connect(new StdioServerTransport());
+  const run = process.argv.includes("--ask")
+    ? askedComputerRun((...request) => served.instance.server.elicitInput(...request)) : runComputerAlone;
+  const served = computerServer(() => COMPUTER_ALONE, run);
+  await served.instance.connect(new StdioServerTransport());
   await ended;
   // A held key or button is let go before the helper goes with this process.
   session.closed = true;
@@ -7447,6 +7509,40 @@ async function runGuardedPermissionSelfTest() {
     if ((await declined).behavior !== "deny") {
       throw new Error("Claude declined permission card self-test failed");
     }
+    // Computer use asks once a turn or once a session, whatever the permission rules say.
+    const desk = { id: "computer-consent", closed: false, turn: { id: "turn-1" } };
+    sessions.set(desk.id, desk);
+    const hook = async (tool_name = COMPUTER_TOOL) =>
+      (await toolPolicyHook(desk.id, { tool_name, tool_input: { action: "screenshot" } })).hookSpecificOutput?.permissionDecision;
+    const answer = async (response) => {
+      const asked = requestToolPermission(COMPUTER_TOOL, { action: "screenshot" }, { suggestions: [{ type: "addRules" }] }, desk.id);
+      const shown = captured.pop();
+      const waiting = pendingHostRequests.get(shown.id);
+      pendingHostRequests.delete(shown.id);
+      waiting.resolve(response);
+      return { shown, result: await asked };
+    };
+    const grant = { tool: COMPUTER_SERVER };
+    const steps = [await hook(), await hook("Read")];
+    const refusedCard = await answer({ permissions: {}, scope: "turn" });
+    steps.push(refusedCard.result.behavior, await hook());
+    const once = await answer({ permissions: grant, scope: "turn" });
+    steps.push(once.result.behavior, await hook());
+    desk.turn = null;
+    steps.push(await hook());
+    desk.turn = { id: "turn-2" };
+    steps.push(await hook());
+    await answer({ permissions: grant, scope: "session" });
+    desk.turn = { id: "turn-3" };
+    steps.push(await hook());
+    desk.toolPolicy = { readOnly: true };
+    const clicked = await toolPolicyHook(desk.id, { tool_name: COMPUTER_TOOL, tool_input: { action: "left_click" } });
+    steps.push(clicked.hookSpecificOutput.permissionDecision);
+    sessions.delete(desk.id);
+    if (steps.join() !== "ask,,deny,ask,allow,,ask,ask,,deny" || once.shown.params.computerUse !== true
+        || "updatedPermissions" in once.result) {
+      throw new Error(`Claude computer consent self-test failed: ${steps}`);
+    }
     // A call auto mode could not check is approved for this call only.
     const options = makeOptions({}, "00000000-0000-4000-8000-000000000003");
     if (options.askWhenAutoModeCannotCheck !== true || options.settingsDelivery !== "argv") {
@@ -7872,6 +7968,31 @@ async function runComputerSelfTest() {
     if (!(await waiting).content[0].text.startsWith("Interrupted.") || computerAlone.stops.size || session.computerHalted) {
       throw new Error("alone cancel");
     }
+    // The user's pointer is back soon after a call, without waiting for the turn to end.
+    await run({ action: "type", text: "a" });
+    commands.length = 0;
+    await sleep(COMPUTER_REST + 100);
+    if (commands.join("|") !== "hide" || session.computerPointerShown) throw new Error(`rest ${JSON.stringify(commands)}`);
+    // Codex: asked once a turn or once a session, together only once, and refused without a yes.
+    const asked = [];
+    let reply = { action: "accept" };
+    const ran = [];
+    const viaCodex = () => askedComputerRun(async (request) => { asked.push(request); if (!reply) throw new Error("no form"); return reply; },
+      async () => { ran.push(1); return computerResult("ok"); });
+    const inTurn = (turn_id) => ["computer-self-test", [{ action: "screenshot" }], { _meta: { "x-codex-turn-metadata": { turn_id } } }];
+    let codex = viaCodex();
+    await Promise.all([codex(...inTurn("1")), codex(...inTurn("1"))]);
+    await codex(...inTurn("2"));
+    if (asked.length !== 2 || ran.length !== 3 || asked[0]._meta.connector_id !== "computer-use") throw new Error(`codex turn ${asked.length} ${ran.length}`);
+    reply = { action: "accept", _meta: { persist: "session" } };
+    await codex(...inTurn("3"));
+    await codex(...inTurn("4"));
+    if (asked.length !== 3 || ran.length !== 5) throw new Error(`codex session ${asked.length} ${ran.length}`);
+    codex = viaCodex();
+    for (reply of [{ action: "decline" }, { action: "cancel" }, null]) {
+      if (!(await codex(...inTurn("5"))).isError) throw new Error("codex refusal");
+    }
+    if (ran.length !== 5) throw new Error("codex ran without a yes");
     // The end of a turn releases a held button and hides the pointer.
     commands.length = 0;
     Object.assign(session, { computerButtonDown: true, computerPointerShown: true });
