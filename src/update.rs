@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "언어 이름이 없거나 text인 블록의 글자도 인용문처럼 흐린 색으로 보여 줍니다.",
+    "devez-computer 도구를 MCP로 실행하는 기능을 추가했습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Text in blocks with no language name, or marked text, is now dimmed like a quote.",
+    "Added the ability to run the devez-computer tool as an MCP server.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

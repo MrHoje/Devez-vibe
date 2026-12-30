@@ -776,6 +776,8 @@ pub struct OpenCodeServer {
     /// 마지막 session/load가 재생해 준 과거 대화 페이지.
     history: HistoryMap,
     last_selection: Arc<StdMutex<Option<Selection>>>,
+    /// OpenCode 세션마다 넘기는 화면 조작 도구 서버.
+    pub(crate) computer_mcp: Option<Value>,
     events: mpsc::UnboundedReceiver<ServerEvent>,
     writer_task: JoinHandle<()>,
     reader_task: JoinHandle<()>,
@@ -1745,6 +1747,7 @@ impl OpenCodeServer {
             loading,
             history: Arc::new(Mutex::new(HashMap::new())),
             last_selection,
+            computer_mcp: None,
             events,
             writer_task,
             reader_task,
@@ -1906,7 +1909,7 @@ impl OpenCodeServer {
     ) -> Result<Value> {
         let response = self
             .client
-            .request("session/new", session_params(self.client.agent, cwd, None))
+            .request("session/new", session_params(self.client.agent, cwd, None, self.computer_mcp.as_ref()))
             .await?;
         let session_id = response
             .get("sessionId")
@@ -1932,7 +1935,7 @@ impl OpenCodeServer {
             .insert(session_id.to_owned(), LoadedHistory::default());
         let result = self
             .client
-            .request("session/load", session_params(self.client.agent, cwd, Some(session_id)))
+            .request("session/load", session_params(self.client.agent, cwd, Some(session_id), self.computer_mcp.as_ref()))
             .await;
         let loaded = self
             .loading
@@ -2023,7 +2026,7 @@ impl OpenCodeServer {
     ) -> Result<Value> {
         let response = self
             .client
-            .request("session/fork", session_params(self.client.agent, cwd, Some(session_id)))
+            .request("session/fork", session_params(self.client.agent, cwd, Some(session_id), self.computer_mcp.as_ref()))
             .await?;
         let forked = response
             .get("sessionId")
@@ -3631,8 +3634,11 @@ fn antigravity_instructions() -> String {
 
 /// 새로 열든 이어 열든 같은 지침과 도구를 준다. Antigravity는 공통 지침을 시스템
 /// 지침으로 받아 매 턴 되풀이하지 않고, 크롬 도구도 세션마다 넘겨받는다.
-fn session_params(agent: AcpAgent, cwd: &Path, session_id: Option<&str>) -> Value {
+fn session_params(agent: AcpAgent, cwd: &Path, session_id: Option<&str>, computer: Option<&Value>) -> Value {
     let mut params = json!({ "cwd": cwd, "mcpServers": [] });
+    if agent == AcpAgent::OpenCode && let Some(computer) = computer {
+        params["mcpServers"] = json!([computer]);
+    }
     if let Some(session_id) = session_id {
         params["sessionId"] = json!(session_id);
     }
@@ -6189,7 +6195,8 @@ mod tests {
     fn antigravity_sessions_carry_the_shared_rules_and_chrome_once() {
         let cwd = Path::new("C:/repo");
         for session_id in [None, Some("s1")] {
-            let params = session_params(AcpAgent::Antigravity, cwd, session_id);
+            let computer = json!({ "name": "devez-computer" });
+            let params = session_params(AcpAgent::Antigravity, cwd, session_id, Some(&computer));
             assert_eq!(params["sessionId"].as_str(), session_id);
             let rules = params.pointer("/_meta/antigravity/systemPrompt/append").and_then(Value::as_str).unwrap();
             assert!(rules.contains("`update_steps`") && !rules.contains("update_plan"), "{rules}");
@@ -6197,8 +6204,9 @@ mod tests {
                 assert_eq!(params["mcpServers"][0]["name"], "devez-chrome");
                 assert_eq!(params["mcpServers"][0]["env"], json!([]));
             }
-            let open_code = session_params(AcpAgent::OpenCode, cwd, session_id);
-            assert_eq!(open_code["mcpServers"], json!([]));
+            let open_code = session_params(AcpAgent::OpenCode, cwd, session_id, Some(&computer));
+            assert_eq!(open_code["mcpServers"], json!([computer]));
+            assert_eq!(session_params(AcpAgent::OpenCode, cwd, session_id, None)["mcpServers"], json!([]));
             assert!(open_code.get("_meta").is_none());
         }
     }

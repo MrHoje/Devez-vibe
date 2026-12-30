@@ -1700,7 +1700,8 @@ impl BackendServer {
             ));
         }
         if self.open_code.is_none() {
-            let open_code = OpenCodeServer::spawn(&self.open_code_path, &self.cwd).await?;
+            let mut open_code = OpenCodeServer::spawn(&self.open_code_path, &self.cwd).await?;
+            open_code.computer_mcp = self.claude.computer_mcp();
             if let Err(error) = open_code.initialize().await {
                 open_code.shutdown().await;
                 return Err(error);

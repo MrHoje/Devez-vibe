@@ -85,6 +85,14 @@
 - Claude Code는 MCP 이미지 결과를 `~/.claude/projects` 아래에 저장하고 도구 결과에 `[Image: source: …]` 문구를 덧붙인다. 브리지는 호스트로 보내기 전에 이미지 데이터를 지운다.
 - 사용자 화면을 모델에 보내지 않고 검증한다. 도우미는 화면 변화가 없는 `displays`·`cursor`·`shot`·제자리 `move`만 직접 실행한다. 도구가 묻지 않으므로 auto 모드의 실제 모델 턴은 전체 화면을 보낼 수 있다. 모델 턴과 클릭·입력 시험은 사용자 동의 없이 하지 않는다.
 
+### OpenCode 연결(2026-12-30)
+
+- 같은 도구를 브리지의 `--computer-mcp` 모드가 stdio MCP 서버로 제공하고, `ClaudeServer::computer_mcp`가 만든 등록 정보를 OpenCode의 `session/new`, `session/load`, `session/fork`에 넘긴다. Codex는 자체 기능이 있고 Antigravity에는 넘기지 않는다.
+- 턴 경계를 알 수 없어 호출 단위로 정리한다. 버튼은 호출이 끝나면 놓으므로 누른 채 옮기려면 batch 하나에 넣어야 하고, 동시에 온 호출은 순서대로 실행하며, 실패하면 뒤에 줄 선 호출만 건너뛴다. 모델을 알 수 없어 스크린샷은 1280x800 이하로 고정한다. 커서 이름표는 `DEVEZ_POINTER_NAME`으로 `OpenCode`가 된다.
+- 승인은 OpenCode의 `permission` 설정을 따른다. 허용이면 묻지 않고, Claude의 auto 판정기 같은 검사도 없다. 읽기 전용 역할의 도구 제한(`toolPolicy`)도 OpenCode에는 적용되지 않는다.
+- OpenCode 2.7.0 실측: 세션마다 서버를 하나 띄우고(시작 0.4초, 약 86MB) 세션을 닫으면 끝낸다. GPT-6 Luna가 합성 이미지의 글자를 읽어 이미지가 모델까지 전달됨을 확인했고, `session/cancel`은 `notifications/cancelled`로 전달돼 실행 중인 batch가 멈췄다. 모델은 도구를 `execute` 코드 안에서 부르므로 화면에는 `execute` 행으로 보인다.
+- 미검증: 실제 화면 캡처와 클릭, 이미지를 읽지 못하는 모델의 동작, OpenCode 1.x.
+
 ### 2026-12-21 개선과 실측
 
 - 측정(화면 캡처 없이): 도우미 시작 약 0.5초(최초 1회, `Add-Type` 컴파일), 명령 왕복 0.03ms, 합성 비트맵 기준 축소와 JPEG 인코딩은 1080p 약 26ms, 4K 약 65ms였다. 로컬 처리는 병목이 아니고, 지연은 모델 왕복과 auto 모드의 호출별 검사에서 생긴다.

@@ -1736,7 +1736,7 @@ public static class DevezDesktop
     // shortcut: the tag never flips, so the screen's right or bottom edge cuts it off; flip it if users miss it there.
     static Bitmap PointerImage(float scale, out int tip)
     {
-        const string name = "Claude Code";
+        string name = Environment.GetEnvironmentVariable("DEVEZ_POINTER_NAME") ?? "Claude Code";
         var shape = new[] { new PointF(0, 0), new PointF(0, 17), new PointF(4, 13), new PointF(7, 19.5f), new PointF(9.6f, 18.4f), new PointF(6.7f, 12.3f), new PointF(12, 12.3f) };
         // Mitered corners keep the rim's tip sharp (round ones read as blunt); the
         // miter reaches about 2.7 half-widths of the 6px rim past the 44-degree tip.
@@ -2317,7 +2317,7 @@ async function performComputerAction(session, input, signal) {
   return computerResult("Clicked.");
 }
 
-function computerServer(currentId) {
+function computerServer(currentId, run = runComputerActions) {
   const point = () => z.array(z.number().int()).length(2);
   const fields = {
     action: z.enum(COMPUTER_ACTIONS),
@@ -2360,10 +2360,62 @@ function computerServer(currentId) {
         actions: z.array(z.object(fields)).min(1).max(COMPUTER_BATCH_LIMIT).optional()
           .describe("batch only: actions in order, each with the fields above, such as a click, typing, a key and a screenshot"),
       },
-      (input, extra) => runComputerActions(currentId(), input.action === "batch" ? input.actions ?? [] : [input], extra),
+      (input, extra) => run(currentId(), input.action === "batch" ? input.actions ?? [] : [input], extra),
       { searchHint: "computer use desktop screen screenshot mouse click keyboard type batch" },
     )],
   });
+}
+
+// `--computer-mcp` serves the same tool over stdio to a provider this bridge does
+// not run (OpenCode). No turn is visible from there, so each call cleans up after itself.
+const COMPUTER_ALONE = "computer-mcp";
+const COMPUTER_BUTTON_RELEASED = "The left button was released when this call ended. To hold it across actions, put left_mouse_down, the moves and left_mouse_up in one batch.";
+const computerAlone = { queue: Promise.resolve(), waiting: 0, stops: new Set() };
+
+function runComputerAlone(sessionId, actions, extra) {
+  const session = lookupSession(sessionId);
+  const stop = new AbortController();
+  if (extra?.signal?.aborted) stop.abort();
+  extra?.signal?.addEventListener("abort", () => stop.abort(), { once: true });
+  computerAlone.stops.add(stop);
+  computerAlone.waiting += 1;
+  // One at a time: calls sent together would mix their clicks and keys.
+  const call = computerAlone.queue.then(async () => {
+    try {
+      const result = await runComputerActions(sessionId, actions, { signal: stop.signal });
+      if (session.computerButtonDown) {
+        session.computerButtonDown = false;
+        await desktop(`mouse ${MOUSE_BUTTONS.left[1]} 0`);
+        result.content.push({ type: "text", text: COMPUTER_BUTTON_RELEASED });
+      }
+      return result;
+    } finally {
+      computerAlone.stops.delete(stop);
+      computerAlone.waiting -= 1;
+      // Calls queued behind a failure were planned with it and are skipped; the next ones start fresh.
+      if (!computerAlone.waiting) session.computerHalted = false;
+    }
+  });
+  computerAlone.queue = call.catch(() => {});
+  return call;
+}
+
+async function serveComputerAlone() {
+  const { StdioServerTransport } = await import("@modelcontextprotocol/sdk/server/stdio.js");
+  process.env.DEVEZ_POINTER_NAME = "OpenCode";
+  // No model is known here, so screenshots keep the size every model reads.
+  const session = { computerHalted: false, computerDisplay: 0, closed: false };
+  sessions.set(COMPUTER_ALONE, session);
+  const ended = new Promise((resolve) => {
+    process.stdin.once("end", resolve);
+    process.stdin.once("close", resolve);
+  });
+  await computerServer(() => COMPUTER_ALONE, runComputerAlone).instance.connect(new StdioServerTransport());
+  await ended;
+  // A held key or button is let go before the helper goes with this process.
+  session.closed = true;
+  for (const stop of computerAlone.stops) stop.abort();
+  await Promise.race([computerAlone.queue, sleep(3000)]);
 }
 
 // Screenshots reach tool results as base64. The host shows text only and must
@@ -7078,6 +7130,31 @@ async function runComputerSelfTest() {
       || commands.join("|") !== "displays|shot 1920 8 1920 1080 1920 1080|displays") {
       throw new Error(`batch screenshot ${JSON.stringify({ blind, commands })}`);
     }
+    // Served alone, a call never leaves the button down, calls sent together run in
+    // order, and a failure skips only the calls already queued behind it.
+    const alone = (input, extra = {}) => runComputerAlone("computer-self-test", [input], extra);
+    session.computerInputAt = undefined;
+    commands.length = 0;
+    const held = await alone({ action: "left_mouse_down" });
+    if (held.content.at(-1).text !== COMPUTER_BUTTON_RELEASED || session.computerButtonDown
+      || commands.join("|") !== "displays|mouse 2 0|mouse 4 0") {
+      throw new Error(`alone release ${JSON.stringify({ held, commands })}`);
+    }
+    commands.length = 0;
+    const together = await Promise.all([
+      alone({ action: "type", text: "a" }), alone({ action: "key", text: "nokey" }), alone({ action: "type", text: "b" }),
+    ]);
+    const after = await alone({ action: "type", text: "c" });
+    if (together[0].isError || !together[1].isError || together[2].content[0].text !== COMPUTER_SKIPPED || after.isError
+      || commands.join("|") !== "displays|text YQ==|displays|displays|text Yw==") {
+      throw new Error(`alone queue ${JSON.stringify({ together, after, commands })}`);
+    }
+    const cancel = new AbortController();
+    const waiting = alone({ action: "wait", duration: 60 }, { signal: cancel.signal });
+    cancel.abort();
+    if (!(await waiting).content[0].text.startsWith("Interrupted.") || computerAlone.stops.size || session.computerHalted) {
+      throw new Error("alone cancel");
+    }
     // The end of a turn releases a held button and hides the pointer.
     commands.length = 0;
     Object.assign(session, { computerButtonDown: true, computerPointerShown: true });
@@ -10765,6 +10842,11 @@ async function runSelfTest() {
 if (process.argv.includes("--permission-mode-self-test")) {
   await runPermissionModeSelfTest();
   process.stdout.write("권한 모드 자체 점검 통과\n");
+  process.exit(0);
+}
+
+if (process.argv.includes("--computer-mcp")) {
+  await serveComputerAlone();
   process.exit(0);
 }
 

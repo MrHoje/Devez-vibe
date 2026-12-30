@@ -44,7 +44,7 @@ Google Antigravity를 구독 로그인으로 쓰는 네 번째 provider다. 수�
 ## 지침과 크롬 도구
 
 - 공통 지침은 `session/new`·`session/load`·`session/fork`의 `_meta.antigravity.systemPrompt.append`로 한 번만 준다. 다시 열 때 새 값으로 바뀐다. 역할, 지식, 응답 언어는 매 턴 보낸다. 작업 목록 도구 이름은 `update_plan` 대신 `update_steps`로 바꿔 넣는다.
-- 공유 크롬 창은 `mcpServers`에 `devez-chrome`으로 넘긴다. OpenCode는 사용자가 자기 설정으로 MCP를 관리하므로 넘기지 않는다.
+- 공유 크롬 창은 `mcpServers`에 `devez-chrome`으로 넘긴다. OpenCode는 사용자가 자기 설정으로 MCP를 관리하므로 크롬 창은 넘기지 않고, Windows에서 화면 조작 도구 `devez-computer`만 넘긴다.
 - `devez-chrome` 호출의 승인 요청은 Claude·Codex처럼 앱이 바로 허용한다. `agy` 설정의 `permissions.allow: ["mcp(서버/*)"]`는 `data:` 같은 주소를 여는 `execute_url` 확인까지는 막지 못해 쓰지 않는다. `mcp(서버)`나 `mcp(서버:*)` 표기는 듣지 않는다.
 - `agy`는 작업 폴더의 `AGENTS.md`는 읽고 `CLAUDE.md`는 읽지 않는다.
 

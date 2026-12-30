@@ -347,6 +347,17 @@ impl ClaudeServer {
         Ok(Self { client, events })
     }
 
+    /// The bridge's computer tool as a stdio MCP server, for a provider the bridge
+    /// does not run. Windows only, as in the bridge.
+    pub fn computer_mcp(&self) -> Option<Value> {
+        cfg!(windows).then(|| json!({
+            "name": "devez-computer",
+            "command": self.client.node_path,
+            "args": [self.client.bridge_path, "--computer-mcp"],
+            "env": []
+        }))
+    }
+
     pub async fn request(&self, method: &str, mut params: Value) -> Result<Value> {
         if let Some(object) = params.as_object_mut() {
             object.insert(
@@ -626,6 +637,17 @@ fn resolve_command(command: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn computer_mcp_points_at_the_bridge_mode_that_serves_it() {
+        let server = ClaudeServer::new(Path::new("node"), Path::new("claude"), Path::new(".")).unwrap();
+        let computer = server.computer_mcp().unwrap();
+        let bridge = std::fs::read_to_string(computer["args"][0].as_str().unwrap()).unwrap();
+        assert_eq!(computer["args"][1], "--computer-mcp");
+        assert!(bridge.contains(r#"process.argv.includes("--computer-mcp")"#));
+        assert_eq!(computer["env"], json!([]));
+    }
 
     #[test]
     fn claude_identifiers_are_namespaced() {
