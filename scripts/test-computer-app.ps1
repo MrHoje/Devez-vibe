@@ -1,6 +1,6 @@
 # Checks the bridge's real desktop helper against two real windows: what a picture of one app shows,
-# and that input meant for it never reaches the other. It moves the mouse, clicks and types,
-# so run it in Windows Sandbox. Usage: powershell -ExecutionPolicy Bypass -File test-computer-app.ps1 [bridge file]
+# and that input meant for it never reaches the other. It moves the mouse, clicks and types.
+# Usage: powershell -ExecutionPolicy Bypass -File test-computer-app.ps1 [bridge file]
 param([string]$Bridge = "$PSScriptRoot\..\npm\bridge\claude-agent-sdk-bridge.mjs", [string]$Form)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
