@@ -23,12 +23,14 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "devez-computer는 사용자가 마우스나 키보드를 쓰는 동안 기다리고, 계속 쓰고 있으면 조작을 중단합니다.",
+    "작업 상세 창과 창이 열린 동안의 상태 줄에서, 눌러도 반응이 없는 항목에는 마우스를 올려도 선택 표시가 뜨지 않습니다.",
+    "요청 차단 창의 닫기 X가 눌리지 않던 문제를 고쳤습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "devez-computer now waits while you use the mouse or keyboard, and stops if you keep using them.",
+    "Items that do nothing when clicked no longer light up under the mouse, in task detail windows and on the status line while a window is open.",
+    "Fixed the close X on the blocked request window, which did not respond to clicks.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

@@ -367,6 +367,10 @@ fn audit_early_async_confirmation_is_sent_once_after_stop() {
         state.reject_unanswered_question("item/completed", &audit_async_question("question-1", json!([{"title": "선택", "options": ["선택한 답", "다른 답"]}])));
         assert!(matches!(state.click_overlay_row(1), Action::None));
         assert!(state.awaiting_input());
+        assert!(matches!(
+            state.view().overlay.expect("답변 대기 창").style,
+            crate::renderer::OverlayStyle::AnsweredQuestion
+        ));
         state.handle_paste("끼어든 글자");
         assert!(matches!(state.click_overlay_row(2), Action::None));
         if cancel { state.handle_key(KeyEvent::from(KeyCode::Esc)); }

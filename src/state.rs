@@ -3453,6 +3453,7 @@ fn closable_overlay(pending: &PendingInteraction) -> bool {
             | PendingInteraction::SkinPicker { .. }
             | PendingInteraction::SkinRgb { .. }
             | PendingInteraction::SkinScope { .. }
+            | PendingInteraction::SafeguardBlock { .. }
     )
 }
 
@@ -16303,7 +16304,7 @@ impl AppState {
                     lines,
                     slider: None,
                     hint: "↑↓ select   Enter confirm   Esc close".to_owned(),
-                    style: OverlayStyle::Panel,
+                    style: OverlayStyle::KeyboardOnlyPanel,
                     input: None,
                     input_label: "",
                     input_placeholder: "",
@@ -16414,7 +16415,11 @@ impl AppState {
                             format!("Enter Select · ↑/↓ Move{steps} · Esc Cancel")
                         }
                     },
-                    style: OverlayStyle::Question,
+                    style: if self.async_answer_waiting_for_stop() {
+                        OverlayStyle::AnsweredQuestion
+                    } else {
+                        OverlayStyle::Question
+                    },
                     input: text_focused.then_some(editor),
                     input_label: "Answer",
                     input_placeholder: "",
@@ -17160,6 +17165,7 @@ impl AppState {
             update_notice: self.update_notice.clone(),
             background_tasks: background_task_summary(&self.background_tasks()),
             background_tasks_selected: self.task_pill_focused(),
+            commands_locked: self.commands_locked(),
         }
     }
 
@@ -17982,7 +17988,7 @@ impl AppState {
             lines,
             slider: None,
             hint: "Esc close".to_owned(),
-            style: OverlayStyle::Picker,
+            style: OverlayStyle::KeyboardOnlyPicker,
             input: None,
             input_label: "",
             input_placeholder: "",
@@ -18355,7 +18361,7 @@ impl AppState {
             .flatten()
             .collect::<Vec<_>>()
             .join("  /  "),
-            style: OverlayStyle::Picker,
+            style: OverlayStyle::KeyboardOnlyPicker,
             input: None,
             input_label: "",
             input_placeholder: "",
@@ -18462,10 +18468,14 @@ impl AppState {
     /// open is not such an answer: clicking the other reading switches straight
     /// to it, which is the whole point of the readings being clickable.
     pub fn run_command(&mut self, command: &str) -> Action {
-        if self.pending.is_some() && !self.pending_is_model_family() {
+        if self.commands_locked() {
             return Action::Tick(false);
         }
         self.run_slash_command(command)
+    }
+
+    fn commands_locked(&self) -> bool {
+        self.pending.is_some() && !self.pending_is_model_family()
     }
 
     /// Whether what is open is one of the model and effort pickers — the two a
@@ -28753,6 +28763,8 @@ mod tests {
         assert_eq!(state.take_task_output_request(), None, "asked again only after a second");
         let overlay = state.view().overlay.expect("the shell details");
         assert_eq!(overlay.title, "Shell details");
+        assert!(matches!(overlay.style, OverlayStyle::KeyboardOnlyPicker));
+        assert!(state.status_line().commands_locked);
         assert_eq!(overlay.lines[0].text, "Status: running");
         assert_eq!(overlay.lines[2].text, "Command: npm run dev");
         assert_eq!(overlay.lines.last().map(|line| line.text.as_str()), Some("출력을 불러오는 중…"));
@@ -28781,6 +28793,7 @@ mod tests {
         assert_eq!(overlay.lines[0].text, "실행 중인 작업이 없습니다");
         state.handle_key(KeyEvent::from(KeyCode::Esc));
         assert!(state.view().overlay.is_none());
+        assert!(!state.status_line().commands_locked);
     }
 
     /// 작업 창은 지켜보려고 열어 두는 창이라, 승인이나 질문이 오면 닫고 그 요청을 띄운다.
@@ -29416,6 +29429,10 @@ mod tests {
                 overlay.lines.into_iter().map(|line| line.text).collect::<Vec<_>>(),
             )
         };
+        assert!(matches!(
+            state.view().overlay.expect("the workflow window").style,
+            OverlayStyle::KeyboardOnlyPicker
+        ));
         let (title, lines) = texts(&state);
         assert_eq!(title, "probe");
         assert!(lines[0].starts_with("Status: running · 1/4 agents · "));
@@ -32861,6 +32878,11 @@ mod tests {
         assert_eq!(state.committed.iter()
             .filter(|block| matches!(block.kind, BlockKind::Error)).count(), 1);
         assert!(!state.busy);
+
+        let overlay = state.view().overlay.expect("the blocked request");
+        assert!(overlay.closable && matches!(overlay.style, OverlayStyle::KeyboardOnlyPanel));
+        state.close_overlay();
+        assert!(state.pending.is_none(), "the painted ✕ works");
     }
 
     fn safeguard_turn_completed(message: &str) -> Value {

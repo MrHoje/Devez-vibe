@@ -425,6 +425,8 @@ pub enum OverlayStyle {
     /// status line is drawn under it.
     ManagementPanel,
     Picker,
+    /// A picker-style box that only shows details: no row handles pointer selection.
+    KeyboardOnlyPicker,
     SearchPicker {
         /// Whether the embedded search field owns the keyboard focus, and with
         /// it the visible terminal cursor. When the model list holds the focus
@@ -436,6 +438,39 @@ pub enum OverlayStyle {
     /// the row that hands the turn back to the composer, which is why the rule
     /// above it is the renderer's to draw.
     Question,
+    /// A question whose answer is already given and waits for the turn to stop:
+    /// only its last row, the way out, still handles pointer selection.
+    AnsweredQuestion,
+}
+
+impl OverlayStyle {
+    fn is_question(self) -> bool {
+        matches!(self, Self::Question | Self::AnsweredQuestion)
+    }
+}
+
+impl OverlayView<'_> {
+    /// Whether a click on this row does anything. Only such a row takes the
+    /// pointer's highlight, so what lights up is always what answers.
+    fn row_answers_pointer(&self, index: usize) -> bool {
+        let Some(row) = self.lines.get(index) else {
+            return false;
+        };
+        match self.style {
+            // A muted row is the picker talking, not offering.
+            OverlayStyle::Panel
+            | OverlayStyle::CompactPanel
+            | OverlayStyle::Picker
+            | OverlayStyle::SearchPicker { .. } => !row.muted && !row.text.is_empty(),
+            // The first row is the prompt; a muted one is the free-text placeholder.
+            OverlayStyle::Question => index > 0,
+            OverlayStyle::AnsweredQuestion => index > 0 && index + 1 == self.lines.len(),
+            OverlayStyle::KeyboardOnlyPanel
+            | OverlayStyle::KeyboardOnlyCompactPanel
+            | OverlayStyle::KeyboardOnlyPicker
+            | OverlayStyle::ManagementPanel => false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -491,6 +526,8 @@ pub struct StatusLineView {
     pub background_tasks: Option<String>,
     /// 입력창에서 ↓로 고른 작업 알약. 순정처럼 반전해 칠한다.
     pub background_tasks_selected: bool,
+    /// A window that ignores clicks on the model, effort and fast readings is open.
+    pub commands_locked: bool,
 }
 
 /// Internal footer marker used when the user disables the status line entirely.
@@ -1105,6 +1142,8 @@ pub struct Renderer {
     /// was last painted with, so only the rows whose highlight moved repaint.
     hovered_pick: Option<Pick>,
     painted_hovered_pick: Option<Pick>,
+    /// Title of the panel the hovered row belongs to.
+    overlay_title: Option<String>,
     selection: Selection,
     last_click: Option<(CellPosition, Instant)>,
     /// Where the composer's prompt text was last painted, so a drag over it can
@@ -2050,6 +2089,7 @@ impl Renderer {
             painted_hovered_tool: None,
             hovered_pick: None,
             painted_hovered_pick: None,
+            overlay_title: None,
             selection: Selection::default(),
             last_click: None,
             composer_selection: None,
@@ -2586,7 +2626,7 @@ impl Renderer {
     /// replayed with the wide glyphs duplicated, so the Korean prompt reads as
     /// different syllables from the moment it appears.
     fn observe_question_overlay(&mut self, style: Option<OverlayStyle>) {
-        let open = style == Some(OverlayStyle::Question);
+        let open = style.is_some_and(OverlayStyle::is_question);
         if self.mode == RenderMode::Fullscreen && self.question_overlay_open != open {
             self.painted_frame = None;
         }
@@ -2943,10 +2983,17 @@ impl Renderer {
 
     /// 지금 뜬 목록에서 마우스가 올라간 줄. 오버레이와 컴포저 목록은 함께 뜨지
     /// 않으므로, 앞서 클릭한 다른 목록의 줄 번호는 받지 않는다.
-    fn set_pointed_row(&self, overlay: bool) {
+    fn set_pointed_row(&mut self, overlay_title: Option<&str>) {
+        // 마우스가 멈춘 사이 승인 창 등으로 바뀌면 앞 창의 줄 번호가 새 창의 엉뚱한 줄을 가리킨다.
+        if self.overlay_title.as_deref() != overlay_title {
+            self.overlay_title = overlay_title.map(str::to_owned);
+            if matches!(self.hovered_pick, Some(Pick::Row(_) | Pick::Suggestion(_))) {
+                self.hovered_pick = None;
+            }
+        }
         let row = match self.hovered_pick {
-            Some(Pick::Row(row)) if overlay => Some(row),
-            Some(Pick::Suggestion(index)) if !overlay => Some(index),
+            Some(Pick::Row(row)) if overlay_title.is_some() => Some(row),
+            Some(Pick::Suggestion(index)) if overlay_title.is_none() => Some(index),
             _ => None,
         };
         POINTED_ROW.with(|pointed| pointed.set(row));
@@ -3983,7 +4030,7 @@ impl Renderer {
         } else {
             view.subagents.as_slice()
         };
-        self.set_pointed_row(view.overlay.is_some());
+        self.set_pointed_row(view.overlay.as_ref().map(|overlay| overlay.title.as_str()));
         let mut frame = if let Some(overlay) = view.overlay {
             overlay_frame_with_expansion(
                 live_lines,
@@ -4237,10 +4284,11 @@ impl Renderer {
 
         let main_rows = height / 2;
         let btw_rows = height - main_rows;
-        self.set_pointed_row(match focus {
-            SplitFocus::Main => main_view.overlay.is_some(),
-            SplitFocus::Btw => btw_view.overlay.is_some(),
-        });
+        let focused_overlay = match focus {
+            SplitFocus::Main => main_view.overlay.as_ref(),
+            SplitFocus::Btw => btw_view.overlay.as_ref(),
+        };
+        self.set_pointed_row(focused_overlay.map(|overlay| overlay.title.as_str()));
         let main = split_pane_frame_scrolled(
             &self.history,
             main_view,
@@ -9986,8 +10034,8 @@ fn overlay_frame_with_expansion(
 ) -> Frame {
     // 마우스가 올라간 줄로 선택 표시를 옮긴다. 답을 적고 있는 질문은 입력 줄을 지킨다.
     if let Some(pointed) = pointed_row()
-        && pointed < overlay.lines.len()
-        && !(overlay.style == OverlayStyle::Question && overlay.input.is_some())
+        && overlay.row_answers_pointer(pointed)
+        && !(overlay.style.is_question() && overlay.input.is_some())
     {
         for (index, row) in overlay.lines.iter_mut().enumerate() {
             row.selected = index == pointed;
@@ -10022,7 +10070,9 @@ fn overlay_frame_with_expansion(
     );
 
     match overlay.style {
-        OverlayStyle::Picker | OverlayStyle::SearchPicker { .. } => {
+        OverlayStyle::Picker
+        | OverlayStyle::KeyboardOnlyPicker
+        | OverlayStyle::SearchPicker { .. } => {
             let panel_width = panel_span(width);
             // Keep one ordinary terminal cell open before the closing border;
             // the effort track below uses the same narrower content area.
@@ -10129,13 +10179,10 @@ fn overlay_frame_with_expansion(
                         let mut line = split_panel_border(line, marker_tone);
                         line.bold = selected;
                         let line = close_panel_row(line, panel_width);
-                        // A muted row is the picker talking, not offering: a
-                        // summary or a heading answers to no click, so it must
-                        // not light up as though it did.
-                        if row.muted {
-                            line
-                        } else {
+                        if overlay.row_answers_pointer(row_index) {
                             pick_panel_interior(line, panel_width, Pick::Row(row_index))
+                        } else {
+                            line
                         }
                     }));
                 }
@@ -10177,7 +10224,6 @@ fn overlay_frame_with_expansion(
         OverlayStyle::CompactPanel
         | OverlayStyle::KeyboardOnlyCompactPanel
         | OverlayStyle::ManagementPanel => {
-            let mouse_rows = overlay.style == OverlayStyle::CompactPanel;
             /// Blank columns kept before the right border so a truncated row
             /// never crowds the box.
             const COMPACT_ROW_RIGHT_INSET: usize = 3;
@@ -10218,7 +10264,7 @@ fn overlay_frame_with_expansion(
                     },
                     row.selected,
                 );
-                if mouse_rows && !row.muted {
+                if overlay.row_answers_pointer(row_index) {
                     line = pick_panel_interior(line, panel_width, Pick::Row(row_index));
                 }
                 lines.push(line);
@@ -10227,7 +10273,6 @@ fn overlay_frame_with_expansion(
             lines.push(panel_rule_row("╰─ ", &overlay.hint, '╯', panel_width));
         }
         OverlayStyle::Panel | OverlayStyle::KeyboardOnlyPanel => {
-            let mouse_rows = overlay.style == OverlayStyle::Panel;
             // A closed box: every row lands on exactly `panel_width` columns.
             let panel_width = panel_span(width);
             lines.push(panel_rule_row_closable(
@@ -10285,13 +10330,10 @@ fn overlay_frame_with_expansion(
                         let mut line = split_panel_border(line, marker_tone);
                         line.bold = selected;
                         let line = close_panel_row(line, panel_width);
-                        // A muted row is the picker talking, not offering: a
-                        // summary or a heading answers to no click, so it must
-                        // not light up as though it did.
-                        if row.muted || !mouse_rows {
-                            line
-                        } else {
+                        if overlay.row_answers_pointer(row_index) {
                             pick_panel_interior(line, panel_width, Pick::Row(row_index))
+                        } else {
+                            line
                         }
                     }));
                 }
@@ -10299,7 +10341,7 @@ fn overlay_frame_with_expansion(
             lines.push(panel_padding_row(panel_width));
             lines.push(panel_rule_row("╰─ ", &overlay.hint, '╯', panel_width));
         }
-        OverlayStyle::Question => {
+        OverlayStyle::Question | OverlayStyle::AnsweredQuestion => {
             let panel_width = panel_span(width);
             let wrap_width = panel_width.saturating_sub(1).min(u16::MAX as usize) as u16;
             lines.push(panel_title_row(
@@ -10402,14 +10444,15 @@ fn overlay_frame_with_expansion(
                             )
                             .into_iter()
                             .map(|line| {
-                                pick_panel_interior(
-                                    close_panel_row(
-                                        split_panel_border(line, Tone::Accent),
-                                        panel_width,
-                                    ),
+                                let line = close_panel_row(
+                                    split_panel_border(line, Tone::Accent),
                                     panel_width,
-                                    Pick::Row(row_index),
-                                )
+                                );
+                                if overlay.row_answers_pointer(row_index) {
+                                    pick_panel_interior(line, panel_width, Pick::Row(row_index))
+                                } else {
+                                    line
+                                }
                             }),
                         );
                     }
@@ -10452,11 +10495,13 @@ fn overlay_frame_with_expansion(
                             } else {
                                 Tone::Muted
                             };
-                            pick_panel_interior(
-                                close_panel_row(split_panel_border(line, marker), panel_width),
-                                panel_width,
-                                Pick::Row(row_index),
-                            )
+                            let line =
+                                close_panel_row(split_panel_border(line, marker), panel_width);
+                            if overlay.row_answers_pointer(row_index) {
+                                pick_panel_interior(line, panel_width, Pick::Row(row_index))
+                            } else {
+                                line
+                            }
                         }),
                     );
                 }
@@ -10541,11 +10586,12 @@ fn overlay_frame_with_expansion(
     } else {
         false
     };
-    let question_panel_rows = if overlay.style == OverlayStyle::Question {
+    let question_panel_rows = if overlay.style.is_question() {
         lines.len().saturating_sub(dock_index)
     } else {
         0
     };
+    let commands_locked = status.line.as_ref().is_some_and(|line| line.commands_locked);
     if status.fallback != HIDDEN_STATUS_LINE && !docked {
         lines.push(PaintLine::blank());
         lines.push(status_line_row(
@@ -10554,6 +10600,14 @@ fn overlay_frame_with_expansion(
             width,
             status.side_panel_open,
         ));
+    }
+    // 창이 열린 동안 눌러도 무시되는 항목은 마우스에 반응하지 않게 한다.
+    for regions in lines[dock_index..].iter_mut().filter_map(|line| line.pick.as_mut()) {
+        regions.0.retain(|(_, _, pick)| match pick {
+            Pick::BackgroundTasks | Pick::AutoKnowledge => false,
+            Pick::Model | Pick::EffortSetting | Pick::FastMode => !commands_locked,
+            _ => true,
+        });
     }
 
     Frame {
@@ -18241,6 +18295,7 @@ mod tests {
                     update_notice: None,
                     background_tasks: None,
                     background_tasks_selected: false,
+                    commands_locked: false,
                 }),
                 "",
                 120,
@@ -19891,6 +19946,7 @@ mod tests {
                 update_notice: None,
                 background_tasks: None,
                 background_tasks_selected: false,
+                commands_locked: false,
             }),
             "",
             80,
@@ -22813,6 +22869,7 @@ mod tests {
                 update_notice: None,
                 background_tasks: Some("2 shells".to_owned()),
                 background_tasks_selected: selected,
+                commands_locked: false,
             }),
             "",
             width,
@@ -23599,6 +23656,7 @@ mod tests {
                     update_notice: Some("Update available: 1.8.3 · dvz update or click here".to_owned()),
                     background_tasks: None,
                     background_tasks_selected: false,
+                    commands_locked: false,
                 }),
                 diff_reference_lines: None,
                 side_panel_open: false,
@@ -28218,6 +28276,7 @@ mod tests {
                     update_notice: None,
                     background_tasks: tasks.map(str::to_owned),
                     background_tasks_selected: false,
+                    commands_locked: false,
                 });
                 view
             };
@@ -28293,6 +28352,7 @@ mod tests {
                 update_notice: None,
                 background_tasks: None,
                 background_tasks_selected: false,
+                commands_locked: false,
             }),
             "",
             32,
@@ -28324,6 +28384,7 @@ mod tests {
                 update_notice: None,
                 background_tasks: None,
                 background_tasks_selected: false,
+                commands_locked: false,
             }),
             "",
             80,
@@ -28357,6 +28418,7 @@ mod tests {
                 update_notice: None,
                 background_tasks: None,
                 background_tasks_selected: false,
+                commands_locked: false,
             }),
             "",
             45,
@@ -28388,6 +28450,7 @@ mod tests {
                 update_notice: None,
                 background_tasks: None,
                 background_tasks_selected: false,
+                commands_locked: false,
             }),
             "",
             100,
@@ -28418,6 +28481,7 @@ mod tests {
                 update_notice: None,
                 background_tasks: None,
                 background_tasks_selected: false,
+                commands_locked: false,
             }),
             "",
             100,
@@ -28449,6 +28513,7 @@ mod tests {
                 update_notice: None,
                 background_tasks: None,
                 background_tasks_selected: false,
+                commands_locked: false,
             }),
             "",
             100,
@@ -28481,6 +28546,7 @@ mod tests {
                 update_notice: None,
                 background_tasks: None,
                 background_tasks_selected: false,
+                commands_locked: false,
             }),
             "",
             100,
@@ -28530,6 +28596,7 @@ mod tests {
                 update_notice: None,
                 background_tasks: None,
                 background_tasks_selected: false,
+                commands_locked: false,
             }),
             "",
             120,
@@ -28562,6 +28629,7 @@ mod tests {
                 update_notice: None,
                 background_tasks: None,
                 background_tasks_selected: false,
+                commands_locked: false,
             })
         };
 
@@ -28598,6 +28666,7 @@ mod tests {
                 update_notice: None,
                 background_tasks: background_tasks.map(str::to_owned),
                 background_tasks_selected: false,
+                commands_locked: false,
             })
         };
 
@@ -28634,6 +28703,7 @@ mod tests {
                 update_notice: None,
                 background_tasks: None,
                 background_tasks_selected: false,
+                commands_locked: false,
             }),
             "",
             80,
@@ -28664,6 +28734,7 @@ mod tests {
                 update_notice: None,
                 background_tasks: None,
                 background_tasks_selected: false,
+                commands_locked: false,
             }),
             "",
             80,
@@ -28698,6 +28769,7 @@ mod tests {
                 update_notice: None,
                 background_tasks: None,
                 background_tasks_selected: false,
+                commands_locked: false,
             }),
             "",
             80,
@@ -28751,6 +28823,7 @@ mod tests {
                 update_notice: None,
                 background_tasks: None,
                 background_tasks_selected: false,
+                commands_locked: false,
             }),
             "",
             80,
@@ -31611,6 +31684,147 @@ mod tests {
         assert_eq!(row("Runtime-0").tail[0].tone, Tone::Plain);
     }
 
+    /// 눌러도 반응이 없는 줄은 마우스가 올라가도 선택 표시를 받지 않는다.
+    #[test]
+    fn only_rows_that_answer_a_click_take_the_pointer_highlight() {
+        let marked = |style: OverlayStyle, pointed: usize| {
+            POINTED_ROW.with(|row| row.set(Some(pointed)));
+            let line = |text: &str, muted: bool| OverlayLine {
+                text: text.to_owned(),
+                selected: false,
+                muted,
+            };
+            let frame = overlay_frame(
+                &[],
+                OverlayView {
+                    closable: true,
+                    title: "Rows".to_owned(),
+                    lines: vec![line("row-0", false), line("row-1", true), line("row-2", false)],
+                    slider: None,
+                    hint: "Esc close".to_owned(),
+                    style,
+                    input: None,
+                    input_label: "",
+                    input_placeholder: "",
+                },
+                None,
+                StatusArea {
+                    fallback: String::new(),
+                    line: None,
+                    diff_reference_lines: None,
+                    side_panel_open: false,
+                    composer_notice: None,
+                    composer_mode: None,
+                },
+                80,
+            );
+            POINTED_ROW.with(|row| row.set(None));
+            let row = frame
+                .lines
+                .iter()
+                .find(|line| painted(line).contains(&format!("row-{pointed}")))
+                .expect("the pointed row");
+            let clickable = row
+                .pick
+                .as_ref()
+                .is_some_and(|regions| regions.columns_of(&Pick::Row(pointed)).is_some());
+            assert_eq!(painted(row).contains('❯'), clickable, "what lights up is what answers");
+            clickable
+        };
+
+        for (style, expected) in [
+            (OverlayStyle::Picker, [true, false, true]),
+            (OverlayStyle::Panel, [true, false, true]),
+            (OverlayStyle::CompactPanel, [true, false, true]),
+            (OverlayStyle::Question, [false, true, true]),
+            (OverlayStyle::AnsweredQuestion, [false, false, true]),
+            (OverlayStyle::KeyboardOnlyPicker, [false; 3]),
+            (OverlayStyle::KeyboardOnlyPanel, [false; 3]),
+            (OverlayStyle::KeyboardOnlyCompactPanel, [false; 3]),
+        ] {
+            assert_eq!([0, 1, 2].map(|row| marked(style, row)), expected);
+        }
+    }
+
+    /// 창이 열린 동안 상태 줄은 실제로 눌리는 항목만 마우스에 반응한다.
+    #[test]
+    fn the_status_line_under_a_window_lights_only_what_still_answers() {
+        let status_row = |commands_locked: bool| {
+            overlay_frame(
+                &[],
+                OverlayView {
+                    closable: true,
+                    title: "Shell details".to_owned(),
+                    lines: Vec::new(),
+                    slider: None,
+                    hint: "Esc close".to_owned(),
+                    style: OverlayStyle::KeyboardOnlyPicker,
+                    input: None,
+                    input_label: "",
+                    input_placeholder: "",
+                },
+                None,
+                StatusArea {
+                    fallback: String::new(),
+                    line: Some(StatusLineView {
+                        auto_wrap: false,
+                        phone: false,
+                        agent: AgentMode::Standard,
+                        shell_mode: false,
+                        model: Some("GPT-5.6 Codex".to_owned()),
+                        effort: Some("xhigh".to_owned()),
+                        fast: true,
+                        api: false,
+                        ultracode: false,
+                        context: None,
+                        five_hour_percent: None,
+                        five_hour_remaining: None,
+                        weekly_percent: None,
+                        notice: None,
+                        update_notice: None,
+                        background_tasks: Some("1 shell".to_owned()),
+                        background_tasks_selected: false,
+                        commands_locked,
+                    }),
+                    diff_reference_lines: None,
+                    side_panel_open: false,
+                    composer_notice: None,
+                    composer_mode: None,
+                },
+                100,
+            )
+            .lines
+            .pop()
+            .expect("the status row")
+        };
+
+        let locked = status_row(true);
+        for label in ["GPT-5.6 Codex", "xhigh", "Fast", "1 shell"] {
+            assert_eq!(pick_on(&locked, label), None, "{label}");
+        }
+        assert_eq!(pick_on(&locked, "Show SidePanel"), Some(Pick::SidePanelToggle));
+
+        let model_window = status_row(false);
+        assert_eq!(pick_on(&model_window, "GPT-5.6 Codex"), Some(Pick::Model));
+        assert_eq!(pick_on(&model_window, "xhigh"), Some(Pick::EffortSetting));
+        assert_eq!(pick_on(&model_window, "Fast"), Some(Pick::FastMode));
+        assert_eq!(pick_on(&model_window, "1 shell"), None);
+    }
+
+    /// 마우스가 멈춘 사이 다른 창이 뜨면 앞 창에서 가리키던 줄 번호를 버린다.
+    #[test]
+    fn a_new_panel_drops_the_row_pointed_at_in_the_last_one() {
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.set_pointed_row(Some("Background tasks"));
+        renderer.hovered_pick = Some(Pick::Row(2));
+        renderer.set_pointed_row(Some("Background tasks"));
+        assert_eq!(pointed_row(), Some(2));
+
+        renderer.set_pointed_row(Some("Run command?"));
+        assert_eq!(pointed_row(), None);
+        assert_eq!(renderer.hovered_pick, None);
+    }
+
     /// 키를 누르면 목록의 호버 표시를 거두어 키보드 선택이 다시 보인다.
     #[test]
     fn a_key_or_click_returns_the_highlight_to_the_keyboard_selection() {
@@ -31791,6 +32005,7 @@ mod tests {
                 update_notice: None,
                 background_tasks: None,
                 background_tasks_selected: false,
+                commands_locked: false,
             }),
             "",
             120,
@@ -31987,6 +32202,7 @@ mod tests {
         for style in [
             OverlayStyle::KeyboardOnlyPanel,
             OverlayStyle::KeyboardOnlyCompactPanel,
+            OverlayStyle::KeyboardOnlyPicker,
         ] {
             let frame = overlay_frame(
                 &[],
