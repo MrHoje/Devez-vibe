@@ -23,14 +23,18 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "devez-computer가 조작하는 동안 마우스를 움직이면 엉뚱한 곳이 눌릴 수 있던 문제를 고쳤습니다.",
-    "devez-computer가 조작하는 동안 Windows 기본 커서를 숨기고, 끝나면 되돌립니다.",
+    "Claude가 백그라운드 작업을 기다리는 동안에도, 작업 중에 물어본 질문의 답을 접힌 진행 글이 아니라 마지막 글에 보여 줍니다.",
+    "Claude와 Codex가 컴퓨터를 조작하기 전에 승인을 받습니다. 이번 턴 또는 세션 동안 허용할 수 있습니다.",
+    "Codex에서도 devez-computer로 Windows 앱을 조작할 수 있습니다.",
+    "devez-computer의 조작이 끝나면 Windows 기본 커서가 바로 돌아옵니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Fixed clicks that could land in the wrong place when you moved the mouse while devez-computer was working.",
-    "The Windows pointer is now hidden while devez-computer works and comes back when it is done.",
+    "While Claude waits for background work, answers to questions you asked meanwhile now stay in its last message, not in the collapsed progress.",
+    "Claude and Codex now ask before controlling your computer. You can allow it for this turn or for the session.",
+    "Codex can now control Windows apps with devez-computer too.",
+    "The Windows pointer now comes back as soon as devez-computer finishes an action.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
