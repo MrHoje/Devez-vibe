@@ -13322,13 +13322,19 @@ fn block_lines_with_mode_at(
             } else {
                 highlight_code(raw_line, &code_language)
             };
+            let plain = is_plain_code(&code_language);
+            let (prefix, prefix_tone, code_width) = if plain {
+                (QUOTE_PREFIX, Tone::Muted, conversational_width)
+            } else {
+                (CODE_RAIL_PREFIX, Tone::Border, conversational_width.saturating_sub(CODE_BLOCK_RIGHT_EDGE))
+            };
             let mut rows = styled_lines(
-                CODE_RAIL_PREFIX,
-                Tone::Border,
+                prefix,
+                prefix_tone,
                 spans,
                 Tone::Code,
                 false,
-                conversational_width.saturating_sub(CODE_BLOCK_RIGHT_EDGE),
+                code_width,
                 expand_circled && code_language == "text" && allows_decimal_expansion(raw_line),
             );
             if is_path {
@@ -13338,11 +13344,15 @@ fn block_lines_with_mode_at(
                 );
             }
             for row in &mut rows {
-                row.prefix = CODE_RAIL_PREFIX.to_owned();
+                row.prefix = prefix.to_owned();
             }
             if bullet {
-                rows[0].prefix = marker.to_owned();
                 rows[0].prefix_tone = tone;
+                if plain {
+                    move_prefix_into_text(&mut rows[0], marker, QUOTE_BAR, Tone::Muted);
+                } else {
+                    rows[0].prefix = marker.to_owned();
+                }
             }
             lines.extend(rows);
         } else if let Some(separator) = raw_lines.get(line_index + 1)
@@ -13544,8 +13554,16 @@ fn block_lines_with_mode_at(
     }
 }
 
+/// 언어가 없거나 `text`인 블록은 코드가 아니라 옮겨 적을 글이라, 상자 대신 인용처럼 막대만 긋는다.
+fn is_plain_code(language: &str) -> bool {
+    matches!(language.split_whitespace().next(), None | Some("text"))
+}
+
 /// `start`부터의 코드 줄을 가장 긴 줄에 맞춘 테두리 상자로 감싸고 윗선에 언어 이름을 넣는다.
 fn frame_code_block(lines: &mut Vec<PaintLine>, start: usize, language: &str, width: u16) {
+    if is_plain_code(language) {
+        return;
+    }
     let Some(longest) = lines[start..].iter().map(painted_line_width).max() else {
         return;
     };
@@ -23091,7 +23109,7 @@ mod tests {
     #[test]
     fn a_code_block_is_one_box_whose_chrome_is_not_copied() {
         let code = "let long_name = some_function(argument, other);\n\n    \"a\" │";
-        let source = format!("앞\n```rust\n{code}\n```\n뒤\n```\nnpm install\n```\n끝");
+        let source = format!("앞\n```rust\n{code}\n```\n뒤\n```sh\nnpm install\n```\n끝");
         for chat in [false, true] {
             set_chat_layout(chat);
             let render = |source: &str, width| {
@@ -23107,7 +23125,7 @@ mod tests {
                 assert!(boxed.iter().all(|line| bubble_background(line) == chat.then(assistant_bubble_background)));
                 assert!(boxed.iter().all(|line| code_end(line) < usize::from(width)));
                 let single = boxed[boxed.len() - 3..].iter().map(|line| painted(line).trim_end().to_owned()).collect::<Vec<_>>();
-                assert_eq!(single, ["╭───────────────╮", "│ npm install   │", "╰───────────────╯"]);
+                assert_eq!(single, ["╭─ sh ──────────╮", "│ npm install   │", "╰───────────────╯"]);
                 assert!(painted(boxed[0]).starts_with("╭─ rust ─"));
                 let first = code_end(boxed[0]);
                 assert!(boxed[..boxed.len() - 3].iter().all(|line| code_end(line) == first), "한 상자의 오른쪽 끝은 같다");
@@ -23128,9 +23146,33 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_text_block_wears_the_quote_bar_instead_of_a_box() {
+        for fence in ["```", "```text", "```Text 요청.txt"] {
+            assert_eq!(
+                answer_rows(&format!("앞\n{fence}\n첫 **줄**\n\n  둘째\n```\n뒤")),
+                ["• 앞", "  │ 첫 **줄**", "  │", "  │   둘째", "  뒤"],
+            );
+            assert_eq!(answer_rows(&format!("{fence}\na\nb\n```")), ["• │ a", "  │ b"]);
+        }
+        let code = "아주 긴 요청 문구를 여러 줄로 접어도 막대가 이어진다\n\n    들여쓴 줄";
+        for chat in [false, true] {
+            set_chat_layout(chat);
+            for (source, copied) in [
+                (format!("앞\n```text\n{code}\n```\n뒤"), format!("앞\n{code}\n뒤")),
+                (format!("```\n{code}\n```"), code.to_owned()),
+            ] {
+                let lines = block_lines_with_expansion(&Block::new(BlockKind::Assistant, "Claude", source), 24, false);
+                assert!(lines.iter().all(|line| !is_code_box_row(line) && painted_line_width(line) <= 24));
+                assert_eq!(copied_text(lines).trim_end().trim_start_matches("• "), copied);
+            }
+        }
+        set_chat_layout(true);
+    }
+
+    #[test]
     fn a_streaming_code_box_keeps_fading_its_newest_text() {
         set_chat_layout(false);
-        let lines = block_lines_with_expansion(&Block::new(BlockKind::Assistant, "Claude", "앞\n```\nabcd\n```"), 40, false);
+        let lines = block_lines_with_expansion(&Block::new(BlockKind::Assistant, "Claude", "앞\n```rust\nabcd\n```"), 40, false);
         let last_row = lines.iter().rposition(is_code_box_row).expect("아래 테두리");
         let mut frame = CellFrame::new(40, lines.len());
         for (row, line) in lines.iter().enumerate() {
