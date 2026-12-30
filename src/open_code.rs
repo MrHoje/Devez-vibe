@@ -3589,11 +3589,6 @@ fn resolve_antigravity(agy_path: &Path) -> PathBuf {
         .unwrap_or(resolved)
 }
 
-/// 로그인 여부는 `agy`만 알아, 설치되어 있는지만 본다.
-pub fn antigravity_installed() -> bool {
-    resolve_antigravity(Path::new("agy")).is_file()
-}
-
 /// 사용자의 `~/.gemini`를 바꾸지 않고 승인 규칙을 걸 수 있는 전용 설정 폴더.
 /// 로그인은 OS 자격 증명 저장소에 있어 폴더가 달라도 그대로 쓴다.
 fn antigravity_home() -> Result<PathBuf> {
