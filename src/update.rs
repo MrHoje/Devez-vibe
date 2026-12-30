@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "언어 이름이 없거나 text인 블록은 상자 대신 인용문처럼 왼쪽 얇은 선으로 보여 줍니다. 코드는 그대로 상자로 보입니다.",
+    "언어 이름이 없거나 text인 블록의 글자도 인용문처럼 흐린 색으로 보여 줍니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Blocks with no language name, or marked text, now show a thin line on the left like a quote instead of a box. Code still sits in its box.",
+    "Text in blocks with no language name, or marked text, is now dimmed like a quote.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
