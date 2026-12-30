@@ -465,6 +465,7 @@ fn claude_permission_source_label(source: &str) -> &str {
 /// picks in `/provider`.
 pub(crate) const CLAUDE_PROVIDER_KEY: &str = "claude_provider_enabled";
 pub(crate) const CODEX_PROVIDER_KEY: &str = "codex_provider_enabled";
+pub(crate) const ANTIGRAVITY_PROVIDER_KEY: &str = "antigravity_provider_enabled";
 
 struct SlashCommand {
     name: &'static str,
@@ -4570,6 +4571,8 @@ pub struct AppState {
     codex_provider_enabled: bool,
     /// Authentication exists independently of the lazily started model catalog.
     opencode_provider_connected: bool,
+    /// 모델 목록은 이 세션에서 고를 때 읽으므로, 전에 연결한 사실을 따로 기억한다.
+    antigravity_provider_enabled: bool,
     /// `/model` choice 3 per provider, keyed by `default_model_key`.
     provider_default_models: HashMap<&'static str, String>,
     /// 전송 대상이 확인될 때까지 입력과 대기열을 보존한다.
@@ -4884,6 +4887,7 @@ impl AppState {
             claude_provider_enabled: claude_provider_enabled(),
             codex_provider_enabled: codex_provider_enabled(),
             opencode_provider_connected: initial_opencode_provider_connected(),
+            antigravity_provider_enabled: provider_connected(ANTIGRAVITY_PROVIDER_KEY),
             provider_default_models: [
                 ModelProvider::Codex,
                 ModelProvider::Claude,
@@ -5370,12 +5374,13 @@ impl AppState {
         } else if index == 2 {
             self.opencode_provider_connected
         } else if index == 3 {
-            self.antigravity_loaded()
+            self.antigravity_provider_enabled || self.antigravity_loaded()
         } else {
             self.claude_provider_enabled
         }
     }
 
+    /// 기억만 하고 띄우지 않은 Antigravity는 세지 않는다. 세면 이것만 연결한 PC가 고르는 창 없이 시작해 보낼 곳이 없다.
     pub fn any_provider_connected(&self) -> bool {
         self.claude_provider_enabled
             || self.codex_provider_enabled
@@ -5671,6 +5676,10 @@ impl AppState {
     pub fn switch_to_open_code(&mut self) {
         self.opencode_provider_connected = true;
         self.finish_provider_selection(ModelProvider::OpenCode);
+    }
+
+    pub fn set_antigravity_connected(&mut self, connected: bool) {
+        self.antigravity_provider_enabled = connected;
     }
 
     pub fn switch_to_antigravity(&mut self) {
@@ -7305,6 +7314,7 @@ impl AppState {
         side.claude_provider_enabled = self.claude_provider_enabled;
         side.codex_provider_enabled = self.codex_provider_enabled;
         side.opencode_provider_connected = self.opencode_provider_connected;
+        side.antigravity_provider_enabled = self.antigravity_provider_enabled;
         side.account_plan = self.account_plan.clone();
         side.skills = self.skills.clone();
         side.mentions = self.mentions.clone();
@@ -13647,7 +13657,7 @@ impl AppState {
             } else {
                 "Off"
             },
-            if self.antigravity_loaded() {
+            if self.runtime_connected(3) {
                 "Connected"
             } else {
                 "Off"
@@ -22902,11 +22912,12 @@ mod tests {
         assert_eq!(settings["providers"], json!(["Claude", "Codex"]), "연결하지 않은 Antigravity는 숨긴다");
         assert_eq!(settings["models"][0]["efforts"], settings["efforts"]);
         assert_eq!(settings["models"][0]["defaultEffort"], json!(state.models[0].default_effort));
-        state.replace_antigravity_models(vec![ModelInfo::from_value(&json!({
-            "id": "antigravity:gemini-helium", "model": "antigravity:gemini-helium", "displayName": "gemini-helium",
-            "defaultReasoningEffort": "low", "supportedReasoningEfforts": [{ "reasoningEffort": "low" }]
-        })).unwrap()]);
+        // 전에 연결했으면 이 세션에서 아직 띄우지 않았어도 보인다.
+        state.set_antigravity_connected(true);
         assert_eq!(state.mobile_settings()["providers"], json!(["Claude", "Codex", "Antigravity"]));
+        assert_eq!(state.runtime_row_label(3), "Antigravity · Connected");
+        state.claude_provider_enabled = false;
+        assert!(!state.any_provider_connected(), "띄우지 않은 Antigravity만으로는 고르는 창을 건너뛰지 않는다");
     }
 
     /// 폰은 `/` 메뉴를 직접 띄우므로, 지금 provider에서 쓰는 명령과 켜진 스킬 목록을 설정 묶음에 함께 받는다.

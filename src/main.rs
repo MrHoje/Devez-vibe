@@ -5243,6 +5243,14 @@ async fn activate_open_code(
     Ok(())
 }
 
+/// Claude와 Codex처럼 연결을 저장해, 새 세션의 `/provider`와 폰에도 연결된 것으로 보인다.
+fn remember_antigravity(state: &mut AppState, connected: bool) {
+    state.set_antigravity_connected(connected);
+    if let Err(error) = state::write_vibe_config_value(state::ANTIGRAVITY_PROVIDER_KEY, &connected.to_string()) {
+        state.push_notice(BlockKind::Warning, "Failed to save provider connection", error.to_string());
+    }
+}
+
 async fn activate_antigravity(
     server: &mut BackendServer,
     state: &mut AppState,
@@ -5253,11 +5261,17 @@ async fn activate_antigravity(
         Ok(response) => {
             state.replace_antigravity_models(parse_models(&response));
             state.switch_to_antigravity();
+            remember_antigravity(state, true);
             refresh_account(server, state).await;
         }
         Err(error) => {
+            let error = format!("{error:#}");
             state.clear_pending_provider_model();
-            state.push_notice(BlockKind::Error, "Antigravity unavailable", format!("{error:#}"));
+            // 로그아웃했거나(ACP의 인증 필요 코드) 지웠을 때만 잊는다. 잠깐의 실패로 잊으면 폰의 목록에서 사라져 다시 고를 수 없다.
+            if error.contains("-32000") || !open_code::antigravity_installed() {
+                remember_antigravity(state, false);
+            }
+            state.push_notice(BlockKind::Error, "Antigravity unavailable", error);
         }
     }
     state.set_provider_changing(None);
