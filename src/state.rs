@@ -4570,6 +4570,8 @@ pub struct AppState {
     codex_provider_enabled: bool,
     /// Authentication exists independently of the lazily started model catalog.
     opencode_provider_connected: bool,
+    /// 폰의 Provider 줄은 고르기 전에도 보여야 하므로, 이 세션에서 연결했는지 대신 설치만 본다.
+    antigravity_installed: bool,
     /// `/model` choice 3 per provider, keyed by `default_model_key`.
     provider_default_models: HashMap<&'static str, String>,
     /// 전송 대상이 확인될 때까지 입력과 대기열을 보존한다.
@@ -4884,6 +4886,7 @@ impl AppState {
             claude_provider_enabled: claude_provider_enabled(),
             codex_provider_enabled: codex_provider_enabled(),
             opencode_provider_connected: initial_opencode_provider_connected(),
+            antigravity_installed: initial_antigravity_installed(),
             provider_default_models: [
                 ModelProvider::Codex,
                 ModelProvider::Claude,
@@ -7305,6 +7308,7 @@ impl AppState {
         side.claude_provider_enabled = self.claude_provider_enabled;
         side.codex_provider_enabled = self.codex_provider_enabled;
         side.opencode_provider_connected = self.opencode_provider_connected;
+        side.antigravity_installed = self.antigravity_installed;
         side.account_plan = self.account_plan.clone();
         side.skills = self.skills.clone();
         side.mentions = self.mentions.clone();
@@ -10786,8 +10790,19 @@ impl AppState {
             .into_iter()
             .map(|index| {
                 let model = &self.models[index];
-                json!({ "id": model.model, "name": model.display_name })
+                // 폰은 모델을 고르는 즉시 그 모델의 노력을 보인다. 지금 노력을 못 쓰는 모델은 기본값으로 바뀐다(apply_model).
+                json!({
+                    "id": model.model,
+                    "name": model.display_name,
+                    "efforts": model.efforts.iter().map(|effort| effort.id.as_str()).collect::<Vec<_>>(),
+                    "defaultEffort": model.default_effort,
+                })
             })
+            .collect::<Vec<_>>();
+        let current = self.runtime_choice_index();
+        let providers = (0..RUNTIME_CHOICES.len())
+            .filter(|&index| index == current || self.runtime_connected(index) || (index == 3 && self.antigravity_installed))
+            .map(|index| RUNTIME_CHOICES[index])
             .collect::<Vec<_>>();
         let efforts = self
             .selected_model()
@@ -10799,6 +10814,7 @@ impl AppState {
             .collect::<Vec<_>>();
         json!({
             "provider": self.selected_provider().label(),
+            "providers": providers,
             "model": self.selected_model_name(),
             "modelName": self.selected_model_display_name(),
             "models": models,
@@ -22558,6 +22574,17 @@ fn initial_opencode_provider_connected() -> bool {
     }
 }
 
+fn initial_antigravity_installed() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        crate::open_code::antigravity_installed()
+    }
+}
+
 fn provider_connected(key: &str) -> bool {
     read_vibe_config_value(key)
         .and_then(|value| value.parse::<bool>().ok())
@@ -22875,6 +22902,21 @@ mod tests {
         assert_eq!(state.mobile_settings()["context"], json!({ "used": 240_512, "window": 1_000_000 }));
         state.context_window = Some(0);
         assert!(state.mobile_settings()["context"].is_null());
+    }
+
+    /// 폰은 쓸 수 있는 provider만 보이고, 모델을 고르는 즉시 그 모델의 노력을 보인다.
+    #[test]
+    fn mobile_settings_list_usable_providers_and_each_models_efforts() {
+        let mut state = test_state();
+        state.claude_provider_enabled = false;
+        state.codex_provider_enabled = false;
+        assert_eq!(state.mobile_settings()["providers"], json!(["Codex"]), "지금 쓰는 provider는 늘 보인다");
+        state.claude_provider_enabled = true;
+        state.antigravity_installed = true;
+        let settings = state.mobile_settings();
+        assert_eq!(settings["providers"], json!(["Claude", "Codex", "Antigravity"]));
+        assert_eq!(settings["models"][0]["efforts"], settings["efforts"]);
+        assert_eq!(settings["models"][0]["defaultEffort"], json!(state.models[0].default_effort));
     }
 
     /// 폰은 `/` 메뉴를 직접 띄우므로, 지금 provider에서 쓰는 명령과 켜진 스킬 목록을 설정 묶음에 함께 받는다.

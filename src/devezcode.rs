@@ -521,6 +521,7 @@ impl Reporter {
             self.chat.settings_provider = match command.as_str() {
                 "/provider claude" => Some(ModelProvider::Claude),
                 "/provider codex" => Some(ModelProvider::Codex),
+                "/provider antigravity" => Some(ModelProvider::Antigravity),
                 _ => None,
             };
         }
@@ -1116,8 +1117,9 @@ mod tests {
         assert!(!reporter.command_pending());
         assert_eq!(reporter.take_command(), None);
         let path = command_path(&base, room);
-        fs::write(&path, "/provider codex\n/model gpt-5.6-sol\n/effort low\n/ultracode on\n/agent planner\n/provider claude\n/effort high\n").unwrap();
+        fs::write(&path, "/provider codex\n/model gpt-5.6-sol\n/effort low\n/ultracode on\n/agent planner\n/provider antigravity\n/effort low\n/provider claude\n/effort high\n").unwrap();
         assert_eq!(reporter.take_command_for(ModelProvider::Claude).as_deref(), Some("/provider codex"));
+        assert_eq!(reporter.take_command_for(ModelProvider::Claude).as_deref(), Some("/provider antigravity"));
         assert_eq!(reporter.take_command_for(ModelProvider::Claude).as_deref(), Some("/provider claude"));
         assert_eq!(reporter.take_command_for(ModelProvider::Claude).as_deref(), Some("/effort high"));
         assert!(!reporter.command_pending());

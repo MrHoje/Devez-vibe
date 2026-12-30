@@ -23,14 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "작업 상세 창과 창이 열린 동안의 상태 줄에서, 눌러도 반응이 없는 항목에는 마우스를 올려도 선택 표시가 뜨지 않습니다.",
-    "요청 차단 창의 닫기 X가 눌리지 않던 문제를 고쳤습니다.",
+    "사소한 오류를 수정했습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Items that do nothing when clicked no longer light up under the mouse, in task detail windows and on the status line while a window is open.",
-    "Fixed the close X on the blocked request window, which did not respond to clicks.",
+    "Minor bug fixes.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
