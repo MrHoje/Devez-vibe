@@ -202,19 +202,42 @@ pub fn helper_overlay_visible() -> bool {
     false
 }
 
+/// The program the computer helper starts as its guard (`cursor-guard`): this one, under
+/// a name of its own, so that ending every dvz.exe at once does not end the guard too.
+#[cfg(windows)]
+pub fn guard_program() -> Option<std::path::PathBuf> {
+    let exe = crate::plain_windows_path(std::env::current_exe().ok()?);
+    let guard = exe.with_file_name("devez-cursor-guard.exe");
+    let built = |path| std::fs::metadata(path).and_then(|file| Ok((file.len(), file.modified()?))).ok();
+    if built(&guard) != built(&exe) {
+        let _ = std::fs::remove_file(&guard);
+        if std::fs::hard_link(&exe, &guard).is_err() {
+            return Some(exe);
+        }
+    }
+    Some(guard)
+}
+
+#[cfg(windows)]
+pub use windows::{guard, restore_abandoned};
+
 #[cfg(windows)]
 mod windows {
     use super::{Observation, reload_and_verify_with};
-    use std::{io, mem::size_of, ptr};
+    use std::{fs, io, mem::size_of, path::PathBuf, ptr, thread::sleep, time::Duration};
 
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM},
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Graphics::Gdi::{
             BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
             DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetObjectW, SelectObject,
         },
-        System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        System::{
+            Console::FreeConsole,
+            Threading::{
+                CreateEventW, CreateMutexW, INFINITE, OpenMutexW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
+            },
         },
         UI::WindowsAndMessaging::{
             CURSORINFO, DI_NORMAL, DrawIconEx, EnumWindows, GetClassNameW, GetCursorInfo,
@@ -226,25 +249,105 @@ mod windows {
     };
 
     pub(super) fn restore_if_idle() -> io::Result<Observation> {
+        if helper_overlay_visible()? {
+            return Ok(Observation::Deferred);
+        }
+        if !has_blank_system_cursor()? {
+            return Ok(Observation::Idle);
+        }
+        // Reload the user's current scheme; do not replace it with a default
+        // arrow or change ShowCursor's per-thread display counter.
+        reload_and_verify_with(reload, has_blank_system_cursor)
+    }
+
+    fn reload() -> io::Result<()> {
+        if unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, ptr::null_mut(), 0) } == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Reloads the user's cursors until they are seen to be back.
+    fn restore_hidden() {
+        let mut reloads = 0;
+        loop {
+            if reload().is_ok() {
+                reloads += 1;
+                // A scheme with a blank or missing cursor of its own never checks out.
+                if matches!(has_blank_system_cursor(), Ok(false)) || reloads == 20 {
+                    return;
+                }
+            }
+            sleep(Duration::from_millis(250));
+        }
+    }
+
+    const GUARD: &str = "cursor-guard-";
+
+    fn guard_notes() -> Option<PathBuf> {
+        Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("DevezVibe"))
+    }
+
+    fn name(kind: &str, helper: u32) -> Vec<u16> {
+        format!("Local\\{kind}-{helper}").encode_utf16().chain([0]).collect()
+    }
+
+    /// Hidden `cursor-guard <pid>`: brings the Windows pointer back when the computer
+    /// helper that hides it ends, however it ends. The helper starts this through
+    /// Explorer, outside the job that ends dvz and everything under it together, and
+    /// hides nothing unless it finds the mutex held here.
+    pub fn guard(helper: u32) {
         unsafe {
-            if helper_overlay_visible()? {
-                return Ok(Observation::Deferred);
+            FreeConsole();
+            let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, helper);
+            if process.is_null() || WaitForSingleObject(process, 0) != WAIT_TIMEOUT {
+                return;
             }
-            if !has_blank_system_cursor()? {
-                return Ok(Observation::Idle);
+            // Set by the helper for as long as the pointer is hidden.
+            let hidden = CreateEventW(ptr::null(), 1, 0, name("DevezCursorHidden", helper).as_ptr());
+            if hidden.is_null() {
+                return;
             }
-            // Reload the user's current scheme; do not replace it with a default
-            // arrow or change ShowCursor's per-thread display counter.
-            reload_and_verify_with(
-                || {
-                    if SystemParametersInfoW(SPI_SETCURSORS, 0, ptr::null_mut(), 0) == 0 {
-                        Err(io::Error::last_os_error())
-                    } else {
-                        Ok(())
-                    }
-                },
-                has_blank_system_cursor,
-            )
+            let held = CreateMutexW(ptr::null(), 1, name("DevezCursorGuard", helper).as_ptr());
+            if held.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
+                return;
+            }
+            // Left behind only when this process is ended too; the next dvz then restores.
+            let note = guard_notes().map(|notes| notes.join(format!("{GUARD}{helper}")));
+            if let Some(note) = &note {
+                let _ = fs::write(note, "");
+            }
+            WaitForSingleObject(process, INFINITE);
+            // Not when the helper left it visible: a blank one is then another program's.
+            if WaitForSingleObject(hidden, 0) == WAIT_OBJECT_0 {
+                restore_hidden();
+            }
+            if let Some(note) = &note {
+                let _ = fs::remove_file(note);
+            }
+        }
+    }
+
+    /// Brings the pointer back where a guard was ended before it could.
+    pub fn restore_abandoned() {
+        let Some(entries) = guard_notes().and_then(|notes| fs::read_dir(notes).ok()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let file = entry.file_name();
+            let Some(helper) = file.to_str().and_then(|file| file.strip_prefix(GUARD)?.parse().ok()) else {
+                continue;
+            };
+            let held = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name("DevezCursorGuard", helper).as_ptr()) };
+            if !held.is_null() {
+                unsafe { CloseHandle(held) };
+                continue;
+            }
+            if !matches!(has_blank_system_cursor(), Ok(false)) {
+                restore_hidden();
+            }
+            let _ = fs::remove_file(entry.path());
         }
     }
 
@@ -451,8 +554,27 @@ mod windows {
         use super::*;
         use windows_sys::Win32::{
             Graphics::Gdi::CreateBitmap,
-            UI::WindowsAndMessaging::{CreateCursor, CreateIconIndirect, DestroyCursor},
+            UI::WindowsAndMessaging::{CreateCursor, CreateIconIndirect, DestroyCursor, SetSystemCursor},
         };
+
+        /// Hides the real pointer for a moment, so it runs only when asked for.
+        #[test]
+        #[ignore]
+        fn the_next_start_restores_what_an_ended_guard_left_hidden() {
+            let note = guard_notes().unwrap().join(format!("{GUARD}{}", u32::MAX));
+            for kind in [IDC_ARROW, IDC_IBEAM, IDC_HAND] {
+                unsafe {
+                    let blank = CreateCursor(ptr::null_mut(), 0, 0, 32, 32, [255u8; 128].as_ptr().cast(), [0u8; 128].as_ptr().cast());
+                    SetSystemCursor(blank, kind as usize as u32);
+                }
+            }
+            let hidden = has_blank_system_cursor();
+            fs::write(&note, "").unwrap();
+            restore_abandoned();
+            let (left, noted) = (has_blank_system_cursor(), note.exists());
+            restore_hidden();
+            assert_eq!((hidden.unwrap(), left.unwrap(), noted), (true, false, false));
+        }
 
         #[test]
         fn transparent_and_visible_monochrome_cursors_are_distinguished_off_screen() {

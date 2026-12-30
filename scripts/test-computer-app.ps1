@@ -33,7 +33,8 @@ if ($Form) {
 
 $code = [IO.File]::ReadAllText((Resolve-Path $Bridge)).Replace("`r`n", "`n")
 function Get-Raw($name) { ($code -split "const $name = String.raw``", 2, 'SimpleMatch')[1].Split([string[]]@('`;'), 'None')[0] }
-$env:DEVEZ_DESKTOP_SOURCE = (Get-Raw 'DESKTOP_SOURCE') -replace '(?m)^ *(?://.*)?\n' -replace '(?m)^ +'
+$source = (Get-Raw 'DESKTOP_SOURCE') -replace '(?m)^ *(?://.*)?\n' -replace '(?m)^ +'
+$env:DEVEZ_DESKTOP_SOURCE = $source.Substring(0, 30000); $env:DEVEZ_DESKTOP_SOURCE_2 = $source.Substring(30000)
 $start = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', ('-NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-Raw 'DESKTOP_HELPER'))))
 $start.UseShellExecute = $false; $start.RedirectStandardInput = $true; $start.RedirectStandardOutput = $true
 $helper = [Diagnostics.Process]::Start($start)
@@ -70,15 +71,31 @@ try {
 
     # The button is 20,20 inside the client area, which starts below the title bar.
     $title = [Windows.Forms.SystemInformation]::CaptionHeight + 2 * [Windows.Forms.SystemInformation]::FrameBorderSize.Height
-    $null = Send "move $(100 + 8 + 60) $(100 + $title + 35)"
-    Assert ((Read-Text (Send 'name')) -eq 'Save') "name $(Read-Text (Send 'name'))"
-    Assert ((Send "mouse 2 0 @$under") -eq 'ok ') 'press'
-    $null = Send 'mouse 4 0'
+    $save = "$(100 + 8 + 60) $(100 + $title + 35)"
+    $null = Send "move $save"
+    Assert ((Read-Text (Send "name $save")) -eq 'Save') "name $(Read-Text (Send "name $save"))"
+    Assert ((Send "click 2 4 $save @$under") -eq 'ok ') 'click'
     Start-Sleep -Milliseconds 300
     Assert ((Get-Content -Encoding UTF8 $logs[0]) -contains 'click') 'the click did not arrive'
 
+    # The user's mouse moves all the while, once a millisecond as real ones do: the clicks still land
+    # where they were meant. SetCursorPos would not do for it, since no mouse sends that and no hook sees it.
+    Add-Type 'using System; using System.Runtime.InteropServices; using System.Threading; public static class Shaker { [DllImport("user32.dll")] static extern void mouse_event(uint flags, int x, int y, int data, UIntPtr extra); [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms); static volatile bool on; static Thread thread; public static void Start(int x, int y) { timeBeginPeriod(1); on = true; thread = new Thread(() => { while (on) { mouse_event(0x8001, x, y, 0, UIntPtr.Zero); Thread.Sleep(1); } }); thread.Start(); } public static void Stop() { on = false; thread.Join(); } }'
+    $before = @(Get-Content -Encoding UTF8 $logs[0]).Count
+    $primary = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+    [Shaker]::Start([int]((300 * 65536 + 32768) / $primary.Width), [int]((420 * 65536 + 32768) / $primary.Height))
+    try { foreach ($i in 1..10) { Assert ((Send "click 2 4 $save @$under") -eq 'ok ') 'click'; Start-Sleep -Milliseconds 60 } }
+    finally { [Shaker]::Stop() }
+    # The window writes its log slower than it is clicked.
+    for ($i = 0; $i -lt 30; $i++) {
+        $received = @(Get-Content -Encoding UTF8 $logs[0] | Select-Object -Skip $before)
+        if ($received.Count -ge 10) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    Assert (($received -join ' ') -eq ((@('click') * 10) -join ' ')) "clicks while the mouse moved: $received"
+
     # The name meant decides: the same name beside the pointer is found, another button is refused.
-    function Send-Aim($name) { (Read-Text (Send "aim $([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($name))) @$under")) -replace "`t", ' ' }
+    function Send-Aim($name) { (Read-Text (Send "aim $([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($name))) @$under")) -replace "`t", ' ' -replace ' \d+ \d+$' }
     $null = Send "move $(100 + 8 + 160) $(100 + $title + 53)"
     Assert ((Send-Aim 'Drop') -eq 'ok Drop') 'aim ok'
     Assert ((Send-Aim 'Print') -eq 'refused Drop') 'aim refused'
@@ -87,8 +104,7 @@ try {
 
     # An app busy with a click does not answer until it is done.
     Assert ((Send "answers 500 @$under") -eq 'ok 1') 'answers'
-    $null = Send "move $(100 + 8 + 160) $(100 + $title + 101)"
-    $null = Send "mouse 2 0 @$under"; $null = Send 'mouse 4 0'
+    $null = Send "click 2 4 $(100 + 8 + 160) $(100 + $title + 101) @$under"
     Start-Sleep -Milliseconds 50
     Assert ((Send "answers 500 @$under") -eq 'ok 0') 'busy'
     Assert ((Send "answers 3000 @$under") -eq 'ok 1') 'done'
@@ -104,8 +120,7 @@ try {
     $refused = Send "text eA== @$under"
     Assert ($refused -match "^err Another app's window .*Over.* has the keyboard") $refused
     Assert ((Send "front @$under") -eq 'ok ') 'front again'
-    $null = Send "move $(100 + 8 + 60) $(100 + $title + 80)"
-    $null = Send "mouse 2 0 @$under"; $null = Send 'mouse 4 0'
+    $null = Send "click 2 4 $(100 + 8 + 60) $(100 + $title + 80) @$under"
     Start-Sleep -Milliseconds 200
     Assert ((Send "text eA== @$under") -eq 'ok ') 'text'
     Start-Sleep -Milliseconds 300

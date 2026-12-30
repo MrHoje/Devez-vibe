@@ -1441,6 +1441,13 @@ public static class DevezDesktop
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] static extern bool GetCursorInfo(ref CursorInfo info);
     [DllImport("user32.dll")] static extern bool GetIconInfo(IntPtr icon, out IconInfo info);
+    [DllImport("user32.dll")] static extern IntPtr LoadCursor(IntPtr module, IntPtr kind);
+    [DllImport("user32.dll")] static extern IntPtr CreateCursor(IntPtr module, int x, int y, int width, int height, byte[] keep, byte[] draw);
+    [DllImport("user32.dll")] static extern IntPtr CopyIcon(IntPtr icon);
+    [DllImport("user32.dll")] static extern bool DestroyCursor(IntPtr cursor);
+    [DllImport("user32.dll")] static extern bool SetSystemCursor(IntPtr cursor, uint kind);
+    [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint value, IntPtr data, uint flags);
+    [DllImport("user32.dll")] static extern bool GetWindowBand(IntPtr window, out uint band);
     [DllImport("user32.dll")] static extern bool DrawIconEx(IntPtr dc, int x, int y, IntPtr icon, int width, int height, uint step, IntPtr brush, uint flags);
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr bitmap);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(CursorPoint point);
@@ -1469,6 +1476,11 @@ public static class DevezDesktop
     [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
     [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
     [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr item);
+    [StructLayout(LayoutKind.Sequential)] struct HookedMouse { public CursorPoint point; public uint data, flags, time; public IntPtr extra; }
+    delegate IntPtr MouseHook(int code, IntPtr message, IntPtr info);
+    [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int kind, MouseHook hook, IntPtr module, uint thread);
+    [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr info);
     [StructLayout(LayoutKind.Sequential)] struct Edges { public int left, top, right, bottom; }
     delegate bool WindowVisitor(IntPtr window, IntPtr state);
     [DllImport("user32.dll")] static extern bool EnumWindows(WindowVisitor visitor, IntPtr state);
@@ -1512,22 +1524,39 @@ public static class DevezDesktop
         var output = new StreamWriter(Console.OpenStandardOutput());
         output.AutoFlush = true;
         string line;
-        while ((line = input.ReadLine()) != null)
+        try
         {
-            string reply;
-            var parts = line.Split(' ');
-            string last = parts[parts.Length - 1];
-            scope = last.StartsWith("@") ? uint.Parse(last.Substring(1)) : 0;
-            try { reply = "ok " + Run(parts); }
-            catch (Exception error) { reply = "err " + error.Message.Replace('\r', ' ').Replace('\n', ' '); }
-            output.WriteLine(reply);
+            while ((line = input.ReadLine()) != null)
+            {
+                string reply;
+                var parts = line.Split(' ');
+                string last = parts[parts.Length - 1];
+                scope = last.StartsWith("@") ? uint.Parse(last.Substring(1)) : 0;
+                try { reply = "ok " + Run(parts); }
+                catch (Exception error) { reply = "err " + error.Message.Replace('\r', ' ').Replace('\n', ' '); }
+                output.WriteLine(reply);
+            }
+        }
+        finally
+        {
+            serving = false;
+            RestoreCursor();
         }
     }
 
     static int Number(string[] args, int index) { return int.Parse(args[index]); }
 
+    // The point a command ends with, before any "@123", or else where the pointer is.
+    static bool Given(string[] args, int index, out CursorPoint place)
+    {
+        if (args.Length <= index + 1) { GetCursorPos(out place); return false; }
+        place = new CursorPoint { x = Number(args, index), y = Number(args, index + 1) };
+        return true;
+    }
+
     static string Run(string[] args)
     {
+        CursorPoint place;
         switch (args[0])
         {
             case "displays":
@@ -1548,19 +1577,31 @@ public static class DevezDesktop
                 ShowPointer();
                 return "";
             case "hide": HidePointer(); return "";
-            case "check": CheckPointer(); return "";
+            case "check": Given(args, 1, out place); CheckPointer(place); return "";
             case "apps": return Encoded(Apps());
             case "front": Front(); return "";
             case "bounds": return Bounds();
-            case "name": return Encoded(NameAt());
-            case "aim": return Encoded(Aim(System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(args[1]))));
+            case "name": Given(args, 1, out place); return Encoded(NameAt(place));
+            case "aim": Given(args, 2, out place); return Encoded(Aim(place, System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(args[1]))));
             case "answers": return Answers((uint)Number(args, 1)) ? "1" : "0";
             case "mouse":
             {
                 uint flags = (uint)Number(args, 1);
+                bool given = Given(args, 3, out place);
                 // Presses and wheel turns; a release always goes through, or the button stays down.
-                if ((flags & 0x182A) != 0) CheckPointer();
-                Send(Mouse(flags, Number(args, 2)));
+                if ((flags & 0x182A) != 0) CheckPointer(place);
+                if (given) SendAt(place, Mouse(flags, Number(args, 2)));
+                else Send(Mouse(flags, Number(args, 2)));
+                ShowPointer();
+                return "";
+            }
+            case "click":
+            {
+                bool given = Given(args, 3, out place);
+                CheckPointer(place);
+                Input press = Mouse((uint)Number(args, 1), 0), release = Mouse((uint)Number(args, 2), 0);
+                if (given) SendAt(place, press, release);
+                else Send(press, release);
                 ShowPointer();
                 return "";
             }
@@ -1582,10 +1623,8 @@ public static class DevezDesktop
     // Windows drops a click on a window a modal dialog has disabled, and any input
     // to a window of higher integrity (run as administrator), while SendInput still
     // reports success. Refused here, so the action fails instead of reading as done.
-    static void CheckPointer()
+    static void CheckPointer(CursorPoint point)
     {
-        CursorPoint point;
-        GetCursorPos(out point);
         IntPtr root = GetAncestor(WindowFromPoint(point), 2);
         if (scope != 0 && !Mine(root)) throw new InvalidOperationException("Another app's window" + Named(root) + " is there, so this input was not sent. Take a new screenshot.");
         if (root == IntPtr.Zero) return;
@@ -1665,10 +1704,8 @@ public static class DevezDesktop
     static string Encoded(string text) { return Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(text)); }
 
     // The name an app gives what is under the pointer, so a missed click shows in the result.
-    static string NameAt()
+    static string NameAt(CursorPoint point)
     {
-        CursorPoint point;
-        GetCursorPos(out point);
         string name = "";
         bool button;
         return Asked(point, 500, () => name = ElementAt(point, out button)) ? Short(name) : "";
@@ -1711,13 +1748,11 @@ public static class DevezDesktop
         return name;
     }
 
-    // Compares what is under the pointer with the name meant: "ok", "moved" to that name
-    // a few pixels away, or "refused" when another button is there instead. Only the
+    // Compares what is at a point with the name meant: "ok", "moved" to that name
+    // a few pixels away (and where), or "refused" when another button is there instead. Only the
     // surroundings are searched: asking a large table for every element can freeze its app.
-    static string Aim(string wanted)
+    static string Aim(CursorPoint point, string wanted)
     {
-        CursorPoint point;
-        GetCursorPos(out point);
         string state = "ok", name = "", plain = Plain(wanted);
         var found = point;
         bool done = Asked(point, 1000, () =>
@@ -1739,7 +1774,7 @@ public static class DevezDesktop
         // An app that does not say is clicked where Claude pointed.
         if (!done) return "ok\t";
         if (state == "moved") { SetCursorPos(found.x, found.y); Send(Mouse(1, 0)); }
-        return state + "\t" + Short(name);
+        return state + "\t" + Short(name) + (state == "moved" ? "\t" + found.x + " " + found.y : "");
     }
 
     // Without what a label shows and a name leaves out: spaces, access keys, an ellipsis.
@@ -1925,23 +1960,156 @@ public static class DevezDesktop
         catch (Exception) { pointerFailed = true; }
     }
 
+    // Answers once the Windows pointer is back.
     static void HidePointer()
     {
-        try { if (pointerThread != null) pointerThread.BeginInvoke((Action)(() => OnPointerThread(HideNow))); }
+        try { if (pointerThread == null || pointerThread.BeginInvoke((Action)(() => OnPointerThread(HideNow))).AsyncWaitHandle.WaitOne(1000)) return; }
         catch (Exception) { }
+        RestoreCursor();
     }
 
     static void HideNow()
     {
         pointerIdle.Stop();
-        pointerFollow.Stop();
         ShowWindow(pointerWindow.Handle, 0);
+        // Until the Windows pointer is back the timer goes on, and tries again.
+        if (RestoreCursor()) pointerFollow.Stop();
     }
 
     static void OnPointerThread(Action work)
     {
         try { work(); }
-        catch (Exception) { pointerFailed = true; }
+        catch (Exception) { pointerFailed = true; RestoreCursor(); }
+    }
+
+    // Windows keeps a replaced system cursor after the program that replaced it is gone, so
+    // the pointer is hidden only while a guard waits: a dvz process outside this one's job
+    // that reloads the user's cursors when this process ends, however it ends (cursor_recovery.rs).
+    static readonly uint[] cursorKinds = { 32512, 32513, 32514, 32515, 32516, 32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650, 32651 };
+    static readonly object cursorLock = new object();
+    // The user's own cursors by handle, for screenshots taken while they are hidden.
+    static readonly System.Collections.Generic.Dictionary<IntPtr, IntPtr> cursorShapes = new System.Collections.Generic.Dictionary<IntPtr, IntPtr>();
+    static volatile System.Threading.Mutex cursorGuard;
+    static System.Threading.EventWaitHandle cursorNotice;
+    static bool cursorHidden;
+    static volatile bool serving = true;
+
+    // Hidden only while the agent's pointer shows in its place, checked at every move and input.
+    static void SyncCursor(bool again)
+    {
+        CursorPoint point;
+        // Unreadable while a secure desktop (UAC, lock screen) is up, which has no other pointer.
+        if (pointerFailed || !IsWindowVisible(pointerWindow.Handle) || !GetCursorPos(out point) || !PointerOnTop(point) || !GuardWaits()) RestoreCursor();
+        else if (again || !cursorHidden) HideCursor();
+    }
+
+    static void HideCursor()
+    {
+        lock (cursorLock)
+        {
+            if (!serving) return;
+            if (!cursorHidden)
+            {
+                foreach (var shape in cursorShapes.Values) DestroyCursor(shape);
+                cursorShapes.Clear();
+                foreach (uint kind in cursorKinds)
+                {
+                    IntPtr shared = LoadCursor(IntPtr.Zero, new IntPtr(kind));
+                    if (shared != IntPtr.Zero) cursorShapes[shared] = CopyIcon(shared);
+                }
+            }
+            cursorHidden = true;
+            cursorNotice.Set();
+            // Every pixel kept and none drawn.
+            byte[] keep = new byte[128], draw = new byte[128];
+            for (int index = 0; index < keep.Length; index++) keep[index] = 255;
+            bool hidden = true;
+            // Windows takes over the cursor it is given, so each kind gets its own.
+            foreach (uint kind in cursorKinds) hidden &= SetSystemCursor(CreateCursor(IntPtr.Zero, 0, 0, 32, 32, keep, draw), kind);
+            if (hidden) return;
+            cursorGuard = null;
+            RestoreCursor();
+        }
+    }
+
+    // Reloads the cursors the user has set. The guard is told only after it worked.
+    static bool RestoreCursor()
+    {
+        lock (cursorLock)
+        {
+            if (cursorHidden && SystemParametersInfo(0x57, 0, IntPtr.Zero, 0))
+            {
+                cursorHidden = false;
+                cursorNotice.Reset();
+            }
+            return !cursorHidden;
+        }
+    }
+
+    static bool GuardWaits()
+    {
+        var guarding = cursorGuard;
+        if (guarding == null) return false;
+        // The guard holds it for as long as it runs.
+        try { if (!guarding.WaitOne(0)) return true; }
+        catch (System.Threading.AbandonedMutexException) { }
+        cursorGuard = null;
+        return false;
+    }
+
+    // Start and notifications draw above every ordinary window, the agent's pointer included.
+    // Over an ordinary one that came up later, such as a menu, the agent's pointer is raised.
+    static bool PointerOnTop(CursorPoint point)
+    {
+        IntPtr under = GetAncestor(WindowFromPoint(point), 2);
+        uint band;
+        if (under == IntPtr.Zero) return true;
+        if (GetWindowBand(under, out band) && band > 1) return false;
+        IntPtr above = pointerWindow.Handle;
+        for (int count = 0; count < 200 && (above = GetWindow(above, 3)) != IntPtr.Zero; count++)
+            if (above == under) { RaisePointer(); break; }
+        return true;
+    }
+
+    static void RaisePointer() { SetWindowPos(pointerWindow.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x40); }
+
+    // Explorer starts the guard, since everything started from here is in the job that ends with dvz.
+    static void StartCursorGuard()
+    {
+        string program = Environment.GetEnvironmentVariable("DEVEZ_CURSOR_GUARD");
+        // Gone once an update has removed this version's folder; Explorer would tell the user in an error window.
+        if (!File.Exists(program)) return;
+        var thread = new System.Threading.Thread(() =>
+        {
+            try
+            {
+                int own = System.Diagnostics.Process.GetCurrentProcess().Id;
+                var byName = System.Reflection.BindingFlags.InvokeMethod | System.Reflection.BindingFlags.GetProperty;
+                object item = Activator.CreateInstance(System.Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39")));
+                var written = new System.Reflection.ParameterModifier(5);
+                written[3] = true;
+                // The desktop's own window, by way of the list of Explorer windows.
+                item = item.GetType().InvokeMember("FindWindowSW", byName, null, item, new object[] { 0, null, 8, 0, 1 }, new[] { written }, null, null);
+                foreach (string name in new[] { "Document", "Application" }) item = item.GetType().InvokeMember(name, byName, null, item, null);
+                item.GetType().InvokeMember("ShellExecute", byName, null, item, new object[] { program, "cursor-guard " + own, "", "open", 0 });
+                for (int wait = 0; wait < 500; wait++)
+                {
+                    System.Threading.Mutex held;
+                    if (System.Threading.Mutex.TryOpenExisting("Local\\DevezCursorGuard-" + own, System.Security.AccessControl.MutexRights.Synchronize, out held))
+                    {
+                        cursorNotice = System.Threading.EventWaitHandle.OpenExisting("Local\\DevezCursorHidden-" + own);
+                        cursorGuard = held;
+                        return;
+                    }
+                    System.Threading.Thread.Sleep(20);
+                }
+            }
+            // Without a guard the Windows pointer stays visible.
+            catch (Exception) { }
+        });
+        thread.IsBackground = true;
+        thread.SetApartmentState(System.Threading.ApartmentState.STA);
+        thread.Start();
     }
 
     static void StartPointer()
@@ -1986,12 +2154,15 @@ public static class DevezDesktop
         thread.SetApartmentState(System.Threading.ApartmentState.STA);
         thread.Start();
         ready.WaitOne();
+        if (!pointerFailed) StartCursorGuard();
     }
 
     // Moves only the window: its picture stays, so this is cheap enough for every tick.
     static void FollowPointer()
     {
         CursorPoint point;
+        if (!IsWindowVisible(pointerWindow.Handle)) { HideNow(); return; }
+        SyncCursor(false);
         // Unreadable while a secure desktop (UAC, lock screen) is up; the next tick tries again.
         if (!GetCursorPos(out point) || (point.x == pointerAt.x && point.y == pointerAt.y)) return;
         pointerAt = point;
@@ -2021,12 +2192,13 @@ public static class DevezDesktop
             ReleaseDC(IntPtr.Zero, screen);
         }
         // Shown without activation, and raised over windows that went topmost since.
-        SetWindowPos(pointerWindow.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x40);
+        RaisePointer();
+        // Again, as another program may have brought the Windows pointer back meanwhile.
+        SyncCursor(true);
     }
 
     // The cursor eghisCUA shows (the shape of the Codex app's), in orange: half again as
-    // large as its 24-unit drawing, on a soft glow. The real pointer stays on top of it:
-    // hiding that one would leave the user without a pointer if this process were killed.
+    // large as its 24-unit drawing, on a soft glow.
     static Bitmap PointerImage(float scale, out int tip)
     {
         const float glow = 14;
@@ -2062,8 +2234,55 @@ public static class DevezDesktop
     static Input Mouse(uint flags, int data)
     {
         var input = new Input { type = 0 };
-        input.u.mouse = new MouseInput { flags = flags, data = unchecked((uint)data) };
+        input.u.mouse = new MouseInput { flags = flags, data = unchecked((uint)data), extra = Own };
         return input;
+    }
+
+    // Presses at a point although the user's own mouse is moving. One SendInput is not enough:
+    // a moving mouse still got between the move and the press (5 of 30 clicks, 2026-12-30). So
+    // for these few milliseconds a hook drops moves that are not this helper's. Buttons pass,
+    // or one the user lets go meanwhile would stay down.
+    static void SendAt(CursorPoint place, params Input[] inputs)
+    {
+        // The point as a share of all displays together, at the pixel's center.
+        var all = System.Windows.Forms.SystemInformation.VirtualScreen;
+        var move = Mouse(0x1 | 0x4000 | 0x8000, 0);
+        move.u.mouse.dx = (int)(((long)(place.x - all.X) * 65536 + 32768) / all.Width);
+        move.u.mouse.dy = (int)(((long)(place.y - all.Y) * 65536 + 32768) / all.Height);
+        var batch = new Input[inputs.Length + 1];
+        batch[0] = move;
+        inputs.CopyTo(batch, 1);
+        if (guard == null) guard = StartGuard();
+        // Without the hook the click still goes out, as good as before.
+        guard.Invoke((Action)(() => guardHook = SetWindowsHookEx(14, holdMoves, System.Diagnostics.Process.GetCurrentProcess().MainModule.BaseAddress, 0)));
+        try { Send(batch); }
+        finally { guard.Invoke((Action)(() => UnhookWindowsHookEx(guardHook))); }
+    }
+
+    static readonly IntPtr Own = new IntPtr(0x44565A);
+    static System.Windows.Forms.Control guard;
+    static IntPtr guardHook;
+    static readonly MouseHook holdMoves = (code, message, info) =>
+        code >= 0 && message.ToInt32() == 0x200 && ((HookedMouse)Marshal.PtrToStructure(info, typeof(HookedMouse))).extra != Own
+            ? new IntPtr(1) : CallNextHookEx(IntPtr.Zero, code, message, info);
+
+    // The hook is called on the thread that set it, which has to be handling messages.
+    static System.Windows.Forms.Control StartGuard()
+    {
+        System.Windows.Forms.Control control = null;
+        var ready = new System.Threading.ManualResetEvent(false);
+        var thread = new System.Threading.Thread(() =>
+        {
+            control = new System.Windows.Forms.Control();
+            IntPtr parked = control.Handle;
+            ready.Set();
+            System.Windows.Forms.Application.Run();
+        });
+        thread.IsBackground = true;
+        thread.SetApartmentState(System.Threading.ApartmentState.STA);
+        thread.Start();
+        ready.WaitOne();
+        return control;
     }
 
     static Input Key(ushort vk, char unicode, uint flags)
@@ -2128,11 +2347,13 @@ public static class DevezDesktop
         var info = new CursorInfo { size = Marshal.SizeOf(typeof(CursorInfo)) };
         if (!GetCursorInfo(ref info) || (info.flags & 1) == 0 || info.cursor == IntPtr.Zero) return;
         IconInfo icon;
-        if (!GetIconInfo(info.cursor, out icon)) return;
+        IntPtr cursor;
+        lock (cursorLock) if (!cursorHidden || !cursorShapes.TryGetValue(info.cursor, out cursor)) cursor = info.cursor;
+        if (!GetIconInfo(cursor, out icon)) return;
         if (icon.mask != IntPtr.Zero) DeleteObject(icon.mask);
         if (icon.color != IntPtr.Zero) DeleteObject(icon.color);
         IntPtr dc = graphics.GetHdc();
-        try { DrawIconEx(dc, info.point.x - icon.hotX - left, info.point.y - icon.hotY - top, info.cursor, 0, 0, 0, IntPtr.Zero, 3); }
+        try { DrawIconEx(dc, info.point.x - icon.hotX - left, info.point.y - icon.hotY - top, cursor, 0, 0, 0, IntPtr.Zero, 3); }
         finally { graphics.ReleaseHdc(dc); }
     }
 
@@ -2180,7 +2401,7 @@ public static class DevezDesktop
 const DESKTOP_HELPER = String.raw`$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try {
-Add-Type -ReferencedAssemblies System.Drawing, System.Windows.Forms -TypeDefinition $env:DEVEZ_DESKTOP_SOURCE
+Add-Type -ReferencedAssemblies System.Drawing, System.Windows.Forms -TypeDefinition ($env:DEVEZ_DESKTOP_SOURCE + $env:DEVEZ_DESKTOP_SOURCE_2)
 [DevezDesktop]::Serve()
 } catch {
 $output = [IO.StreamWriter]::new([Console]::OpenStandardOutput())
@@ -2192,21 +2413,22 @@ let desktopHelper = null;
 let desktopInputs = 0;
 
 function desktop(command) {
-  if (/^(?:move|mouse|key|text) /.test(command)) desktopInputs += 1;
+  if (/^(?:move|mouse|click|key|text) /.test(command)) desktopInputs += 1;
   desktopHelper ??= startDesktopHelper();
   return desktopHelper(command);
 }
 
-// Without comments and indentation, to stay under the 32,767 characters one variable holds.
+// Without comments and indentation, in two parts: one variable holds 32,767 characters.
 function desktopSource(source = DESKTOP_SOURCE) {
-  return source.replace(/^ *(?:\/\/.*)?\n/gm, "").replace(/^ +/gm, "");
+  const code = source.replace(/^ *(?:\/\/.*)?\n/gm, "").replace(/^ +/gm, "");
+  return { DEVEZ_DESKTOP_SOURCE: code.slice(0, 30_000), DEVEZ_DESKTOP_SOURCE_2: code.slice(30_000) };
 }
 
 function startDesktopHelper() {
   const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const child = spawn(powershell, [
     "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(DESKTOP_HELPER, "utf16le").toString("base64"),
-  ], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, DEVEZ_DESKTOP_SOURCE: desktopSource() } });
+  ], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...desktopSource() } });
   const waiting = [];
   let stderr = "";
   const send = (command) => new Promise((resolve, reject) => {
@@ -2580,19 +2802,26 @@ async function performComputerAction(session, input, signal) {
     }
     if (app) await send("front");
   }
-  const moveTo = (point) => desktop(`move ${toScreen(point, area, pointBox()).join(" ")}`);
+  // The place goes with every command of the action: the user's own mouse may move the pointer meanwhile.
+  const moveTo = async (point) => {
+    const at = ` ${point.join(" ")}`;
+    await desktop(`move${at}`);
+    return at;
+  };
+  const onScreen = (point) => toScreen(point, area, pointBox());
   // Checks the name before the press, so a miss is not a click on the wrong button.
-  const aimed = async () => {
-    const reply = await send(`aim ${Buffer.from(input.name, "utf8").toString("base64")}`);
-    const [state, name] = Buffer.from(reply, "base64").toString("utf8").split("\t");
+  const aimed = async (at) => {
+    const reply = await send(`aim ${Buffer.from(input.name, "utf8").toString("base64")}${at}`);
+    const [state, name, found] = Buffer.from(reply, "base64").toString("utf8").split("\t");
     if (state === "refused") {
       throw new Error(`"${name}" is there, not "${input.name}", so nothing was clicked. Look again; if the place is right, click without name.`);
     }
     if (state === "moved") await sleep(COMPUTER_HOVER, signal);
-    return name ? ` Element there: "${name}"${state === "moved" ? ", found next to the coordinate" : ""}.` : "";
+    const there = name ? ` Element there: "${name}"${state === "moved" ? ", found next to the coordinate" : ""}.` : "";
+    return [there, state === "moved" ? ` ${found}` : at];
   };
-  const nameThere = async () => {
-    const name = Buffer.from(await desktop("name"), "base64").toString("utf8");
+  const nameThere = async (at) => {
+    const name = Buffer.from(await desktop(`name${at}`), "base64").toString("utf8");
     return name ? ` Element there: "${name}".` : "";
   };
   if (action === "screenshot" || action === "zoom") {
@@ -2628,8 +2857,8 @@ async function performComputerAction(session, input, signal) {
     return computerResult(`X=${x},Y=${y}${where}`);
   }
   if (action === "mouse_move") {
-    await moveTo(requiredInput(input, "coordinate"));
-    return computerResult(`Moved.${await nameThere()}`);
+    const at = await moveTo(onScreen(requiredInput(input, "coordinate")));
+    return computerResult(`Moved.${await nameThere(at)}`);
   }
   if (action === "left_mouse_down" || action === "left_mouse_up") {
     const down = action === "left_mouse_down";
@@ -2656,7 +2885,7 @@ async function performComputerAction(session, input, signal) {
   const modifiers = keyCodes(input.text);
   // Modifiers go down first, so the target under the pointer is checked before
   // them: a lone Alt or Win press around a refused click would open a menu.
-  const checkTarget = () => (modifiers.length ? send("check") : undefined);
+  const checkTarget = (at) => (modifiers.length ? send(`check${at}`) : undefined);
   const holding = (work) => holdKeys(modifiers, modifiers.length ? async () => {
     await sleep(COMPUTER_MODIFIER_HOLD);
     await work();
@@ -2665,25 +2894,22 @@ async function performComputerAction(session, input, signal) {
   if (action === "scroll") {
     const [flag, delta] = MOUSE_WHEELS[requiredInput(input, "scroll_direction")];
     const amount = requiredInput(input, "scroll_amount");
-    if (input.coordinate) await moveTo(input.coordinate);
-    await checkTarget();
-    await holding(() => repeatPresses(amount, "wheel clicks", () => send(`mouse ${flag} ${delta}`)));
+    const at = input.coordinate ? await moveTo(onScreen(input.coordinate)) : "";
+    await checkTarget(at);
+    await holding(() => repeatPresses(amount, "wheel clicks", () => send(`mouse ${flag} ${delta}${at}`)));
     return computerResult("Scrolled.");
   }
   if (action === "left_click_drag") {
-    const from = toScreen(requiredInput(input, "start_coordinate"), area, pointBox());
-    const to = toScreen(requiredInput(input, "coordinate"), area, pointBox());
-    if (app) {
-      // Dropping into another app is refused before anything is picked up.
-      await desktop(`move ${to.join(" ")}`);
-      await send("check");
-    }
-    await desktop(`move ${from.join(" ")}`);
+    const from = onScreen(requiredInput(input, "start_coordinate"));
+    const to = onScreen(requiredInput(input, "coordinate"));
+    // Dropping into another app is refused before anything is picked up.
+    if (app) await send(`check${await moveTo(to)}`);
+    const at = await moveTo(from);
     await sleep(COMPUTER_HOVER, signal);
-    await checkTarget();
-    const dragged = await nameThere();
+    await checkTarget(at);
+    const dragged = await nameThere(at);
     await holding(async () => {
-      await send(`mouse ${MOUSE_BUTTONS.left[0]} 0`);
+      await send(`mouse ${MOUSE_BUTTONS.left[0]} 0${at}`);
       try {
         // Apps start a drag only once the pointer moves while pressed.
         for (let step = 1; step <= 10; step += 1) {
@@ -2691,23 +2917,23 @@ async function performComputerAction(session, input, signal) {
           await desktop(`move ${Math.round(from[0] + (to[0] - from[0]) * step / 10)} ${Math.round(from[1] + (to[1] - from[1]) * step / 10)}`);
         }
       } finally {
-        await desktop(`mouse ${MOUSE_BUTTONS.left[1]} 0`);
+        await desktop(`mouse ${MOUSE_BUTTONS.left[1]} 0 ${to.join(" ")}`);
       }
     });
     return computerResult(`Dragged.${dragged}`);
   }
   const [button, count] = COMPUTER_CLICKS[action];
+  let at = "";
   if (input.coordinate) {
-    await moveTo(input.coordinate);
+    at = await moveTo(onScreen(input.coordinate));
     await sleep(COMPUTER_HOVER, signal);
   }
-  await checkTarget();
+  await checkTarget(at);
   // Read before the press, which may close what was there.
-  const clicked = input.name ? await aimed() : await nameThere();
-  await holding(() => repeatPresses(count, "clicks", async () => {
-    await send(`mouse ${MOUSE_BUTTONS[button][0]} 0`);
-    await desktop(`mouse ${MOUSE_BUTTONS[button][1]} 0`);
-  }));
+  let clicked;
+  if (input.name) [clicked, at] = await aimed(at);
+  else clicked = await nameThere(at);
+  await holding(() => repeatPresses(count, "clicks", () => send(`click ${MOUSE_BUTTONS[button].join(" ")}${at}`)));
   return computerResult(`Clicked.${clicked}`);
 }
 
@@ -2767,7 +2993,7 @@ function computerServer(currentId, run = runComputerActions) {
 // not run (OpenCode). No turn is visible from there, so each call cleans up after itself.
 const COMPUTER_ALONE = "computer-mcp";
 const COMPUTER_BUTTON_RELEASED = "The left button was released when this call ended. To hold it across actions, put left_mouse_down, the moves and left_mouse_up in one batch.";
-const computerAlone = { queue: Promise.resolve(), waiting: 0, stops: new Set() };
+const computerAlone = { queue: Promise.resolve(), waiting: 0, stops: new Set(), idle: null };
 
 function runComputerAlone(sessionId, actions, extra) {
   const session = lookupSession(sessionId);
@@ -2776,6 +3002,7 @@ function runComputerAlone(sessionId, actions, extra) {
   extra?.signal?.addEventListener("abort", () => stop.abort(), { once: true });
   computerAlone.stops.add(stop);
   computerAlone.waiting += 1;
+  clearTimeout(computerAlone.idle);
   // One at a time: calls sent together would mix their clicks and keys.
   const call = computerAlone.queue.then(async () => {
     try {
@@ -2790,7 +3017,12 @@ function runComputerAlone(sessionId, actions, extra) {
       computerAlone.stops.delete(stop);
       computerAlone.waiting -= 1;
       // Calls queued behind a failure were planned with it and are skipped; the next ones start fresh.
-      if (!computerAlone.waiting) session.computerHalted = false;
+      if (!computerAlone.waiting) {
+        session.computerHalted = false;
+        // Nor is the turn's end, so the user's own pointer comes back after a while without a call.
+        computerAlone.idle = setTimeout(() => desktopHelper?.("hide").catch(() => {}), 20_000);
+        computerAlone.idle.unref();
+      }
     }
   });
   computerAlone.queue = call.catch(() => {});
@@ -7365,7 +7597,7 @@ async function runComputerSelfTest() {
   }
   // Windows refuses a command line or an environment variable past 32,767
   // characters, and the helper would never start.
-  if (Buffer.from(DESKTOP_HELPER, "utf16le").toString("base64").length > 30_000 || desktopSource().length > 30_000) {
+  if (Buffer.from(DESKTOP_HELPER, "utf16le").toString("base64").length > 30_000 || desktopSource().DEVEZ_DESKTOP_SOURCE_2.length > 32_000) {
     throw new Error("Claude computer helper self-test failed: the PowerShell command is too long");
   }
   const still = Buffer.alloc(5184, 100);
@@ -7418,7 +7650,7 @@ async function runComputerSelfTest() {
     const named = await run({ action: "left_click", coordinate: [640, 360], text: "shift" });
     delete replies.name;
     if (named.content[0].text !== 'Clicked. Element there: "저장".'
-      || commands.join("|") !== "displays|move 2880 548|check|name|key 16 0|mouse 2 0|mouse 4 0|key 16 2" || !session.computerPointerShown) {
+      || commands.join("|") !== "displays|move 2880 548|check 2880 548|name 2880 548|key 16 0|click 2 4 2880 548|key 16 2" || !session.computerPointerShown) {
       throw new Error(`click ${JSON.stringify(commands)}`);
     }
     const cursor = await run({ action: "cursor_position" });
@@ -7450,7 +7682,7 @@ async function runComputerSelfTest() {
     const texts = done.content.filter((item) => item.type === "text").map((item) => item.text);
     if (done.isError || texts[0] !== "1. left_click: Clicked." || texts[1] !== "2. type: Typed."
       || !texts[2]?.startsWith("3. screenshot: Screenshot of display 2") || done.content[3]?.data !== "AAAA"
-      || commands.join("|") !== "displays|move 1935 23|name|mouse 2 0|mouse 4 0|displays|text aGk=|displays"
+      || commands.join("|") !== "displays|move 1935 23|name 1935 23|click 2 4 1935 23|displays|text aGk=|displays"
         + "|frame 1920 8 1920 1080|frame 1920 8 1920 1080|frame 1920 8 1920 1080|shot 1920 8 1920 1080 1280 720") {
       throw new Error(`batch ${JSON.stringify({ texts, commands })}`);
     }
@@ -7489,12 +7721,12 @@ async function runComputerSelfTest() {
     // A press refused after earlier ones went through says so.
     session.computerHalted = false;
     let presses = 0;
-    replies.mouse = (command) => {
-      if (command === "mouse 2 0" && ++presses === 2) throw new Error("A dialog has disabled the window there, so this input was not sent.");
+    replies.click = () => {
+      if (++presses === 2) throw new Error("A dialog has disabled the window there, so this input was not sent.");
       return "";
     };
     const partial = await run({ action: "double_click" });
-    delete replies.mouse;
+    delete replies.click;
     if (!partial.content[0].text.startsWith("1 of 2 clicks went through, then: A dialog")) {
       throw new Error(`partial ${JSON.stringify(partial)}`);
     }
@@ -7506,7 +7738,7 @@ async function runComputerSelfTest() {
     await run({ action: "screenshot", display: 1 });
     await run({ action: "left_click", coordinate: [960, 540] });
     if (!stale.content[0].text.includes("Take a new screenshot")
-      || commands.join("|") !== "displays|displays|shot 0 0 1920 1080 1920 1080|displays|move 960 540|name|mouse 2 0|mouse 4 0") {
+      || commands.join("|") !== "displays|displays|shot 0 0 1920 1080 1920 1080|displays|move 960 540|name 960 540|click 2 4 960 540") {
       throw new Error(`high resolution ${JSON.stringify({ stale, commands })}`);
     }
     // An older model anywhere in the turn (a subagent's) brings every agent back
@@ -7518,7 +7750,7 @@ async function runComputerSelfTest() {
     await run({ action: "screenshot" });
     await run({ action: "left_click", coordinate: [640, 360] });
     session.computerStandardModel = false;
-    if (!shrunk.isError || commands.join("|") !== "displays|displays|shot 0 0 1920 1080 1280 720|displays|move 960 540|name|mouse 2 0|mouse 4 0") {
+    if (!shrunk.isError || commands.join("|") !== "displays|displays|shot 0 0 1920 1080 1280 720|displays|move 960 540|name 960 540|click 2 4 960 540") {
       throw new Error(`older model size ${JSON.stringify({ shrunk, commands })}`);
     }
     // A screenshot inside a batch is not one Claude has seen yet, so a click after
@@ -7551,10 +7783,10 @@ async function runComputerSelfTest() {
     await batch([{ action: "left_click", coordinate: [10, 20] }, { action: "key", text: "ctrl+s" }]);
     await run({ action: "left_click_drag", start_coordinate: [0, 0], coordinate: [10, 10] });
     const drag = commands.splice(0).join("|");
-    if (!drag.startsWith("displays|front @42|move 110 220|name|mouse 2 0 @42|mouse 4 0"
+    if (!drag.startsWith("displays|front @42|move 110 220|name 110 220|click 2 4 110 220 @42"
         + "|displays|front @42|key 17 0 @42|key 83 0 @42|key 83 2|key 17 2"
-        + "|displays|front @42|move 110 210|check @42|move 100 200|name|mouse 2 0 @42|move 101 201|")
-      || !drag.endsWith("|move 110 210|mouse 4 0")) {
+        + "|displays|front @42|move 110 210|check 110 210 @42|move 100 200|name 100 200|mouse 2 0 100 200 @42|move 101 201|")
+      || !drag.endsWith("|move 110 210|mouse 4 0 110 210")) {
       throw new Error(`app input ${drag}`);
     }
     session.computerInputAt = undefined;
@@ -7569,19 +7801,19 @@ async function runComputerSelfTest() {
     }
     // The name meant is compared before the press: a miss right beside it is corrected,
     // another button there is not clicked.
-    const told = (state, name) => Buffer.from(`${state}\t${name}`).toString("base64");
+    const told = (...parts) => Buffer.from(parts.join("\t")).toString("base64");
     session.computerInputAt = undefined;
     await run({ action: "screenshot", display: 1 });
     commands.length = 0;
-    replies.aim = told("moved", "저장");
+    replies.aim = told("moved", "저장", "10 0");
     const corrected = await run({ action: "left_click", coordinate: [10, 10], name: "저장" });
     replies.aim = told("refused", "삭제");
     const refused = await run({ action: "left_click", coordinate: [10, 10], name: "저장" });
     session.computerHalted = false;
-    const aim = `aim ${Buffer.from("저장").toString("base64")}`;
+    const aim = `aim ${Buffer.from("저장").toString("base64")} 10 10`;
     if (corrected.content[0].text !== 'Clicked. Element there: "저장", found next to the coordinate.'
       || !refused.isError || !refused.content[0].text.startsWith('"삭제" is there, not "저장", so nothing was clicked.')
-      || commands.join("|") !== `displays|move 10 10|${aim}|mouse 2 0|mouse 4 0|displays|move 10 10|${aim}`) {
+      || commands.join("|") !== `displays|move 10 10|${aim}|click 2 4 10 0|displays|move 10 10|${aim}`) {
       throw new Error(`name ${JSON.stringify({ corrected, refused, commands })}`);
     }
     // A screen still as it was may not have reacted yet, so it gets longer than one that

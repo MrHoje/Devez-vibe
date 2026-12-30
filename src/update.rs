@@ -23,12 +23,14 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "devez-computer 성능을 개선했습니다.",
+    "devez-computer가 조작하는 동안 마우스를 움직이면 엉뚱한 곳이 눌릴 수 있던 문제를 고쳤습니다.",
+    "devez-computer가 조작하는 동안 Windows 기본 커서를 숨기고, 끝나면 되돌립니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Improved devez-computer performance.",
+    "Fixed clicks that could land in the wrong place when you moved the mouse while devez-computer was working.",
+    "The Windows pointer is now hidden while devez-computer works and comes back when it is done.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

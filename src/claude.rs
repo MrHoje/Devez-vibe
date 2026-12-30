@@ -35,6 +35,8 @@ pub fn set_served_api_key(key: Option<String>) {
 /// 멈춘 것으로 보고 사용자에게 알린다. 한도 대기는 턴 알림으로 오가므로
 /// 이 대기에 걸리지 않는다.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+#[cfg(windows)]
+const CURSOR_GUARD: &str = "DEVEZ_CURSOR_GUARD";
 
 #[derive(Clone)]
 pub struct ClaudeClient {
@@ -179,6 +181,11 @@ impl ClaudeClient {
         // The bridge registers Devez Vibe's shared Chrome window (chrome.rs) with this command.
         if let Some(chrome) = crate::chrome::mcp_server() {
             command.env("DEVEZ_CHROME_MCP", chrome.to_string());
+        }
+        // Without it the computer tool leaves the Windows pointer visible (cursor_recovery.rs).
+        #[cfg(windows)]
+        if let Some(guard) = crate::cursor_recovery::guard_program() {
+            command.env(CURSOR_GUARD, guard);
         }
         crate::child_process::isolate_backend(&mut command);
         let mut child = command.spawn().with_context(|| {
@@ -350,12 +357,18 @@ impl ClaudeServer {
     /// The bridge's computer tool as a stdio MCP server, for a provider the bridge
     /// does not run. Windows only, as in the bridge.
     pub fn computer_mcp(&self) -> Option<Value> {
-        cfg!(windows).then(|| json!({
+        #[cfg(windows)]
+        return Some(json!({
             "name": "devez-computer",
             "command": self.client.node_path,
             "args": [self.client.bridge_path, "--computer-mcp"],
-            "env": []
-        }))
+            "env": crate::cursor_recovery::guard_program()
+                .map(|guard| json!({ "name": CURSOR_GUARD, "value": guard }))
+                .into_iter()
+                .collect::<Vec<_>>()
+        }));
+        #[cfg(not(windows))]
+        None
     }
 
     pub async fn request(&self, method: &str, mut params: Value) -> Result<Value> {
@@ -646,7 +659,11 @@ mod tests {
         let bridge = std::fs::read_to_string(computer["args"][0].as_str().unwrap()).unwrap();
         assert_eq!(computer["args"][1], "--computer-mcp");
         assert!(bridge.contains(r#"process.argv.includes("--computer-mcp")"#));
-        assert_eq!(computer["env"], json!([]));
+        assert_eq!(computer["env"][0]["name"], CURSOR_GUARD);
+        assert!(bridge.contains(CURSOR_GUARD));
+        // Not dvz.exe, or ending every dvz.exe at once would end the guard too.
+        let guard = Path::new(computer["env"][0]["value"].as_str().unwrap());
+        assert!(guard.is_file() && guard.ends_with("devez-cursor-guard.exe"), "{guard:?}");
     }
 
     #[test]

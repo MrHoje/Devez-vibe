@@ -167,6 +167,10 @@ enum Command {
     #[cfg(windows)]
     #[command(name = "chrome-cleanup", hide = true)]
     ChromeCleanup { browser: String },
+    /// Bring the Windows pointer back when the computer helper with this process id ends.
+    #[cfg(windows)]
+    #[command(name = "cursor-guard", hide = true)]
+    CursorGuard { helper: u32 },
 }
 
 fn main() -> Result<()> {
@@ -203,6 +207,8 @@ async fn run_cli() -> Result<()> {
             Command::ChromeMcp { launcher } => std::process::exit(chrome::run_mcp(launcher.as_deref())),
             #[cfg(windows)]
             Command::ChromeCleanup { browser } => return Ok(chrome::finish_after_confirmation(browser)),
+            #[cfg(windows)]
+            Command::CursorGuard { helper } => return Ok(cursor_recovery::guard(*helper)),
         }
     }
     let selected_theme = theme::load(cli.theme.as_deref())?;
@@ -219,6 +225,8 @@ async fn run_cli() -> Result<()> {
     }
     theme::set_skin(state::read_vibe_setting(theme::SKIN_KEY).and_then(|value| theme::Skin::parse(&value)));
     let cwd = resolve_cwd(cli.cwd.as_deref())?;
+    #[cfg(windows)]
+    std::thread::spawn(cursor_recovery::restore_abandoned);
     // Backends register Chrome MCP servers that ask this process to start Chrome.
     if let Err(error) = chrome::serve_launcher() {
         eprintln!("{}", tr(

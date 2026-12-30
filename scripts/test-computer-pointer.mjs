@@ -50,9 +50,10 @@ function helperSource(idleMs) {
 }
 
 function startHelper(idleMs) {
+  const source = helperSource(idleMs);
   const child = spawn("powershell.exe", [
     "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(raw("DESKTOP_HELPER"), "utf16le").toString("base64"),
-  ], { windowsHide: true, stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, DEVEZ_DESKTOP_SOURCE: helperSource(idleMs) } });
+  ], { windowsHide: true, stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, DEVEZ_CURSOR_GUARD: "", DEVEZ_DESKTOP_SOURCE: source.slice(0, 30_000), DEVEZ_DESKTOP_SOURCE_2: source.slice(30_000) } });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   const send = async (command) => {
     child.stdin.write(`${command}\n`);
