@@ -6994,10 +6994,12 @@ const RESPONSE_BULLET_PREFIX: &str = "• ";
 const QUOTE_PREFIX: &str = "  │ ";
 /// 답변이 인용으로 시작하면 응답 점 바로 뒤에 두는 막대.
 const QUOTE_BAR: &str = "│ ";
-/// 코드 블록의 왼쪽 세로선. 응답 점과 폭이 같아 코드의 위치가 본문과 맞는다.
-const CODE_RAIL_PREFIX: &str = "▎ ";
-/// 코드 블록의 가장 긴 줄 오른쪽에 두는 여백.
-const CODE_BLOCK_RIGHT_GAP: usize = 3;
+/// 코드 블록 상자의 왼쪽 세로선. 응답 점과 폭이 같아 코드의 위치가 본문과 맞는다.
+const CODE_RAIL_PREFIX: &str = "│ ";
+/// 코드 블록의 가장 긴 줄 오른쪽에 두는 여백과 세로선의 폭.
+const CODE_BLOCK_RIGHT_GAP: usize = 4;
+/// 접힌 코드 줄에도 남기는 오른쪽 여백 한 칸과 세로선의 폭.
+const CODE_BLOCK_RIGHT_EDGE: u16 = 2;
 /// 답변 끝의 결론 줄 앞에 붙는 막대.
 const CONCLUSION_PREFIX: &str = "  ▌ ";
 /// 결론 줄은 Builder만 쓰므로 막대와 제목도 Builder 색이다.
@@ -8408,9 +8410,11 @@ fn selectable_content_columns(line: &PaintLine) -> Option<Range<usize>> {
         let start = UnicodeWidthStr::width(line.prefix.as_str());
         return Some(start..content.end.max(start));
     }
-    if line.prefix == CODE_RAIL_PREFIX {
+    if is_code_box_row(line) {
         let start = UnicodeWidthStr::width(CODE_RAIL_PREFIX);
-        return Some(start..content.end.max(start));
+        // 위아래 테두리와 언어 이름은 코드가 아니다.
+        let end = if line.prefix == CODE_RAIL_PREFIX { content.end.max(start) } else { start };
+        return Some(start..end);
     }
     // 결론과 인용 막대는 장식이라 복사하지 않는다. 두 막대와 응답 점 뒤의 막대는 폭이 같다.
     if matches!(
@@ -8478,8 +8482,8 @@ fn bubble_content_columns(line: &PaintLine) -> Range<usize> {
         .iter()
         .rev()
         .take_while(|span| {
-            matches!(span.tone, Tone::AssistantBubble | Tone::CodeBlock)
-                && span.text.chars().all(|ch| ch == ' ')
+            span.tone == Tone::CodeBlock
+                || (span.tone == Tone::AssistantBubble && span.text.chars().all(|ch| ch == ' '))
         })
         .map(|span| UnicodeWidthStr::width(span.text.as_str()))
         .sum();
@@ -12942,13 +12946,14 @@ fn stacked_block_lines<'a>(
     lines
 }
 
-/// 줄마다 뜻이 다른 표식(펼침 화살표, 경고, 코드 선)은 세로선으로 덮지 않는다.
+/// 줄마다 뜻이 다른 표식(펼침 화살표, 경고, 코드 상자)은 세로선으로 덮지 않는다.
 fn draw_fold_rail(body: &mut [PaintLine]) {
     if chat_layout() {
         return;
     }
     for line in body {
-        if !["▸ ", "▾ ", "▲ ", CODE_RAIL_PREFIX].contains(&line.prefix.as_str())
+        if !["▸ ", "▾ ", "▲ "].contains(&line.prefix.as_str())
+            && !is_code_box_row(line)
             && UnicodeWidthStr::width(line.prefix.as_str()) <= UnicodeWidthStr::width(FOLD_RAIL_PREFIX)
         {
             line.prefix = FOLD_RAIL_PREFIX.to_owned();
@@ -13275,13 +13280,13 @@ fn block_lines_with_mode_at(
         let streaming_line = is_streaming_line(line_index);
         let trimmed = raw_line.trim_start();
         if let Some(next) = next_code_fence(fence, trimmed) {
-            // 닫는 울타리에는 언어 이름이 없어 이전 언어도 함께 지워진다.
-            code_language = trimmed.trim_start_matches('`').trim().to_ascii_lowercase();
             if fence == 0 {
                 code_start = lines.len();
             } else if next == 0 {
-                frame_code_block(&mut lines, code_start, conversational_width);
+                frame_code_block(&mut lines, code_start, &code_language, conversational_width);
             }
+            // 닫는 울타리에는 언어 이름이 없어 이전 언어도 함께 지워진다.
+            code_language = trimmed.trim_start_matches('`').trim().to_ascii_lowercase();
             fence = next;
             line_index += 1;
             continue;
@@ -13296,7 +13301,7 @@ fn block_lines_with_mode_at(
         };
 
         if fence > 0 {
-            // 말풍선 배치에는 응답 점이 없으므로 첫 줄에도 선을 긋는다.
+            // 말풍선 배치에는 응답 점이 없다.
             let bullet = std::mem::take(&mut first_content) && !chat_layout;
             let path = raw_line.trim();
             // 경로만 담은 코드 블록 줄도 백틱 경로처럼 누르면 연다. 셸 블록의 명령 줄과 프롬프트(`C:\>`)는 링크하지 않는다.
@@ -13318,7 +13323,7 @@ fn block_lines_with_mode_at(
                 spans,
                 Tone::Code,
                 false,
-                conversational_width,
+                conversational_width.saturating_sub(CODE_BLOCK_RIGHT_EDGE),
                 expand_circled && code_language == "text" && allows_decimal_expansion(raw_line),
             );
             if is_path {
@@ -13523,7 +13528,7 @@ fn block_lines_with_mode_at(
         line_index += 1;
     }
     if fence > 0 {
-        frame_code_block(&mut lines, code_start, conversational_width);
+        frame_code_block(&mut lines, code_start, &code_language, conversational_width);
     }
 
     if chat_layout {
@@ -13534,34 +13539,65 @@ fn block_lines_with_mode_at(
     }
 }
 
-/// `start`부터의 코드 줄을 가장 긴 줄에 맞춘 한 상자로 만들고 위아래에 여백 줄을 둔다.
-fn frame_code_block(lines: &mut Vec<PaintLine>, start: usize, width: u16) {
+/// `start`부터의 코드 줄을 가장 긴 줄에 맞춘 테두리 상자로 감싸고 윗선에 언어 이름을 넣는다.
+fn frame_code_block(lines: &mut Vec<PaintLine>, start: usize, language: &str, width: u16) {
     let Some(longest) = lines[start..].iter().map(painted_line_width).max() else {
         return;
     };
+    let limit = usize::from(width).saturating_sub(1);
+    // 울타리의 언어 뒤에는 파일 이름 같은 설명이 붙기도 한다. 자리가 없으면 이름을 뺀다.
+    let label = language
+        .split_whitespace()
+        .next()
+        .map(|name| format!(" {name} "))
+        .filter(|label| UnicodeWidthStr::width(label.as_str()) + 5 <= limit)
+        .unwrap_or_default();
+    let label_width = if label.is_empty() { 0 } else { UnicodeWidthStr::width(label.as_str()) + 5 };
     let right = (longest + CODE_BLOCK_RIGHT_GAP)
-        .min(usize::from(width).saturating_sub(1))
-        .max(longest);
-    let padding = || PaintLine {
-        prefix: CODE_RAIL_PREFIX.to_owned(),
-        prefix_tone: Tone::Border,
-        text: String::new(),
-        tone: Tone::Code,
-        bold: false,
-        tool_heading: None,
-        pick: None,
-        // 다음 줄과 이어 두어, 복사한 글에 여백이 빈 줄로 들어가지 않게 한다.
-        tail: vec![copy_join_span(0)],
-    };
-    lines.insert(start, padding());
-    lines.push(padding());
-    for line in &mut lines[start..] {
+        .max(label_width)
+        .min(limit)
+        .max(longest + usize::from(CODE_BLOCK_RIGHT_EDGE));
+    let close = |line: &mut PaintLine, fill: &str, edge: &str| {
+        let gap = right.saturating_sub(painted_line_width(line) + 1);
         line.tail.push(PaintSpan {
-            text: " ".repeat(right.saturating_sub(painted_line_width(line))),
+            text: format!("{}{edge}", fill.repeat(gap)),
             tone: Tone::CodeBlock,
             bold: false,
         });
+    };
+    let border = |prefix: &str, prefix_tone: Tone, label: &str| PaintLine {
+        prefix: prefix.to_owned(),
+        prefix_tone,
+        text: label.to_owned(),
+        tone: Tone::Muted,
+        bold: false,
+        tool_heading: None,
+        pick: None,
+        // 다음 줄과 이어 두어, 복사한 글에 테두리가 빈 줄로 들어가지 않게 한다.
+        tail: vec![copy_join_span(0)],
+    };
+
+    // 코드로 시작하는 답변의 응답 점은 상자의 왼쪽 위 모서리에 둔다.
+    let first = &mut lines[start];
+    let mut top = if first.prefix == CODE_RAIL_PREFIX {
+        border("╭─", Tone::Border, &label)
+    } else {
+        let marker = std::mem::replace(&mut first.prefix, CODE_RAIL_PREFIX.to_owned());
+        let tone = std::mem::replace(&mut first.prefix_tone, Tone::Border);
+        border(&marker, tone, label.trim_start())
+    };
+    for line in &mut lines[start..] {
+        close(line, " ", "│");
     }
+    close(&mut top, "─", "╮");
+    lines.insert(start, top);
+    let mut bottom = border("╰─", Tone::Border, "");
+    close(&mut bottom, "─", "╯");
+    lines.push(bottom);
+}
+
+fn is_code_box_row(line: &PaintLine) -> bool {
+    line.tail.iter().any(|span| span.tone == Tone::CodeBlock)
 }
 
 /// `#1234`나 `#include`처럼 공백 없이 이어지는 글은 제목이 아니다.
@@ -16114,13 +16150,17 @@ fn fade_stream_tail_into_frame(frame: &mut CellFrame, fade: StreamFade) {
         return;
     }
     for row in (0..=fade.last_row.min(frame.height - 1)).rev() {
+        // 코드 상자는 답변의 일부라, 테두리에서 멈추면 코드 글자가 흐려지지 않는다.
+        let left = frame.cell_mut(0, row).glyph.clone();
+        if matches!(left.as_str(), "╭" | "╰") {
+            continue;
+        }
         for column in (0..frame.width).rev() {
             let cell = frame.cell_mut(column, row);
             if cell.continuation || cell.glyph.trim().is_empty() {
                 continue;
             }
-            // 코드 블록의 아래 여백에도 선이 있어, 여기서 멈추면 코드 글자가 흐려지지 않는다.
-            if CODE_RAIL_PREFIX.starts_with(cell.glyph.as_str()) {
+            if left == "│" && cell.glyph == left {
                 continue;
             }
             if is_box_drawing(&cell.glyph) {
@@ -16229,13 +16269,8 @@ fn assistant_bubble_background() -> Rgb {
 }
 
 /// Assistant rows carry a zero-width sentinel so every colored span keeps the
-/// same bubble band without changing its foreground theme color. Code rows do the
-/// same with their right padding.
+/// same bubble band without changing its foreground theme color.
 fn bubble_background(line: &PaintLine) -> Option<Rgb> {
-    if line.tail.iter().any(|span| span.tone == Tone::CodeBlock) {
-        // 말풍선은 이미 이 색이라 그 안의 코드는 화면 바탕색으로 구분한다.
-        return Some(if chat_layout() { theme::palette().background } else { assistant_bubble_background() });
-    }
     line.tail
         .iter()
         .any(|span| span.tone == Tone::AssistantBubble && span.text.is_empty())
@@ -16587,7 +16622,7 @@ fn tone_rgb(tone: Tone) -> Option<Rgb> {
         Tone::Success => palette.success,
         Tone::Warning => palette.warning,
         Tone::Error => palette.error,
-        Tone::Code | Tone::CodeBlock => palette.code,
+        Tone::Code => palette.code,
         Tone::EffortLow => palette.status.effort_low,
         Tone::EffortMedium => palette.status.effort_medium,
         Tone::EffortHigh => palette.status.effort_high,
@@ -16638,7 +16673,7 @@ fn tone_rgb(tone: Tone) -> Option<Rgb> {
         Tone::AgentGoalRunner => palette.agent_goal_runner,
         Tone::AgentReviewer => palette.agent_reviewer,
         Tone::AgentResearcher => palette.agent_researcher,
-        Tone::Border => palette.border,
+        Tone::Border | Tone::CodeBlock => palette.border,
         Tone::SidePanelDivider => blend(
             palette.hover_bg,
             palette.foreground,
@@ -20962,7 +20997,7 @@ mod tests {
     fn a_code_block_closes_only_on_its_own_fence() {
         assert_eq!(
             answer_rows("앞\n````md\n```js\na**b**\n```\n# 글\n````\n뒤 **굵게**\n```npm i```\n끝"),
-            ["• 앞", "▎", "▎ ```js", "▎ a**b**", "▎ ```", "▎ # 글", "▎", "  뒤 굵게", "  npm i", "  끝"],
+            ["• 앞", "╭─ md ─────╮", "│ ```js    │", "│ a**b**   │", "│ ```      │", "│ # 글     │", "╰──────────╯", "  뒤 굵게", "  npm i", "  끝"],
         );
         assert_eq!(next_code_fence(0, "  ```rust"), Some(3));
         assert_eq!(next_code_fence(3, "````"), Some(0));
@@ -21075,29 +21110,26 @@ mod tests {
     }
 
     #[test]
-    fn powershell_code_block_renders_without_a_frame() {
+    fn powershell_code_block_renders_in_a_labelled_box() {
         let lines = block_lines(
             &Block::new(
                 BlockKind::Assistant,
                 "Codex",
                 "```powershell\ncargo run --release\n```",
             ),
-            30,
+            40,
         );
         let rendered = lines.iter().map(painted).collect::<Vec<_>>();
 
         // The bubble's edge row comes first and pads every row out to its width,
         // so the code row is matched by its text rather than by position.
-        assert!(
-            rendered
-                .iter()
-                .any(|line| line.trim_end() == "▎ cargo run --release")
-        );
-        assert!(
-            rendered
-                .iter()
-                .all(|line| !line.contains(['┌', '┐', '└', '┘']))
-        );
+        for expected in [
+            "╭─ powershell ──────────╮",
+            "│ cargo run --release   │",
+            "╰───────────────────────╯",
+        ] {
+            assert!(rendered.iter().any(|line| line.trim_end() == expected), "{rendered:?}");
+        }
     }
 
     /// The gutter is what makes a patch readable: `@@` headers are spent on line
@@ -23066,24 +23098,47 @@ mod tests {
             };
             for width in [24, 30, 80] {
                 let lines = render(&source, width);
-                let boxed = lines.iter().filter(|line| line.prefix == CODE_RAIL_PREFIX).collect::<Vec<_>>();
-                assert!(boxed.iter().all(|line| bubble_background(line).is_some_and(|color| Some(color) != chat.then(assistant_bubble_background))));
+                let boxed = lines.iter().filter(|line| is_code_box_row(line)).collect::<Vec<_>>();
+                assert!(boxed.iter().all(|line| bubble_background(line) == chat.then(assistant_bubble_background)));
                 assert!(boxed.iter().all(|line| code_end(line) < usize::from(width)));
-                let single = &boxed[boxed.len() - 3..];
-                assert_eq!(single.iter().map(|line| code_end(line)).collect::<Vec<_>>(), [2 + "npm install".len() + CODE_BLOCK_RIGHT_GAP; 3]);
-                assert!([single[0], single[2]].iter().all(|line| painted(line).trim_end() == "▎"));
+                let single = boxed[boxed.len() - 3..].iter().map(|line| painted(line).trim_end().to_owned()).collect::<Vec<_>>();
+                assert_eq!(single, ["╭───────────────╮", "│ npm install   │", "╰───────────────╯"]);
+                assert!(painted(boxed[0]).starts_with("╭─ rust ─"));
                 let first = code_end(boxed[0]);
                 assert!(boxed[..boxed.len() - 3].iter().all(|line| code_end(line) == first), "한 상자의 오른쪽 끝은 같다");
-                assert!(lines.iter().filter(|line| painted(line).contains(['앞', '뒤', '끝'])).all(|line| line.prefix != CODE_RAIL_PREFIX));
+                assert!(lines.iter().filter(|line| painted(line).contains(['앞', '뒤', '끝'])).all(|line| !is_code_box_row(line)));
                 assert_eq!(copied_text(lines).trim_end().trim_start_matches("• "), format!("앞\n{code}\n뒤\nnpm install\n끝"));
             }
 
-            // 코드로 시작하는 답변은 첫 코드 줄에 응답 점을 지킨다.
-            let first = render("```\na\nb\n```", 30);
-            let prefix = |text: &str| first.iter().find(|line| line.text == text).expect("코드 줄").prefix.clone();
-            assert_eq!(prefix("a"), if chat { CODE_RAIL_PREFIX } else { RESPONSE_BULLET_PREFIX });
-            assert_eq!(prefix("b"), CODE_RAIL_PREFIX);
+            // 코드로 시작하는 답변은 상자의 모서리에 응답 점을 지킨다.
+            let boxed = |source: &str, width| {
+                render(source, width).iter().filter(|line| is_code_box_row(line)).map(|line| painted(line).trim_end().to_owned()).collect::<Vec<_>>()
+            };
+            let top = if chat { "╭─ js ──╮" } else { "• js ───╮" };
+            assert_eq!(boxed("```js title=\"a\"\na\nb\n```", 30), [top, "│ a     │", "│ b     │", "╰───────╯"]);
+            // 이름이 들어갈 자리가 없으면 상자만 그린다.
+            assert!(boxed("앞\n```averyveryverylonglanguage\na\n```", 24)[0].starts_with("╭────"));
         }
+        set_chat_layout(true);
+    }
+
+    #[test]
+    fn a_streaming_code_box_keeps_fading_its_newest_text() {
+        set_chat_layout(false);
+        let lines = block_lines_with_expansion(&Block::new(BlockKind::Assistant, "Claude", "앞\n```\nabcd\n```"), 40, false);
+        let last_row = lines.iter().rposition(is_code_box_row).expect("아래 테두리");
+        let mut frame = CellFrame::new(40, lines.len());
+        for (row, line) in lines.iter().enumerate() {
+            paint_line_into_frame(&mut frame, row, line, None, None, None);
+        }
+        let before = frame.clone();
+        fade_stream_tail_into_frame(&mut frame, StreamFade { last_row, tail: 2 });
+        let changed = (0..lines.len())
+            .flat_map(|row| (0..40).map(move |column| (column, row)))
+            .filter(|&(column, row)| frame.cell(column, row).style != before.cell(column, row).style)
+            .map(|(column, row)| frame.cell(column, row).glyph.clone())
+            .collect::<String>();
+        assert_eq!(changed, "cd");
         set_chat_layout(true);
     }
 
@@ -23104,9 +23159,9 @@ mod tests {
         assert!(
             rendered
                 .iter()
-                .any(|line| line == "▎     ActivateWindow(pro.MainWindowHandle);")
+                .any(|line| line == "│     ActivateWindow(pro.MainWindowHandle);   │")
         );
-        assert!(rendered.iter().any(|line| line == "▎     return;"));
+        assert!(rendered.iter().any(|line| line.starts_with("│     return; ")));
     }
 
     #[test]
