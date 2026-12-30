@@ -1406,6 +1406,8 @@ const COMPUTER_SETTLE = { first: 250, every: 150, unchanged: 800, limit: 1500, b
 const COMPUTER_STEP = 50;
 // A narrow tab or menu ignores a press that comes before it has seen the pointer arrive.
 const COMPUTER_HOVER = 100;
+// While the user is at the mouse or keyboard, input waits until they have paused this long.
+const COMPUTER_USER = { rest: 1000, every: 30, limit: 10_000 };
 // An app that reads Ctrl or Shift after the click has arrived misses one already let go.
 const COMPUTER_MODIFIER_HOLD = 50;
 // Several actions in one call (action "batch"): one permission check instead of
@@ -1451,10 +1453,13 @@ public static class DevezDesktop
     [StructLayout(LayoutKind.Explicit)] struct InputUnion { [FieldOffset(0)] public MouseInput mouse; [FieldOffset(0)] public KeyInput key; }
     [StructLayout(LayoutKind.Sequential)] struct Input { public uint type; public InputUnion u; }
     [StructLayout(LayoutKind.Sequential)] struct CursorPoint { public int x, y; }
+    [StructLayout(LayoutKind.Sequential)] struct LastInput { public int size, time; }
     [StructLayout(LayoutKind.Sequential)] struct CursorInfo { public int size, flags; public IntPtr cursor; public CursorPoint point; }
     [StructLayout(LayoutKind.Sequential)] struct IconInfo { public bool icon; public int hotX, hotY; public IntPtr mask, color; }
 
     [DllImport("user32.dll")] static extern uint SendInput(uint count, Input[] inputs, int size);
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput last);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out CursorPoint point);
@@ -1604,6 +1609,7 @@ public static class DevezDesktop
             case "bounds": return Bounds();
             case "name": Given(args, 1, out place); return Encoded(NameAt(place));
             case "aim": Given(args, 2, out place); return Encoded(Aim(place, System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(args[1]))));
+            case "idle": return UserIdle() + " " + (UserPresses() ? 1 : 0);
             case "answers": return Answers((uint)Number(args, 1)) ? "1" : "0";
             case "mouse":
             {
@@ -1611,6 +1617,7 @@ public static class DevezDesktop
                 bool given = Given(args, 3, out place);
                 // Presses and wheel turns; a release always goes through, or the button stays down.
                 if ((flags & 0x182A) != 0) CheckPointer(place);
+                if ((flags & 0x7E) != 0) holdsButton = (flags & 0x2A) != 0;
                 if (given) SendAt(place, Mouse(flags, Number(args, 2)));
                 else Send(Mouse(flags, Number(args, 2)));
                 ShowPointer();
@@ -2313,9 +2320,34 @@ public static class DevezDesktop
         return input;
     }
 
+    // Milliseconds since the last input that is not this helper's. Windows keeps one time for
+    // all input, so anything later than what was sent here, by more than a clock tick, is the user's.
+    // No hook: one would put all of the user's input through this process.
+    // shortcut: a mouse that jitters by itself and other programs' input count as the user;
+    // tell them apart with raw input if that gets in the way.
+    static int UserIdle()
+    {
+        var last = new LastInput { size = 8 };
+        if (!GetLastInputInfo(ref last) || (sent != null && unchecked(last.time - sent.Value) <= 16)) return int.MaxValue;
+        return Math.Max(0, unchecked(Environment.TickCount - last.time));
+    }
+
+    // A button held still sends no input.
+    static bool UserPresses()
+    {
+        if (holdsButton) return false;
+        foreach (int button in new[] { 1, 2, 4 }) if (GetAsyncKeyState(button) < 0) return true;
+        return false;
+    }
+
+    static int? sent;
+    static bool holdsButton;
+
     static void Send(params Input[] inputs)
     {
-        if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(Input))) != inputs.Length)
+        uint count = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(Input)));
+        sent = Environment.TickCount;
+        if (count != inputs.Length)
             throw new InvalidOperationException("Windows blocked the input. The window in front may be running as administrator.");
     }
 
@@ -2737,6 +2769,23 @@ async function appAnswers(send, signal) {
   return true;
 }
 
+// Claude and the user share one mouse and keyboard, so Claude waits for the user instead of
+// fighting over them. A click of theirs may have changed the screen Claude aimed at.
+async function userRests(action, signal) {
+  const until = performance.now() + COMPUTER_USER.limit;
+  let clicked = false;
+  for (;;) {
+    const [idle, pressing] = (await desktop("idle")).split(" ").map(Number);
+    if (pressing) clicked = true;
+    else if (idle >= COMPUTER_USER.rest) break;
+    if (performance.now() >= until) {
+      throw new Error(`The user is using the mouse or keyboard, so ${action} was not sent after waiting ${COMPUTER_USER.limit / 1000} seconds. Do not work around this. Wait, take a new screenshot and try once more; if it happens again, stop and ask the user to say when to go on.`);
+    }
+    await sleep(COMPUTER_USER.every, signal);
+  }
+  if (clicked) throw new Error(`The user pressed a mouse button, so ${action} was not sent. Take a new screenshot first.`);
+}
+
 // A later press can meet a window the earlier ones opened (a dialog, an elevated
 // app), so a refusal then says part of the action already happened.
 async function repeatPresses(total, unit, press) {
@@ -2787,6 +2836,7 @@ async function performComputerAction(session, input, signal) {
   if (input.app !== undefined) {
     if (action !== "screenshot") throw new Error("Only screenshot switches the app.");
     if (input.display !== undefined) throw new Error("Pass app or display, not both.");
+    await userRests(action, signal);
     // Kept only once it has a window to show.
     await desktop(`front @${input.app}`);
     session.computerApp = input.app;
@@ -2834,6 +2884,7 @@ async function performComputerAction(session, input, signal) {
       await sleep(Math.max(0, session.computerInputAt + COMPUTER_STEP - performance.now()), signal);
       if (!await appAnswers(send, signal)) throw new Error(`The app is still busy with the last action, so ${action} was not sent. Wait, then take a screenshot.`);
     }
+    if (action !== "left_mouse_up") await userRests(action, signal);
     if (app) await send("front");
   }
   // The place goes with every command of the action: the user's own mouse may move the pointer meanwhile.
@@ -7714,7 +7765,9 @@ async function runComputerSelfTest() {
   const frames = [];
   const replies = { displays: layout, shot: "AAAA", cursor: "100 100", frame: () => frames.shift() ?? "" };
   let answers = [];
+  let user = [];
   desktopHelper = async (command) => {
+    if (command === "idle") return user.length > 1 ? user.shift() : user[0] ?? "2147483647 0";
     // Asked before most steps, so it is answered here and left out of the lists below.
     if (command.startsWith("answers ")) return answers.shift() ?? "1";
     commands.push(command);
@@ -7934,6 +7987,36 @@ async function runComputerSelfTest() {
     await run({ action: "type", text: "a" });
     if (frames.length || late < 800 || still > 700 || answers.length || commands.join("|") !== "displays|text YQ==") {
       throw new Error(`waiting ${JSON.stringify({ late, still, frames: frames.length, answers, commands })}`);
+    }
+    // The user goes first: input waits for a pause, is dropped after a click of theirs or when
+    // no pause comes, and a button Claude holds is let go regardless. Looking never waits.
+    const calm = "5000 0";
+    const limit = COMPUTER_USER.limit;
+    commands.length = 0;
+    user = ["0 0", "500 0", calm];
+    const paused = await run({ action: "type", text: "a" });
+    const left = user.length;
+    user = ["0 1", "0 0", calm];
+    const pressed = await run({ action: "type", text: "b" });
+    session.computerHalted = false;
+    user = ["0 0"];
+    COMPUTER_USER.limit = 100;
+    const contested = await run({ action: "screenshot", app: 42 });
+    session.computerHalted = false;
+    const looked = await run({ action: "cursor_position" });
+    const released = await run({ action: "left_mouse_up" });
+    COMPUTER_USER.limit = limit;
+    const stop = new AbortController();
+    const interrupted = runComputerActions("computer-self-test", [{ action: "type", text: "c" }], { signal: stop.signal });
+    setTimeout(() => stop.abort(), 50);
+    const cut = await interrupted;
+    session.computerHalted = false;
+    user = [];
+    if (paused.isError || left !== 1 || !pressed.content[0].text.startsWith("The user pressed a mouse button, so type was not sent.")
+      || !contested.content[0].text.startsWith("The user is using the mouse or keyboard, so screenshot was not sent")
+      || looked.isError || released.isError || cut.content[0].text !== "Interrupted."
+      || commands.join("|") !== "displays|text YQ==|displays|displays|displays|cursor|displays|mouse 4 0|displays") {
+      throw new Error(`user first ${JSON.stringify({ paused, left, pressed, contested, looked, released, cut, commands })}`);
     }
     const lit = Buffer.alloc(5184);
     for (const column of [3, 4, 5, 6, 7]) lit[5 * 96 + column] = 200;

@@ -81,10 +81,16 @@ try {
     # The user's mouse moves all the while, once a millisecond as real ones do: the clicks still land
     # where they were meant. SetCursorPos would not do for it, since no mouse sends that and no hook sees it.
     Add-Type 'using System; using System.Runtime.InteropServices; using System.Threading; public static class Shaker { [DllImport("user32.dll")] static extern void mouse_event(uint flags, int x, int y, int data, UIntPtr extra); [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms); static volatile bool on; static Thread thread; public static void Start(int x, int y) { timeBeginPeriod(1); on = true; thread = new Thread(() => { while (on) { mouse_event(0x8001, x, y, 0, UIntPtr.Zero); Thread.Sleep(1); } }); thread.Start(); } public static void Stop() { on = false; thread.Join(); } }'
+    # Only input that is not the helper's counts as the user's, a held button included.
+    $null = Send 'move 300 420'
+    Start-Sleep -Milliseconds 100
+    Assert ((Send 'idle') -eq 'ok 2147483647 0') "own input: $(Send 'idle')"
+    $null = Send 'mouse 2 0'; $own = Send 'idle'; $null = Send 'mouse 4 0'
+    Assert ($own -eq 'ok 2147483647 0') "own button: $own"
     $before = @(Get-Content -Encoding UTF8 $logs[0]).Count
     $primary = [Windows.Forms.Screen]::PrimaryScreen.Bounds
     [Shaker]::Start([int]((300 * 65536 + 32768) / $primary.Width), [int]((420 * 65536 + 32768) / $primary.Height))
-    try { foreach ($i in 1..10) { Assert ((Send "click 2 4 $save @$under") -eq 'ok ') 'click'; Start-Sleep -Milliseconds 60 } }
+    try { foreach ($i in 1..10) { Assert ((Send "click 2 4 $save @$under") -eq 'ok ') 'click'; Start-Sleep -Milliseconds 60; $shaken = Send 'idle'; Assert ([int]$shaken.Split(' ')[1] -lt 100) "idle while the mouse moved: $shaken" } }
     finally { [Shaker]::Stop() }
     # The window writes its log slower than it is clicked.
     for ($i = 0; $i -lt 30; $i++) {
