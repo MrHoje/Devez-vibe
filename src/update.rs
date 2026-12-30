@@ -23,16 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "Vibe On과 SuperVibe는 끝난 턴을 한 줄로 접고, Off는 모두 펼쳐 보여 줍니다.",
-    "입력창 위의 Expand와 Collapse 표시를 빼고 /Response 명령으로만 바꿉니다. 직접 고르면 Vibe 모드를 바꾸거나 새 대화를 열어도 그대로 유지합니다.",
-    "다른 제공자에서 Claude로 바꾼 직후 끊긴 대화가 다시 열리지 않던 문제를 고쳤습니다. 이제 바꾸기 전 대화로 열고, 저장되지 않은 질문을 다시 보내라고 알려 줍니다.",
+    "답변의 코드 블록을 회색 배경 대신 얇은 테두리 상자로 그리고 윗선에 언어 이름을 표시해, 질문 상자와 바로 구분됩니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Vibe On and SuperVibe now fold finished turns into one line, while Off keeps everything expanded.",
-    "The Expand and Collapse label above the input is gone; use the /Response command instead. Once you pick one, it stays when you switch the Vibe mode or open a new conversation.",
-    "Fixed conversations that would not reopen when they were cut off right after switching from another provider to Claude. They now open where you were before the switch and tell you to resend the prompt that was not saved.",
+    "Code blocks in answers now sit in a thin outlined box with the language name on its top edge instead of on a gray background, so they stand apart from your prompts at a glance.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
