@@ -79,6 +79,7 @@
 
 - 번들 Claude Code CLI(2.1.292)에도 내장 `computer-use` 서버 코드가 있지만 SDK 빌드에서는 활성화 조건이 꺼져 있고 기본값이 macOS다. 켜는 방법을 찾지 말고 브리지의 자체 MCP 도구(`mcp__devez-computer__computer`)를 고친다. 문서의 `BetaAbstractComputerToolset20260801`은 Messages API 루프 전용이라 Agent SDK 세션에 넣을 수 없다.
 - 도구는 따로 묻지 않고 세션 권한 모드를 따른다. 사용자가 Codex처럼 묻지 않기를 요청해(2026-10-08) 자체 승인 창을 없앴으므로 다시 넣지 않는다. 사람에게 묻는 경우는 default 모드의 일반 권한 카드뿐이다.
+- 도구 선택과 위험 행동 기준은 서버 지침(`computerServer`의 `instructions`)에만 둔다(2026-12-30). 웹사이트는 브라우저 도구 우선, 메일과 문서 속 링크 누르지 않기, 결제와 송금은 사용자에게 맡기기, 요청받지 않은 삭제와 전송은 먼저 묻기다. 모델이 지키는 지침일 뿐 코드로 막지 않으며, 위의 승인 창을 되살린 것이 아니다.
 - 한 번에 모니터 하나를 다룬다. `screenshot`의 `display`로 전환하고, 이후 좌표·확대는 마지막으로 찍은 모니터 기준이다. 모든 모니터를 한 장에 담으면(개발 PC 4대, 5760×2168) 1280 폭으로 줄였을 때 읽을 수 없다. 기본 CLI의 `computer-use` 서버도 `switch_display`로 전환한다.
 - 기본 CLI는 auto·bypass 모드에서도 `computer-use` 도구를 일괄 허용하지 않고 auto 판정기로 넘긴다. 사람에게 매번 묻지는 않는다.
 - Claude Code는 MCP 이미지 결과를 `~/.claude/projects` 아래에 저장하고 도구 결과에 `[Image: source: …]` 문구를 덧붙인다. 브리지는 호스트로 보내기 전에 이미지 데이터를 지운다.
