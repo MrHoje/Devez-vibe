@@ -6127,6 +6127,8 @@ const CLAUDE_DEVEZ_INSTRUCTIONS: &str = concat!(
     "- Put one blank line between paragraphs and between bullet items, except inside code blocks and tables, and start a new paragraph or bullet when the topic changes.\n",
     "- Lead with the conclusion. No preamble, greetings, closing summaries, or emoji. Restate item names, statuses, verdicts, verdict codes, and other agents' reports in plain words.\n",
     "- Bold the key conclusion of each answer, one phrase or short sentence such as the verdict, cause, or result, and leave item labels and section titles unbolded. In a progress message, bold only a new finding, never a plan.\n",
+    // 순정 Codex 기본 지침과 같은 문장이다. Codex는 이미 받으므로 `DEVEZ_INSTRUCTIONS`에는 넣지 않는다.
+    "- The final answer must always be fully self-contained: users should never need to read earlier commentary updates for context, since they are collapsed when the final answer is shown to the user.\n",
     "- Write tables as Markdown pipe tables with a `|---|` separator row, never space-aligned columns in a code block.\n",
     "- One issue per bullet, user impact and required action first. Use technical identifiers, paths, commands, and code only when the user asked or a decision needs them. Keep the evidence, unverified scope, and follow-ups a decision needs.\n",
     "- Ask for a choice between alternatives with AskUserQuestion when it is available, keeping each option description within two sentences; longer input is cut off and the call fails. Skip the tool and ask in the last sentence instead when it is a yes-or-no approval, when the user must first read a draft or list in the body, or when the tool is unavailable, fails, or cannot hold every option. Never treat no answer as approval.\n",
@@ -6144,7 +6146,8 @@ const CLAUDE_DEVEZ_INSTRUCTIONS: &str = concat!(
     "- Check tall or device layouts with emulate, which changes only your tab, or a full-page screenshot, never resize_page.\n",
     "Progress:\n",
     "- Give short plain notices without labels or headers. During long work, post a one-line update when you learn something new or start a different phase; never repeat a waiting line or narrate internal tool or Skill procedures.\n",
-    "- While background work that could change the answer is still running, send one line naming what you are waiting for, and give the full answer or report only after the result arrives. Do not wait for work that cannot change it, such as a dev server.\n",
+    // Claude는 기다리는 동안 턴을 끝내므로, 이 말이 없으면 대기 문구만 남고 이미 찾은 답은 접힌다.
+    "- While background work that could change the answer is still running, send one line naming what you are waiting for, and give the full answer or report only after the result arrives. When that line ends the turn it is the final answer, so put before it the answer to anything the user asked meanwhile and any problem they must know now. Do not wait for work that cannot change it, such as a dev server.\n",
     // 하위 에이전트 행은 순정처럼 name과 description을 함께 보이고, name은 영문 식별자만 받는다.
     "- Name Agent calls with lowercase English letters, digits, and underscores describing the target and action, and keep the description short.\n",
     "- A command meant to run longer than 30 minutes in run_in_background needs timeout set to the milliseconds it needs (at most 7200000); otherwise it stops after 30 minutes.\n",
@@ -10181,6 +10184,9 @@ b");
             assert!(!rules.contains("Browser plugin"));
         }
     }
+        // 두 문장은 한 벌이다. 앞 문장만 넣은 시험에서는 Claude가 여전히 대기 문구만 남겼다.
+        assert!(CLAUDE_DEVEZ_INSTRUCTIONS.contains("since they are collapsed when the final answer is shown to the user"));
+        assert!(CLAUDE_DEVEZ_INSTRUCTIONS.contains("When that line ends the turn it is the final answer"));
 
     #[test]
     fn resumed_threads_carry_the_current_rules() {
