@@ -54,7 +54,7 @@ const SHIMMER_PERIOD: Duration = Duration::from_millis(1_100);
 /// the same beat on its own clock (`shimmerCycleMs` in its `remote.js`).
 const SHIMMER_CYCLE: Duration = SHIMMER_PERIOD.saturating_mul(2);
 /// When in a turn the spinner's leading dot reaches the bottom right (`⢰`, the
-/// third of eight glyphs), which is what sets a sweep off.
+/// fifth of sixteen glyphs), which is what sets a sweep off.
 const SHIMMER_START: Duration = Duration::from_millis(275);
 /// Compaction is a separate wait state, so its activity animation advances at a
 /// calmer pace than the ordinary response shimmer.
@@ -27597,7 +27597,7 @@ mod tests {
             let glyphs = crate::renderer::WORKING_SPINNER;
             glyphs[(millis % 1_100) as usize * glyphs.len() / 1_100]
         };
-        assert_eq!([glyph(274), glyph(275), glyph(2_475)], ["⠸", "⢰", "⢰"]);
+        assert_eq!([glyph(274), glyph(275), glyph(2_475)], ["⢸", "⢰", "⢰"]);
     }
 
     #[test]

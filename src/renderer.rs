@@ -7571,9 +7571,14 @@ fn shimmer_spans_with_band(label: &str, phase: f32, base: Rgb, band: f32) -> Vec
 }
 
 /// Three dots circling all four braille rows, so the glyph averages out level with
-/// the text beside it. DevezCode's phone view replaces them with its own frames:
-/// every glyph here must be in `activitySpinnerGlyphs` in its `remote.js`.
-pub(crate) const WORKING_SPINNER: [&str; 8] = ["⠙", "⠸", "⢰", "⣠", "⣄", "⡆", "⠇", "⠋"];
+/// the text beside it. Between two stops the front dot lands before the rear one
+/// lifts, which doubles the steps a single cell can show. DevezCode's phone view
+/// replaces them with its own frames: every glyph here must be in
+/// `activitySpinnerGlyphs` in its `remote.js`.
+pub(crate) const WORKING_SPINNER: [&str; 16] = [
+    "⠙", "⠹", "⠸", "⢸", "⢰", "⣰", "⣠", "⣤",
+    "⣄", "⣆", "⡆", "⡇", "⠇", "⠏", "⠋", "⠛",
+];
 
 /// Foreground activity labels that carry the loader glyph.
 const SPINNING_ACTIVITY_LABELS: [&str; 3] = ["Working..", "Compacting..", "Restarting.."];
