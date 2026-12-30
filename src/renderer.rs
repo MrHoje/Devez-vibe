@@ -13348,7 +13348,6 @@ fn block_lines_with_mode_at(
             && let Some(header) = markdown_table_row(raw_line, alignments.len())
         {
             let table_start = line_index;
-            let table_first = first_content;
             let mut rows = vec![header];
             line_index += 2;
             while let Some(row) = raw_lines
@@ -13370,17 +13369,7 @@ fn block_lines_with_mode_at(
                 is_streaming_line(line_index - 1),
                 expand_circled,
             ) {
-                // One extra row on each side so a table stands apart from the surrounding text.
-                if !table_first {
-                    lines.push(PaintLine::blank());
-                }
                 lines.extend(table);
-                if raw_lines[line_index..]
-                    .iter()
-                    .any(|line| !line.trim().is_empty())
-                {
-                    lines.push(PaintLine::blank());
-                }
                 continue;
             }
             lines.extend(markdown_line(
@@ -20700,7 +20689,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_table_gets_an_extra_blank_row_on_each_side() {
+    fn markdown_table_keeps_only_the_written_blank_rows_around_it() {
         set_chat_layout(false);
         let block = Block::new(
             BlockKind::Assistant,
@@ -20720,8 +20709,8 @@ mod tests {
         };
         let (before, header) = (row("앞 문장"), row("항목"));
         let (last_row, after) = (row("빌드"), row("뒤 문장"));
-        assert_eq!(header - before, 3);
-        assert_eq!(after - last_row, 4);
+        assert_eq!(header - before, 2);
+        assert_eq!(after - last_row, 3);
         set_chat_layout(true);
     }
 
