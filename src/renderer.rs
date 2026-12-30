@@ -13313,16 +13313,22 @@ fn block_lines_with_mode_at(
             let is_path = matches!(code_language.as_str(), "" | "text")
                 && is_windows_drive_path(path)
                 && !path.contains(|ch: char| ch.is_control() || "<>|\"*?".contains(ch));
+            let plain = is_plain_code(&code_language);
             let spans = if is_path {
                 vec![PaintSpan {
                     text: path.to_owned(),
                     tone: Tone::MarkdownLink,
                     bold: false,
                 }]
+            } else if plain {
+                vec![PaintSpan {
+                    text: raw_line.to_owned(),
+                    tone: Tone::Muted,
+                    bold: false,
+                }]
             } else {
                 highlight_code(raw_line, &code_language)
             };
-            let plain = is_plain_code(&code_language);
             let (prefix, prefix_tone, code_width) = if plain {
                 (QUOTE_PREFIX, Tone::Muted, conversational_width)
             } else {
@@ -13332,6 +13338,7 @@ fn block_lines_with_mode_at(
                 prefix,
                 prefix_tone,
                 spans,
+                // 앞 공백을 지키는 표시이기도 해, 글자색이 다른 글 블록에도 그대로 둔다.
                 Tone::Code,
                 false,
                 code_width,
@@ -13554,7 +13561,7 @@ fn block_lines_with_mode_at(
     }
 }
 
-/// 언어가 없거나 `text`인 블록은 코드가 아니라 옮겨 적을 글이라, 상자 대신 인용처럼 막대만 긋는다.
+/// 언어가 없거나 `text`인 블록은 코드가 아니라 옮겨 적을 글이라, 상자 대신 인용처럼 막대와 흐린 글자로 보인다.
 fn is_plain_code(language: &str) -> bool {
     matches!(language.split_whitespace().next(), None | Some("text"))
 }
@@ -23154,7 +23161,7 @@ mod tests {
             );
             assert_eq!(answer_rows(&format!("{fence}\na\nb\n```")), ["• │ a", "  │ b"]);
         }
-        let code = "아주 긴 요청 문구를 여러 줄로 접어도 막대가 이어진다\n\n    들여쓴 줄";
+        let code = "주소 192.168.0.1:80의 아주 긴 요청 문구를 여러 줄로 접어도 막대가 이어진다\n\n    들여쓴 줄";
         for chat in [false, true] {
             set_chat_layout(chat);
             for (source, copied) in [
@@ -23163,6 +23170,10 @@ mod tests {
             ] {
                 let lines = block_lines_with_expansion(&Block::new(BlockKind::Assistant, "Claude", source), 24, false);
                 assert!(lines.iter().all(|line| !is_code_box_row(line) && painted_line_width(line) <= 24));
+                let quoted = lines.iter().filter(|line| painted(line).contains('│')).collect::<Vec<_>>();
+                assert!(quoted.len() > 4);
+                assert!(quoted.iter().all(|line| (line.text.trim().is_empty() || line.tone == Tone::Muted)
+                    && line.tail.iter().all(|span| span.text.trim().is_empty() || span.tone == Tone::Muted)), "인용과 같은 흐린 색");
                 assert_eq!(copied_text(lines).trim_end().trim_start_matches("• "), copied);
             }
         }
