@@ -27,9 +27,7 @@ function helperSource(idleMs) {
   source = swap(source, `${user32}bool GetCursorPos(out CursorPoint point);`,
     `static volatile int fakeX, fakeY;
     static bool GetCursorPos(out CursorPoint point) { point = new CursorPoint { x = fakeX, y = fakeY }; return true; }
-    [StructLayout(LayoutKind.Sequential)] struct Edges { public int left, top, right, bottom; }
     ${user32}bool GetWindowRect(IntPtr window, out Edges edges);
-    ${user32}bool IsWindowVisible(IntPtr window);
     ${user32}bool GetWindowDisplayAffinity(IntPtr window, out uint affinity);`);
   source = swap(source, `${user32}bool SetCursorPos(int x, int y);`,
     "static bool SetCursorPos(int x, int y) { fakeX = x; fakeY = y; return true; }");
@@ -48,7 +46,7 @@ function helperSource(idleMs) {
                     IsWindowVisible(window) ? 1 : 0, affinity, WindowFromPoint(point) == window || GetForegroundWindow() == window ? 1 : 0,
                     (int)System.Diagnostics.Process.GetCurrentProcess().TotalProcessorTime.TotalMilliseconds });
             }
-            case "hide":`);
+            case "hide":`).replace(/^ *(?:\/\/.*)?\n/gm, "").replace(/^ +/gm, "");   // as desktopSource() does
 }
 
 function startHelper(idleMs) {

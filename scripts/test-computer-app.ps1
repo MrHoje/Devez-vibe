@@ -1,0 +1,129 @@
+# Checks the bridge's real desktop helper against two real windows: what a picture of one app shows,
+# and that input meant for it never reaches the other. It moves the mouse, clicks and types,
+# so run it in Windows Sandbox. Usage: powershell -ExecutionPolicy Bypass -File test-computer-app.ps1 [bridge file]
+param([string]$Bridge = "$PSScriptRoot\..\npm\bridge\claude-agent-sdk-bridge.mjs", [string]$Form)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+
+if ($Form) {
+    # A test app in its own process: title, x, y, width, height, color, file for what it received.
+    $title, $x, $y, $width, $height, $color, $log = $Form -split '\|'
+    $window = New-Object Windows.Forms.Form -Property @{ Text = $title; StartPosition = 'Manual'; Left = $x; Top = $y; Width = $width; Height = $height; BackColor = $color; TopMost = ($title -eq 'Over') }
+    $button = New-Object Windows.Forms.Button -Property @{ Text = 'Save'; Left = 20; Top = 20; Width = 80; Height = 30; BackColor = 'White' }
+    $button.Add_Click({ Add-Content -Encoding UTF8 $log 'click' })
+    $box = New-Object Windows.Forms.TextBox -Property @{ Left = 20; Top = 70; Width = 80 }
+    $box.Add_TextChanged({ Add-Content -Encoding UTF8 $log "text $($box.Text)" })
+    $list = New-Object Windows.Forms.ListBox -Property @{ Left = 20; Top = 110; Width = 80; Height = 60; SelectionMode = 'MultiExtended' }
+    $list.Items.AddRange(@('A', 'B', 'C'))
+    $list.Add_SelectedIndexChanged({ Add-Content -Encoding UTF8 $log "rows $($list.SelectedItems.Count)" })
+    # Two thin buttons on top of each other, and one that keeps its app from answering.
+    $keep = New-Object Windows.Forms.Button -Property @{ Text = 'Keep (&K)'; Left = 120; Top = 20; Width = 80; Height = 22; BackColor = 'White' }
+    $drop = New-Object Windows.Forms.Button -Property @{ Text = 'Drop'; Left = 120; Top = 42; Width = 80; Height = 22; BackColor = 'White' }
+    $query = New-Object Windows.Forms.Button -Property @{ Text = 'Query'; Left = 120; Top = 90; Width = 80; Height = 22; BackColor = 'White' }
+    $keep.Add_Click({ Add-Content -Encoding UTF8 $log 'keep' })
+    $drop.Add_Click({ Add-Content -Encoding UTF8 $log 'drop' })
+    # Not Start-Sleep: a waiting STA thread still answers other processes.
+    $query.Add_Click({ [Threading.Thread]::Sleep(1500); Add-Content -Encoding UTF8 $log 'query' })
+    $window.Controls.AddRange(@($box, $button, $list, $keep, $drop, $query))
+    # A process started hidden also hides the first window it shows, so that one goes to waste.
+    $window.Show(); $window.Hide()
+    [Windows.Forms.Application]::Run($window)
+    exit
+}
+
+$code = [IO.File]::ReadAllText((Resolve-Path $Bridge)).Replace("`r`n", "`n")
+function Get-Raw($name) { ($code -split "const $name = String.raw``", 2, 'SimpleMatch')[1].Split([string[]]@('`;'), 'None')[0] }
+$env:DEVEZ_DESKTOP_SOURCE = (Get-Raw 'DESKTOP_SOURCE') -replace '(?m)^ *(?://.*)?\n' -replace '(?m)^ +'
+$start = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', ('-NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-Raw 'DESKTOP_HELPER'))))
+$start.UseShellExecute = $false; $start.RedirectStandardInput = $true; $start.RedirectStandardOutput = $true
+$helper = [Diagnostics.Process]::Start($start)
+function Send($command) { $helper.StandardInput.WriteLine($command); $helper.StandardOutput.ReadLine() }
+function Read-Text($reply) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($reply.Substring(3))) }
+function Assert($ok, $what) { if (-not $ok) { throw "failed: $what" } }
+function Get-Color($x, $y, $app) {
+    $reply = Send "shot $x $y 8 8 8 8$app"
+    Assert ($reply.StartsWith('ok ')) $reply
+    $picture = [Drawing.Bitmap]::FromStream([IO.MemoryStream][Convert]::FromBase64String($reply.Split(' ')[1]))
+    $pixel = $picture.GetPixel(4, 4); $picture.Dispose()
+    if ([Math]::Abs($pixel.R - 128) -lt 12 -and [Math]::Abs($pixel.G - 128) -lt 12 -and [Math]::Abs($pixel.B - 128) -lt 12) { 'gray' }
+    elseif ($pixel.R -gt 200 -and $pixel.B -lt 60) { 'red' } elseif ($pixel.B -gt 200 -and $pixel.R -lt 60) { 'blue' } else { "$pixel" }
+}
+
+$logs = 1..2 | ForEach-Object { [IO.Path]::GetTempFileName() }
+$apps = @(@('Under|100|100|500|400|Red|' + $logs[0]), @('Over|400|250|400|300|Blue|' + $logs[1])) | ForEach-Object {
+    Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Form `"$_`""
+}
+try {
+    $under, $over = $apps | ForEach-Object Id
+    for ($i = 0; $i -lt 60 -and -not (($list = Read-Text (Send 'apps')) -match "(?m)^$under\t" -and $list -match "(?m)^$over\t"); $i++) { Start-Sleep -Milliseconds 250 }
+    Assert ($list -match "(?m)^$under\tpowershell\t0\tUnder$") "apps: $list"
+    Assert ((Send "front @$under") -eq 'ok ') 'front'
+    Start-Sleep -Milliseconds 300
+    $bounds = (Send "bounds @$under").Substring(3) -split ',' | ForEach-Object { [int]$_ }
+    Assert ([Math]::Abs($bounds[0] - 100) -le 10 -and [Math]::Abs($bounds[2] - 500) -le 20) "bounds $bounds"
+
+    # The covered part and everything outside are gray; without an app the picture is the screen as it is.
+    Assert ((Get-Color 300 400 " @$under") -eq 'red') "own part $(Get-Color 300 400 " @$under")"
+    Assert ((Get-Color 570 450 " @$under") -eq 'gray') "covered part $(Get-Color 570 450 " @$under")"
+    Assert ((Get-Color 700 150 " @$under") -eq 'gray') "outside $(Get-Color 700 150 " @$under")"
+    Assert ((Get-Color 570 450 '') -eq 'blue') "whole screen $(Get-Color 570 450 '')"
+
+    # The button is 20,20 inside the client area, which starts below the title bar.
+    $title = [Windows.Forms.SystemInformation]::CaptionHeight + 2 * [Windows.Forms.SystemInformation]::FrameBorderSize.Height
+    $null = Send "move $(100 + 8 + 60) $(100 + $title + 35)"
+    Assert ((Read-Text (Send 'name')) -eq 'Save') "name $(Read-Text (Send 'name'))"
+    Assert ((Send "mouse 2 0 @$under") -eq 'ok ') 'press'
+    $null = Send 'mouse 4 0'
+    Start-Sleep -Milliseconds 300
+    Assert ((Get-Content -Encoding UTF8 $logs[0]) -contains 'click') 'the click did not arrive'
+
+    # The name meant decides: the same name beside the pointer is found, another button is refused.
+    function Send-Aim($name) { (Read-Text (Send "aim $([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($name))) @$under")) -replace "`t", ' ' }
+    $null = Send "move $(100 + 8 + 160) $(100 + $title + 53)"
+    Assert ((Send-Aim 'Drop') -eq 'ok Drop') 'aim ok'
+    Assert ((Send-Aim 'Print') -eq 'refused Drop') 'aim refused'
+    Assert ((Send-Aim 'keep') -eq 'moved Keep (&K)' -or (Read-Text (Send 'name')) -like 'Keep*') 'aim moved'
+    Assert ((Read-Text (Send 'name')) -like 'Keep*') "the pointer is on $(Read-Text (Send 'name'))"
+
+    # An app busy with a click does not answer until it is done.
+    Assert ((Send "answers 500 @$under") -eq 'ok 1') 'answers'
+    $null = Send "move $(100 + 8 + 160) $(100 + $title + 101)"
+    $null = Send "mouse 2 0 @$under"; $null = Send 'mouse 4 0'
+    Start-Sleep -Milliseconds 50
+    Assert ((Send "answers 500 @$under") -eq 'ok 0') 'busy'
+    Assert ((Send "answers 3000 @$under") -eq 'ok 1') 'done'
+    Assert ((Get-Content -Encoding UTF8 $logs[0]) -contains 'query') 'the query did not finish'
+
+    $null = Send 'move 570 450'
+    $refused = Send "mouse 2 0 @$under"
+    $null = Send 'mouse 4 0'
+    Assert ($refused -match "^err Another app's window .*Over.* is there") $refused
+
+    # The keyboard: refused while the other app has it, delivered once this one is in front.
+    $null = Send "front @$over"
+    $refused = Send "text eA== @$under"
+    Assert ($refused -match "^err Another app's window .*Over.* has the keyboard") $refused
+    Assert ((Send "front @$under") -eq 'ok ') 'front again'
+    $null = Send "move $(100 + 8 + 60) $(100 + $title + 80)"
+    $null = Send "mouse 2 0 @$under"; $null = Send 'mouse 4 0'
+    Start-Sleep -Milliseconds 200
+    Assert ((Send "text eA== @$under") -eq 'ok ') 'text'
+    Start-Sleep -Milliseconds 300
+    Assert ((Get-Content -Encoding UTF8 $logs[0]) -contains 'text x') 'the text did not arrive'
+    Assert (-not (Get-Content -Encoding UTF8 $logs[1])) "the other app received: $(Get-Content -Encoding UTF8 $logs[1])"
+
+    # A minimized app comes back, and one without a window says so.
+    $null = Send "key 91 1 @$under"; $null = Send 'key 40 1'; $null = Send 'key 40 3'; $null = Send 'key 40 1'; $null = Send 'key 40 3'; $null = Send 'key 91 3'
+    Start-Sleep -Milliseconds 800
+    Assert ((Send "bounds @$under") -eq 'ok ') 'minimized'
+    Assert ((Send "front @$under") -eq 'ok ') 'restore'
+    Start-Sleep -Milliseconds 600
+    Assert ((Send "bounds @$under").Length -gt 5) 'restored bounds'
+    Assert ((Send 'front @4') -match '^err That app has no window') 'no window'
+    'ok: one app is pictured and controlled alone'
+}
+finally {
+    $helper.StandardInput.Close()
+    $apps | Where-Object { -not $_.HasExited } | Stop-Process
+    Remove-Item $logs -ErrorAction SilentlyContinue
+}
