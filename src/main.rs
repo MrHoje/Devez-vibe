@@ -20,6 +20,7 @@ mod input_log;
 mod integrations;
 mod language;
 mod open_code;
+mod output_text;
 mod paste;
 mod perf;
 #[cfg(test)]
@@ -3225,6 +3226,18 @@ fn scroll_request(renderer: &Renderer, key: &KeyEvent) -> Option<isize> {
     }
 }
 
+/// `Alt+↑`는 이전 질문(`true`), `Alt+↓`는 다음 질문(`false`)을 본문 맨 위로 부른다.
+fn prompt_jump_request(renderer: &Renderer, key: &KeyEvent) -> Option<bool> {
+    if renderer.mode() != RenderMode::Fullscreen || key.modifiers != KeyModifiers::ALT {
+        return None;
+    }
+    match key.code {
+        KeyCode::Up => Some(true),
+        KeyCode::Down => Some(false),
+        _ => None,
+    }
+}
+
 /// Terminal geometry changes arrive in bursts: dragging a window edge, or
 /// holding Ctrl+wheel to zoom the font, fires one event per step. Every one of
 /// those steps leaves the terminal reflowing rows we wrapped ourselves, so
@@ -3337,12 +3350,12 @@ fn local_shell_command(command: &str, cwd: &str) -> TokioCommand {
 }
 
 fn local_shell_output(stdout: &[u8], stderr: &[u8]) -> String {
-    let mut text = String::from_utf8_lossy(stdout).into_owned();
+    let mut text = output_text::command_output(stdout).into_owned();
     if !stderr.is_empty() {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
-        text.push_str(&String::from_utf8_lossy(stderr));
+        text.push_str(&output_text::command_output(stderr));
     }
     let text = text.trim_end_matches(['\r', '\n']);
     if text.is_empty() {
@@ -3404,8 +3417,8 @@ async fn run_local_shell(
         (Some(code), Some((stdout, stderr))) => state.submit_shell_result(
             &command,
             code,
-            &String::from_utf8_lossy(&stdout),
-            &String::from_utf8_lossy(&stderr),
+            &output_text::command_output(&stdout),
+            &output_text::command_output(&stderr),
         ),
         _ => Action::None,
     })
@@ -6117,6 +6130,7 @@ const DEVEZ_INSTRUCTIONS: &str = concat!(
     "- Do not claim external work completed, was cancelled, or failed before an actual response or error. If a question gets no answer, restate it in plain text and hold changes that depend on it.\n",
     "- To see or control Windows desktop apps, use the devez-computer MCP tool when available, not the Computer Use plugin or its skill, unless the user asks for that one.\n",
     "- For Windows Computer Use on Codex, leave control-release reporting to Devez Vibe's post-turn Windows check.\n",
+    "- On Windows, a Bash command that runs powershell.exe or Python must output UTF-8: start the PowerShell code with `[Console]::OutputEncoding=[Text.Encoding]::UTF8;`, and set `PYTHONIOENCODING=utf-8` for Python.\n",
     "Browser use:\n",
     "- Use Google Chrome unless the user explicitly requests another browser. A Chrome connection failure does not authorize switching to DevezCode's embedded browser or bypassing browser access checks.\n",
     "- For Chrome tasks, use the devez-chrome or chrome-devtools MCP tools when available. They normally drive Devez Vibe's own Chrome window without connection approval; every session shares it and its sign-ins, which stay for later sessions, but the user's personal tabs and logins are not there, so ask the user to sign in on that window when a page needs it.\n",
@@ -6166,6 +6180,8 @@ const CLAUDE_DEVEZ_INSTRUCTIONS: &str = concat!(
     // 하위 에이전트 행은 순정처럼 name과 description을 함께 보이고, name은 영문 식별자만 받는다.
     "- Name Agent calls with lowercase English letters, digits, and underscores describing the target and action, and keep the description short.\n",
     "- A command meant to run longer than 30 minutes in run_in_background needs timeout set to the milliseconds it needs (at most 7200000); otherwise it stops after 30 minutes.\n",
+    // Monitor와 OpenCode의 출력은 제공자가 UTF-8로만 풀어 넘겨, 받은 뒤에는 되살릴 수 없다.
+    "- On Windows, a Bash or Monitor command that runs powershell.exe or Python must output UTF-8: start the PowerShell code with `[Console]::OutputEncoding=[Text.Encoding]::UTF8;`, and set `PYTHONIOENCODING=utf-8` for Python.\n",
 );
 
 /// Follows the browser rules above when a session's Chrome MCP servers include one
@@ -7791,6 +7807,11 @@ fn apply_composer_inputs_with_scroll(
             // 알약이 골라져 있으면 ↑나 PageUp도 입력창과 화면보다 알약이 먼저 받는다.
             ComposerInput::Key(key) => state.task_pill_key(&key).unwrap_or_else(|| {
                 composer_vertical_move(state, renderer, &key).unwrap_or_else(|| {
+                    if !state.has_pending_interaction()
+                        && let Some(previous) = prompt_jump_request(renderer, &key)
+                    {
+                        return Action::Tick(renderer.scroll_by_prompt(previous));
+                    }
                     match scroll_request(renderer, &key) {
                         Some(delta) => Action::Tick(renderer.scroll(delta)),
                         None => state.handle_key(key),
@@ -8233,6 +8254,17 @@ fn start_background_reads(server: &BackendServer, state: &mut AppState, main: bo
     }
 }
 
+/// 브리지는 CLI가 UTF-8로 잘못 푼 출력이면 원본 바이트를 `rawOutput`에 함께 보낸다.
+fn task_output_text(response: &Value) -> Option<String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let raw = response.get("rawOutput").and_then(Value::as_str).and_then(|raw| STANDARD.decode(raw).ok());
+    match raw {
+        Some(raw) => Some(output_text::command_output(&raw).into_owned()),
+        None => response.get("output").and_then(Value::as_str).map(str::to_owned),
+    }
+}
+
 fn apply_background_read(server: &BackendServer, state: &mut AppState, update: BackgroundRead) -> Action {
     match update {
         BackgroundRead::Account(account) => apply_account(state, account),
@@ -8255,8 +8287,8 @@ fn apply_background_read(server: &BackendServer, state: &mut AppState, update: B
         BackgroundRead::Output(id, at, output) => {
             if !state.task_output_current(&id, at) { return Action::Tick(false); }
             match output {
-                Some(response) => match response.get("output").and_then(Value::as_str) {
-                    Some(output) => state.set_task_output(&id, output.to_owned()),
+                Some(response) => match task_output_text(&response) {
+                    Some(output) => state.set_task_output(&id, output),
                     None => return Action::Tick(state.task_output_missing(&id)),
                 },
                 None => return Action::Tick(state.task_output_failed(&id)),
@@ -8840,6 +8872,16 @@ mod tests {
 
         assert!(output.status.success());
         assert_eq!(local_shell_output(&output.stdout, &output.stderr), "직접 실행");
+    }
+
+    #[test]
+    fn task_output_prefers_the_raw_bytes_over_the_broken_text() {
+        let text = |response: Value| task_output_text(&response);
+        assert_eq!(text(json!({"output": "ready"})).as_deref(), Some("ready"));
+        // "완료\n"의 UTF-8 바이트.
+        assert_eq!(text(json!({"output": "\u{fffd}", "rawOutput": "7JmE66OMCg=="})).as_deref(), Some("완료\n"));
+        assert_eq!(text(json!({"output": "kept", "rawOutput": "not base64!"})).as_deref(), Some("kept"));
+        assert_eq!(text(json!({})), None);
     }
 
     #[cfg(windows)]
@@ -10024,6 +10066,20 @@ b");
     }
 
     #[test]
+    fn only_alt_arrows_jump_between_prompts() {
+        let renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        let request = |code, modifiers| prompt_jump_request(&renderer, &press(code, modifiers));
+        assert_eq!(request(KeyCode::Up, KeyModifiers::ALT), Some(true));
+        assert_eq!(request(KeyCode::Down, KeyModifiers::ALT), Some(false));
+        for modifiers in [KeyModifiers::NONE, KeyModifiers::CONTROL, KeyModifiers::ALT | KeyModifiers::SHIFT] {
+            assert_eq!(request(KeyCode::Up, modifiers), None);
+        }
+        assert_eq!(request(KeyCode::Left, KeyModifiers::ALT), None);
+        let inline = Renderer::new(ThemeKind::Dark, RenderMode::Inline);
+        assert_eq!(prompt_jump_request(&inline, &press(KeyCode::Up, KeyModifiers::ALT)), None);
+    }
+
+    #[test]
     fn page_keys_scroll_a_fullscreen_transcript_by_one_viewport() {
         let renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
 
@@ -10215,6 +10271,7 @@ b");
             // 역할마다 두지 않고 여기 한 번만 두어야 모든 역할이 결과 전 보고를 미룬다.
             assert!(rules.contains("give the full answer or report only after the result arrives"));
             assert!(rules.contains("Bold the key conclusion of each answer"));
+            assert!(rules.contains("`[Console]::OutputEncoding=[Text.Encoding]::UTF8;`"));
             assert!(!rules.contains("내장 브라우저 규칙"));
             assert!(!rules.contains("browser_*"));
             assert!(!rules.contains("Browser plugin"));

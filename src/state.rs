@@ -3684,7 +3684,7 @@ impl SessionPicker {
             ),
             lines,
             slider: None,
-            hint: "↑↓ navigate  Enter resume  Ctrl+A all projects  Esc cancel".to_owned(),
+            hint: "↑↓ move   Ctrl+A all projects   Enter resume   Esc cancel".to_owned(),
             style: OverlayStyle::CompactPanel,
             input: Some(&self.query),
             // The placeholder already says what the field is for; labelling the
@@ -3816,7 +3816,7 @@ impl HistoryPicker {
             title: format!("History · {}", filtered.len()),
             lines,
             slider: None,
-            hint: "↑↓ navigate  Enter use  Esc cancel".to_owned(),
+            hint: "↑↓ move   Enter use   Esc cancel".to_owned(),
             style: OverlayStyle::KeyboardOnlyCompactPanel,
             input: Some(&self.query),
             input_label: "",
@@ -12863,13 +12863,13 @@ impl AppState {
                     ""
                 } else if on_opencode {
                     tr(
-                        "/skills  Skill 목록 보기·선택\n",
-                        "/skills  Browse and select skills\n",
+                        "# Extensions\n/skills  Skill 목록 보기·선택\n\n",
+                        "# Extensions\n/skills  Browse and select skills\n\n",
                     )
                 } else {
                     tr(
-                        "/mcp [reconnect [NAME]|login NAME]  MCP 서버 탐색과 관리\n/plugins [install|uninstall|enable|disable NAME]  플러그인 탐색과 관리\n/plugins marketplace [add SOURCE|remove NAME|upgrade]  마켓플레이스 관리\n/reload-plugins  플러그인 변경을 현재 세션에 적용\n/skills [enable|disable NAME]  Skill 관리\n",
-                        "/mcp [reconnect [NAME]|login NAME]  Browse and manage MCP servers\n/plugins [install|uninstall|enable|disable NAME]  Browse and manage plugins\n/plugins marketplace [add SOURCE|remove NAME|upgrade]  Manage marketplaces\n/reload-plugins  Apply plugin changes to this session\n/skills [enable|disable NAME]  Manage skills\n",
+                        "# Extensions\n/mcp [reconnect [NAME]|login NAME]  MCP 서버 탐색과 관리\n/plugins [install|uninstall|enable|disable NAME]  플러그인 탐색과 관리\n/plugins marketplace [add SOURCE|remove NAME|upgrade]  마켓플레이스 관리\n/reload-plugins  플러그인 변경을 현재 세션에 적용\n/skills [enable|disable NAME]  Skill 관리\n\n",
+                        "# Extensions\n/mcp [reconnect [NAME]|login NAME]  Browse and manage MCP servers\n/plugins [install|uninstall|enable|disable NAME]  Browse and manage plugins\n/plugins marketplace [add SOURCE|remove NAME|upgrade]  Manage marketplaces\n/reload-plugins  Apply plugin changes to this session\n/skills [enable|disable NAME]  Manage skills\n\n",
                     )
                 };
                 let fast_help = if using_claude {
@@ -12894,8 +12894,8 @@ impl AppState {
                     BlockKind::System,
                     "Commands",
                     tr(
-                        format!("/provider [claude|codex|opencode|antigravity]  provider 선택\n/provider [claude|codex|opencode|antigravity] MODEL  provider와 모델 선택\n/model [MODEL] [EFFORT]  현재 provider의 모델과 effort 선택\n{provider_help}{fast_help}/auto-knowledge [on|off]  지식 자동 기록 켜기·끄기\n{effort_help}/Response [Expand|Collapse]  끝난 턴 접기\n/shell [hide|collapse|expand]  Shell 표시 방식\n/diff [hide|collapse|expand]  Diff 표시 방식\n/vibemode [off|on|super]  응답·Shell·Diff 표시 한 번에 설정\n/theme [minimal|soft|dark|gray|softpink|midnight]  화면 테마\n/language [korean|english]  화면 언어\n/skin  모델 색 스킨\n/agent [builder|planner|goal-runner|reviewer]  에이전트 역할 선택\n/statusline  하단 상태줄 항목 표시\n/side-panel  우측 사이드패널 열기·닫기\n{integration_help}/btw [MESSAGE]  임시 사이드 대화\n/compact  컨텍스트 압축\n/copy  마지막 답변 복사\n/worktree [NAME]  git 작업 트리에서 대화 이어 가기\n/resume [SESSION]  이전 세션 선택\n/continue  /resume 별칭\n{rename_help}/new  새 대화\n/clear  /new 별칭\n{login_help}/status  현재 설정\n/usage  사용 한도\n/quit  종료\n/exit  /quit 별칭\n\n$  Plugin·Skill·App 검색\n@  Plugin·Skill·파일·폴더 검색\nEsc 또는 Ctrl+C  실행 중단\nCtrl+Enter / Shift+Enter  줄바꿈\nTab  에이전트 역할 전환\nAlt+Enter  응답 중 프롬프트 대기열에 추가\nCtrl+Z / Ctrl+Y  입력 실행 취소·다시 실행\nCtrl+S  입력 초안 보관·되돌리기\nCtrl+R  프롬프트 이력 검색\nShift+Space 또는 Alt+W  작업 단계 접기/펴기\nAlt+P  우측 사이드패널 열기·닫기(폭은 패널 머리글의 [◀][▶])\nShift+Tab  Claude 권한 모드 전환"),
-                        format!("/provider [claude|codex|opencode|antigravity]  Select a provider\n/provider [claude|codex|opencode|antigravity] MODEL  Select a provider and model\n/model [MODEL] [EFFORT]  Select the current provider's model and effort\n{provider_help}{fast_help}/auto-knowledge [on|off]  Turn automatic knowledge recording on or off\n{effort_help}/Response [Expand|Collapse]  Collapse finished turns\n/shell [hide|collapse|expand]  Shell display\n/diff [hide|collapse|expand]  Diff display\n/vibemode [off|on|super]  Set response, shell, and diff display at once\n/theme [minimal|soft|dark|gray|softpink|midnight]  Screen theme\n/language [korean|english]  Screen language\n/skin  Model color skin\n/agent [builder|planner|goal-runner|reviewer]  Choose the agent role\n/statusline  Status line items\n/side-panel  Open or close the right side panel\n{integration_help}/btw [MESSAGE]  Ephemeral side conversation\n/compact  Compact the context\n/copy  Copy the last response\n/worktree [NAME]  Continue the conversation in a git worktree\n/resume [SESSION]  Pick an earlier session\n/continue  Alias for /resume\n{rename_help}/new  New conversation\n/clear  Alias for /new\n{login_help}/status  Current settings\n/usage  Usage limits\n/quit  Quit\n/exit  Alias for /quit\n\n$  Search plugins, skills, and apps\n@  Search plugins, skills, files, and folders\nEsc or Ctrl+C  Stop the run\nCtrl+Enter / Shift+Enter  New line\nTab  Switch the agent role\nAlt+Enter  Queue a prompt while a response runs\nCtrl+Z / Ctrl+Y  Undo or redo input\nCtrl+S  Stash or restore the input draft\nCtrl+R  Search prompt history\nShift+Space or Alt+W  Collapse or expand task steps\nAlt+P  Open or close the right side panel (resize with [◀][▶] in the panel header)\nShift+Tab  Switch the Claude permission mode"),
+                        format!("# Conversation\n/new  새 대화\n/clear  /new 별칭\n/resume [SESSION]  이전 세션 선택\n/continue  /resume 별칭\n{rename_help}/btw [MESSAGE]  임시 사이드 대화\n/compact  컨텍스트 압축\n/copy  마지막 답변 복사\n/worktree [NAME]  git 작업 트리에서 대화 이어 가기\n\n# Model and agent\n/provider [claude|codex|opencode|antigravity]  provider 선택\n/provider [claude|codex|opencode|antigravity] MODEL  provider와 모델 선택\n/model [MODEL] [EFFORT]  현재 provider의 모델과 effort 선택\n{effort_help}{fast_help}/agent [builder|planner|goal-runner|reviewer]  에이전트 역할 선택\n/auto-knowledge [on|off]  지식 자동 기록 켜기·끄기\n\n# Display\n/vibemode [off|on|super]  응답·Shell·Diff 표시 한 번에 설정\n/Response [Expand|Collapse]  끝난 턴 접기\n/shell [hide|collapse|expand]  Shell 표시 방식\n/diff [hide|collapse|expand]  Diff 표시 방식\n/theme [minimal|soft|dark|gray|softpink|midnight]  화면 테마\n/skin  모델 색 스킨\n/language [korean|english]  화면 언어\n/statusline  하단 상태줄 항목 표시\n/side-panel  우측 사이드패널 열기·닫기\n\n{integration_help}# Account and app\n{provider_help}{login_help}/usage  사용 한도\n/status  현재 설정\n/quit  종료\n/exit  /quit 별칭\n\n# Input\n$  Plugin·Skill·App 검색\n@  Plugin·Skill·파일·폴더 검색\nCtrl+Enter / Shift+Enter  줄바꿈\nAlt+Enter  응답 중 프롬프트 대기열에 추가\nCtrl+Z / Ctrl+Y  입력 실행 취소·다시 실행\nCtrl+S  입력 초안 보관·되돌리기\nCtrl+R  프롬프트 이력 검색\n\n# Keys\nEsc / Ctrl+C  실행 중단\nAlt+↑ / Alt+↓  이전, 다음 질문을 화면 맨 위로\nPageUp / PageDown  한 화면씩 스크롤\nCtrl+↓  맨 아래로\nTab  에이전트 역할 전환\nShift+Tab  Claude 권한 모드 전환\nShift+Space / Alt+W  작업 단계 접기/펴기\nAlt+P  우측 사이드패널 열기·닫기(폭은 패널 머리글의 [◀][▶])"),
+                        format!("# Conversation\n/new  New conversation\n/clear  Alias for /new\n/resume [SESSION]  Pick an earlier session\n/continue  Alias for /resume\n{rename_help}/btw [MESSAGE]  Ephemeral side conversation\n/compact  Compact the context\n/copy  Copy the last response\n/worktree [NAME]  Continue the conversation in a git worktree\n\n# Model and agent\n/provider [claude|codex|opencode|antigravity]  Select a provider\n/provider [claude|codex|opencode|antigravity] MODEL  Select a provider and model\n/model [MODEL] [EFFORT]  Select the current provider's model and effort\n{effort_help}{fast_help}/agent [builder|planner|goal-runner|reviewer]  Choose the agent role\n/auto-knowledge [on|off]  Turn automatic knowledge recording on or off\n\n# Display\n/vibemode [off|on|super]  Set response, shell, and diff display at once\n/Response [Expand|Collapse]  Collapse finished turns\n/shell [hide|collapse|expand]  Shell display\n/diff [hide|collapse|expand]  Diff display\n/theme [minimal|soft|dark|gray|softpink|midnight]  Screen theme\n/skin  Model color skin\n/language [korean|english]  Screen language\n/statusline  Status line items\n/side-panel  Open or close the right side panel\n\n{integration_help}# Account and app\n{provider_help}{login_help}/usage  Usage limits\n/status  Current settings\n/quit  Quit\n/exit  Alias for /quit\n\n# Input\n$  Search plugins, skills, and apps\n@  Search plugins, skills, files, and folders\nCtrl+Enter / Shift+Enter  New line\nAlt+Enter  Queue a prompt while a response runs\nCtrl+Z / Ctrl+Y  Undo or redo input\nCtrl+S  Stash or restore the input draft\nCtrl+R  Search prompt history\n\n# Keys\nEsc / Ctrl+C  Stop the run\nAlt+↑ / Alt+↓  Bring the previous or next prompt to the top\nPageUp / PageDown  Scroll one screen\nCtrl+↓  Go to the bottom\nTab  Switch the agent role\nShift+Tab  Switch the Claude permission mode\nShift+Space / Alt+W  Collapse or expand task steps\nAlt+P  Open or close the right side panel (resize with [◀][▶] in the panel header)"),
                     ),
                 ));
                 Action::None
@@ -15303,15 +15303,15 @@ impl AppState {
                 }
                 let tabs = !self.favorite_model_indices().is_empty();
                 let hint = if query.is_some() && *search_focused {
-                    "Type to search  ·  ←→ cursor  ·  ↓ model  ·  Enter to continue  ·  Esc to cancel"
+                    "Type to search   ←→ cursor   ↓ model   Enter continue   Esc cancel"
                 } else if query.is_some() && tabs {
-                    "Type to search  ·  ↑↓ model  ·  ←→ tab  ·  Space ★  ·  Enter to continue  ·  Esc to cancel"
+                    "Type to search   ↑↓ model   ←→ tab   Space ★   Enter continue   Esc cancel"
                 } else if query.is_some() {
-                    "Type to search  ·  ↑↓ model  ·  Space ★  ·  Enter to continue  ·  Esc to cancel"
+                    "Type to search   ↑↓ model   Space ★   Enter continue   Esc cancel"
                 } else if tabs {
-                    "↑↓ model  ·  ←→ tab  ·  Space ★  ·  Enter to continue  ·  Esc to cancel"
+                    "↑↓ model   ←→ tab   Space ★   Enter continue   Esc cancel"
                 } else {
-                    "↑↓ model  ·  Space ★  ·  Enter to continue  ·  Esc to cancel"
+                    "↑↓ model   Space ★   Enter continue   Esc cancel"
                 };
                 // With nothing starred there is only the full list, so no tabs.
                 let title = if !tabs {
@@ -15391,7 +15391,7 @@ impl AppState {
                     title: "Apply to".to_owned(),
                     lines,
                     slider: None,
-                    hint: "1-2 select  ·  ↑↓ navigate  ·  Enter to apply  ·  Esc to cancel"
+                    hint: "↑↓ move   1-2 select   Enter apply   Esc cancel"
                         .to_owned(),
                     style: OverlayStyle::Picker,
                     input: None,
@@ -15406,13 +15406,13 @@ impl AppState {
             } => {
                 let model = self.effort_picker_model(*model_index)?;
                 let mut slider = effort_slider(model, *effort_index);
-                let mut hint = "←→ to adjust  ·  Enter to confirm  ·  Esc to cancel";
+                let mut hint = "←→ adjust   Enter confirm   Esc cancel";
                 if model_index.is_none() && has_ultracode(model) {
                     // Phase 0 leaves the band off the badge, so a finished sweep holds still.
                     slider.ultracode = Some(
                         ultracode.then(|| self.ultracode_shimmer_phase().unwrap_or(0.0)),
                     );
-                    hint = "←→ to adjust  ·  Tab ultracode  ·  Enter to confirm  ·  Esc to cancel";
+                    hint = "←→ adjust   Tab ultracode   Enter confirm   Esc cancel";
                 }
                 Some(OverlayView {
                     closable: true,
@@ -15437,7 +15437,7 @@ impl AppState {
                     })
                     .collect(),
                 slider: None,
-                hint: "1-4 Select  ·  ↑↓ Move  ·  Enter Use  ·  Space Toggle connection  ·  Esc Close"
+                hint: "↑↓ move   1-4 select   Space toggle connection   Enter use   Esc close"
                     .to_owned(),
                 style: OverlayStyle::Picker,
                 input: None,
@@ -15464,7 +15464,7 @@ impl AppState {
                     })
                     .collect(),
                 slider: None,
-                hint: "1-4 Select  ·  ↑↓ Move  ·  Enter Use  ·  Esc Close".to_owned(),
+                hint: "↑↓ move   1-4 select   Enter use   Esc close".to_owned(),
                 style: OverlayStyle::Picker,
                 input: None,
                 input_label: "",
@@ -15484,7 +15484,7 @@ impl AppState {
                     detail: setting.detail(*selected),
                     ultracode: None,
                 }),
-                hint: "←→ to adjust  ·  Enter to confirm  ·  Esc to cancel".to_owned(),
+                hint: "←→ adjust   Enter confirm   Esc cancel".to_owned(),
                 style: OverlayStyle::Picker,
                 input: None,
                 input_label: "",
@@ -15556,14 +15556,14 @@ impl AppState {
                     slider: None,
                     hint: if *tab == 4 {
                         if retry.is_some() {
-                            "←→ category  ·  ↑↓ move  ·  R unmark  ·  Esc retry & close".to_owned()
+                            "←→ category   ↑↓ move   R unmark   Esc retry & close".to_owned()
                         } else {
-                            "←→ category  ·  ↑↓ move  ·  R retry  ·  Esc close".to_owned()
+                            "←→ category   ↑↓ move   R retry   Esc close".to_owned()
                         }
                     } else if *rules_locked {
-                        "←→ category  ·  ↑↓ move  ·  Managed rules only  ·  Esc close".to_owned()
+                        "Managed rules only   ←→ category   ↑↓ move   Esc close".to_owned()
                     } else {
-                        "←→ category  ·  ↑↓ move  ·  A add  ·  D remove  ·  Esc close".to_owned()
+                        "←→ category   ↑↓ move   A add   D remove   Esc close".to_owned()
                     },
                     style: OverlayStyle::CompactPanel,
                     input: None,
@@ -15585,7 +15585,7 @@ impl AppState {
                         detail: None,
                         ultracode: None,
                     }),
-                    hint: "←→ move  ·  Enter select  ·  Esc back".to_owned(),
+                    hint: "←→ move   Enter select   Esc back".to_owned(),
                     style: OverlayStyle::Picker,
                     input: None,
                     input_label: "",
@@ -15604,7 +15604,7 @@ impl AppState {
                 ),
                 lines: Vec::new(),
                 slider: None,
-                hint: "Enter save  ·  Esc back".to_owned(),
+                hint: "Enter save   Esc back".to_owned(),
                 style: OverlayStyle::Panel,
                 input: Some(editor),
                 input_label: if behavior == "directory" { "Directory" } else { "Rule" },
@@ -15635,7 +15635,7 @@ impl AppState {
                         })
                         .collect(),
                     slider: None,
-                    hint: "1-2 Select  ·  ↑↓ Move  ·  Enter Use  ·  Esc Close".to_owned(),
+                    hint: "↑↓ move   1-2 select   Enter use   Esc close".to_owned(),
                     style: OverlayStyle::Picker,
                     input: None,
                     input_label: "",
@@ -15654,9 +15654,9 @@ impl AppState {
                 }],
                 slider: None,
                 hint: if *select_all {
-                    "All selected · Type or paste to replace  ·  Esc cancel"
+                    "All selected, type or paste to replace   Esc cancel"
                 } else {
-                    "Enter save  ·  Esc cancel"
+                    "Enter save   Esc cancel"
                 }
                 .to_owned(),
                 style: OverlayStyle::Question,
@@ -15679,7 +15679,7 @@ impl AppState {
                         detail: Some(vibe.picker_detail().to_owned()),
                         ultracode: None,
                     }),
-                    hint: "←→ Move  ·  Enter Apply  ·  Esc Cancel".to_owned(),
+                    hint: "←→ move   Enter apply   Esc cancel".to_owned(),
                     style: OverlayStyle::Picker,
                     input: None,
                     input_label: "",
@@ -15711,7 +15711,7 @@ impl AppState {
                     })
                     .collect(),
                 slider: None,
-                hint: "↑↓ navigate  ·  Space toggle  ·  Enter/Esc close".to_owned(),
+                hint: "↑↓ move   Space toggle   Enter/Esc close".to_owned(),
                 style: OverlayStyle::Picker,
                 input: None,
                 input_label: "",
@@ -15750,14 +15750,14 @@ impl AppState {
                     muted: true,
                 });
                 let hint = if provider.is_none() {
-                    "OpenCode · Read only  ·  Move ↑↓  ·  Select Space/Enter  ·  Close Esc".to_owned()
+                    "OpenCode, Read only   ↑↓ move   Space/Enter select   Esc close".to_owned()
                 } else if let Some(notice) = notice.as_deref() {
-                    format!("Status · {notice}  ·  Move ↑↓  ·  Toggle Space/Enter  ·  Close Esc")
+                    format!("Status: {notice}   ↑↓ move   Space/Enter toggle   Esc close")
                 } else if !errors.is_empty() {
-                    format!("{} errors  ·  Move ↑↓  ·  Toggle Space/Enter  ·  Close Esc", errors.len())
+                    format!("{} errors   ↑↓ move   Space/Enter toggle   Esc close", errors.len())
                 } else {
                     format!(
-                        "Provider {} ←→  ·  Move ↑↓  ·  Toggle Space/Enter  ·  Close Esc",
+                        "←→ provider {}   ↑↓ move   Space/Enter toggle   Esc close",
                         if *provider == Some(SkillProvider::Claude) {
                             "Claude"
                         } else {
@@ -15795,7 +15795,7 @@ impl AppState {
                     })
                     .collect(),
                 slider: None,
-                hint: "1-6 select   ↑↓ navigate   Enter apply   Esc cancel".to_owned(),
+                hint: "↑↓ move   1-6 select   Enter apply   Esc cancel".to_owned(),
                 style: OverlayStyle::Picker,
                 input: None,
                 input_label: "",
@@ -15823,7 +15823,7 @@ impl AppState {
                         })
                         .collect(),
                     slider: None,
-                    hint: "1-9, 0 select   ↑↓ navigate   Enter apply   Esc cancel".to_owned(),
+                    hint: "↑↓ move   0-9 select   Enter apply   Esc cancel".to_owned(),
                     style: OverlayStyle::Picker,
                     input: None,
                     input_label: "",
@@ -15843,7 +15843,7 @@ impl AppState {
                     muted: !*invalid,
                 }],
                 slider: None,
-                hint: "Enter Next  ·  Ctrl+U Clear  ·  Esc Cancel".to_owned(),
+                hint: "Ctrl+U clear   Enter next   Esc cancel".to_owned(),
                 closable: true,
                 style: OverlayStyle::ManagementPanel,
                 input: Some(editor),
@@ -15871,7 +15871,7 @@ impl AppState {
                         })
                         .collect(),
                     slider: None,
-                    hint: "1-2 select  ·  ↑↓ navigate  ·  Enter to apply  ·  Esc to cancel"
+                    hint: "↑↓ move   1-2 select   Enter apply   Esc cancel"
                         .to_owned(),
                     style: OverlayStyle::Picker,
                     input: None,
@@ -15938,7 +15938,7 @@ impl AppState {
                     title: format!("{provider_name} · OAuth"),
                     lines,
                     slider: None,
-                    hint: "O Open browser  Enter Send code  Esc Cancel".to_owned(),
+                    hint: "O open browser   Enter send code   Esc cancel".to_owned(),
                     closable: false,
                     style: OverlayStyle::KeyboardOnlyPanel,
                     input: Some(editor),
@@ -16008,9 +16008,9 @@ impl AppState {
                     lines,
                     slider: None,
                     hint: if *confirming {
-                        "Enter or Same Number Again to Allow   Esc Decline"
+                        "Enter allow (or same number again)   Esc decline"
                     } else {
-                        "1-9 Pick   ↑↓ Select   Enter Confirm   Esc Decline"
+                        "↑↓ move   1-9 pick   Enter confirm   Esc decline"
                     }.to_owned(),
                     style: OverlayStyle::Panel,
                     input: None,
@@ -16048,7 +16048,7 @@ impl AppState {
                     title: "MCP approval".to_owned(),
                     lines,
                     slider: None,
-                    hint: "1-9 Pick   ↑↓ Select   Enter Confirm   Esc Cancel".to_owned(),
+                    hint: "↑↓ move   1-9 pick   Enter confirm   Esc cancel".to_owned(),
                     style: OverlayStyle::KeyboardOnlyPanel,
                     input: None,
                     input_label: "",
@@ -16158,12 +16158,12 @@ impl AppState {
                     lines,
                     slider: None,
                     hint: if text_input {
-                        "Enter next   Alt+D decline   Esc cancel".to_owned()
+                        "Alt+D decline   Enter next   Esc cancel".to_owned()
                     } else if matches!(&field.kind, McpFieldKind::MultiSelect { .. }) {
-                        "↑↓ move   Space toggle   Enter next   Alt+D decline   Esc cancel"
+                        "↑↓ move   Space toggle   Alt+D decline   Enter next   Esc cancel"
                             .to_owned()
                     } else {
-                        "↑↓ select   Enter next   Alt+D decline   Esc cancel".to_owned()
+                        "↑↓ move   Alt+D decline   Enter next   Esc cancel".to_owned()
                     },
                     style: OverlayStyle::KeyboardOnlyPanel,
                     input: text_input.then_some(&form.editor),
@@ -16207,7 +16207,7 @@ impl AppState {
                     },
                 ],
                 slider: None,
-                hint: "o open   Enter continue   n decline   Esc cancel".to_owned(),
+                hint: "O open   N decline   Enter continue   Esc cancel".to_owned(),
                 style: OverlayStyle::KeyboardOnlyPanel,
                 input: None,
                 input_label: "",
@@ -16226,7 +16226,7 @@ impl AppState {
                     })
                     .collect(),
                 slider: None,
-                hint: "↑↓ select   Enter confirm   Esc cancel".to_owned(),
+                hint: "↑↓ move   Enter confirm   Esc cancel".to_owned(),
                 style: OverlayStyle::Panel,
                 input: None,
                 input_label: "",
@@ -16329,7 +16329,7 @@ impl AppState {
                     title: "Request blocked".to_owned(),
                     lines,
                     slider: None,
-                    hint: "↑↓ select   Enter confirm   Esc close".to_owned(),
+                    hint: "↑↓ move   Enter confirm   Esc close".to_owned(),
                     style: OverlayStyle::KeyboardOnlyPanel,
                     input: None,
                     input_label: "",
@@ -16423,22 +16423,22 @@ impl AppState {
                     slider: None,
                     hint: {
                         let steps = if questions.len() > 1 {
-                            " · Tab/←→ Next question"
+                            "   Tab/←→ next question"
                         } else {
                             ""
                         };
                         if self.async_answer_waiting_for_stop() {
                             tr(
-                                "작업 중단 확인 후 답변을 전송합니다 · Esc 취소",
-                                "Sends the answer once the stop is confirmed · Esc cancel",
+                                "작업 중단 확인 후 답변을 전송합니다   Esc 취소",
+                                "Sends the answer once the stop is confirmed   Esc cancel",
                             )
                             .to_owned()
                         } else if text_focused {
-                            "Enter Send · Esc Cancel".to_owned()
+                            "Enter send   Esc cancel".to_owned()
                         } else if question.multi_select {
-                            format!("Space Select · Enter Confirm · ↑/↓ Move{steps} · Esc Cancel")
+                            format!("↑↓ move{steps}   Space select   Enter confirm   Esc cancel")
                         } else {
-                            format!("Enter Select · ↑/↓ Move{steps} · Esc Cancel")
+                            format!("↑↓ move{steps}   Enter select   Esc cancel")
                         }
                     },
                     style: if self.async_answer_waiting_for_stop() {
@@ -16773,11 +16773,11 @@ impl AppState {
         let provider = ModelProvider::from_model(self.selected_model_name());
         let hint = if target.sigil == '@' {
             Some(format!(
-                "←/→ mode  ·  {}  ·  Enter/Tab insert  ·  Esc close",
+                "←→ mode   {}   Enter/Tab insert   Esc close",
                 self.completion_mode.label()
             ))
         } else {
-            Some("←/→ source  ·  Enter/Tab insert  ·  Esc close".to_owned())
+            Some("←→ source   Enter/Tab insert   Esc close".to_owned())
         };
         let panel_title = if target.sigil == '@' {
             "Mentions"
@@ -18319,9 +18319,9 @@ impl AppState {
                 hint: if empty {
                     "Esc close"
                 } else if self.tasks_stoppable() {
-                    "↑↓ select  /  Enter view  /  x stop  /  Esc close"
+                    "↑↓ move   X stop   Enter view   Esc close"
                 } else {
-                    "↑↓ select  /  Enter view  /  Esc close"
+                    "↑↓ move   Enter view   Esc close"
                 }
                 .to_owned(),
                 style: OverlayStyle::Picker,
@@ -18380,13 +18380,13 @@ impl AppState {
             // 순정처럼 돌아갈 목록이 있을 때만 ←, 도는 중일 때만 x를 안내한다.
             hint: [
                 self.task_list_reachable().then_some("← back"),
-                (running && self.tasks_stoppable()).then_some("x stop"),
+                (running && self.tasks_stoppable()).then_some("X stop"),
                 Some("Esc close"),
             ]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
-            .join("  /  "),
+            .join("   "),
             style: OverlayStyle::KeyboardOnlyPicker,
             input: None,
             input_label: "",
@@ -24027,6 +24027,14 @@ mod tests {
         assert!(help.body.contains("Tab"));
         assert!(!help.body.contains("/tip"));
         assert!(!help.body.contains("/whatsnew"));
+        // 모든 줄은 묶음 제목이나 `이름  설명`이고, 묶음 사이에만 빈 줄이 하나씩 있다.
+        let body = &help.body;
+        assert!(body.starts_with("# ") && !body.contains("\n\n\n") && !body.ends_with('\n'), "{body}");
+        for section in body.split("\n\n") {
+            let mut rows = section.lines();
+            assert!(rows.next().is_some_and(|row| row.starts_with("# ")), "{section}");
+            assert!(rows.clone().count() > 0 && rows.all(|row| row.contains("  ")), "{section}");
+        }
     }
 
     #[test]
@@ -29113,7 +29121,7 @@ mod tests {
         assert!(!state.status_line().background_tasks_selected, "Esc goes back to the prompt");
         state.handle_key(KeyEvent::from(KeyCode::Down));
         state.handle_key(KeyEvent::from(KeyCode::Enter));
-        assert!(state.view().overlay.expect("the list").hint.contains("x stop"));
+        assert!(state.view().overlay.expect("the list").hint.contains("X stop"));
         assert!(!state.status_line().background_tasks_selected);
 
         state.handle_key(KeyEvent::from(KeyCode::Down));
@@ -29121,7 +29129,7 @@ mod tests {
         assert!(matches!(stop, Action::StopTask(id) if id == "b"));
         state.handle_key(KeyEvent::from(KeyCode::Up));
         state.handle_key(KeyEvent::from(KeyCode::Enter));
-        assert!(state.view().overlay.expect("details").hint.starts_with("← back  /  x stop"));
+        assert!(state.view().overlay.expect("details").hint.starts_with("← back   X stop"));
         let stop = state.handle_key(KeyEvent::from(KeyCode::Char('ㅌ')));
         assert!(matches!(stop, Action::StopTask(id) if id == "a"));
         state.handle_notification("turn/subagents/updated", &json!({ "subagents": [] }));
@@ -29133,7 +29141,7 @@ mod tests {
         state.set_task_output("a", "\n[killed]\n".to_owned());
         let overlay = state.view().overlay.expect("the details stay");
         assert_eq!(overlay.lines[0].text, "Status: stopped");
-        assert!(!overlay.hint.contains("x stop"));
+        assert!(!overlay.hint.contains("X stop"));
         assert!(matches!(state.handle_key(KeyEvent::from(KeyCode::Char('x'))), Action::None));
         state.handle_key(KeyEvent::from(KeyCode::Enter));
         assert!(state.view().overlay.is_none(), "Enter closes the details");
@@ -29144,7 +29152,7 @@ mod tests {
             &json!({ "subagents": [{ "id": "c", "name": "Bash", "backgroundTask": true }] }),
         );
         state.open_background_tasks();
-        assert_eq!(state.view().overlay.expect("details").hint, "x stop  /  Esc close");
+        assert_eq!(state.view().overlay.expect("details").hint, "X stop   Esc close");
         state.handle_key(KeyEvent::from(KeyCode::Left));
         assert_eq!(state.view().overlay.expect("still details").title, "Shell details");
     }
@@ -29312,10 +29320,10 @@ mod tests {
             ] }),
         );
         state.open_background_tasks();
-        assert_eq!(state.view().overlay.expect("the list").hint, "↑↓ select  /  Enter view  /  Esc close");
+        assert_eq!(state.view().overlay.expect("the list").hint, "↑↓ move   Enter view   Esc close");
         assert!(matches!(state.handle_key(KeyEvent::from(KeyCode::Char('x'))), Action::None));
         state.handle_key(KeyEvent::from(KeyCode::Enter));
-        assert_eq!(state.view().overlay.expect("details").hint, "← back  /  Esc close");
+        assert_eq!(state.view().overlay.expect("details").hint, "← back   Esc close");
         assert!(matches!(state.handle_key(KeyEvent::from(KeyCode::Char('x'))), Action::None));
     }
 
@@ -30775,7 +30783,7 @@ mod tests {
         assert!(overlay.lines[0].selected);
         assert!(matches!(overlay.style, OverlayStyle::Panel));
         assert!(overlay.lines.iter().all(|line| !line.muted));
-        assert_eq!(overlay.hint, "↑↓ select   Enter confirm   Esc cancel");
+        assert_eq!(overlay.hint, "↑↓ move   Enter confirm   Esc cancel");
 
         state.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         let confirmed = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -37982,7 +37990,7 @@ mod tests {
         ));
         let overlay = state.overlay_view().expect("approval selection");
         assert!(overlay.lines[3].selected);
-        assert_eq!(overlay.hint, "1-9 Pick   ↑↓ Select   Enter Confirm   Esc Decline");
+        assert_eq!(overlay.hint, "↑↓ move   1-9 pick   Enter confirm   Esc decline");
         match state.handle_key(KeyEvent::from(KeyCode::Enter)) {
             Action::RpcResponse { result, .. } => {
                 assert_eq!(
@@ -41427,7 +41435,7 @@ mod tests {
                 .iter()
                 .any(|line| line.text.contains("Always allow in this project"))
         );
-        assert_eq!(overlay.hint, "1-9 Pick   ↑↓ Select   Enter Confirm   Esc Decline");
+        assert_eq!(overlay.hint, "↑↓ move   1-9 pick   Enter confirm   Esc decline");
 
         let mut state = test_state();
         state.begin_server_request(
@@ -41445,7 +41453,7 @@ mod tests {
                 line.text.ends_with(". Always allow in this project: Bash(npm test)")
             })
         );
-        assert_eq!(overlay.hint, "1-9 Pick   ↑↓ Select   Enter Confirm   Esc Decline");
+        assert_eq!(overlay.hint, "↑↓ move   1-9 pick   Enter confirm   Esc decline");
     }
 
     #[test]
@@ -41484,7 +41492,7 @@ mod tests {
             ));
             assert_eq!(
                 state.overlay_view().expect("confirmation").hint,
-                "Enter or Same Number Again to Allow   Esc Decline"
+                "Enter allow (or same number again)   Esc decline"
             );
             match state.handle_key(KeyEvent::from(KeyCode::Enter)) {
                 Action::RpcResponse { result, .. } => {

@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { createReadStream, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve as resolvePath, sep } from "node:path";
@@ -556,6 +556,34 @@ function visibleSession(id) {
 
 function rawSession(id) {
   return id.startsWith("claude:") ? id.slice("claude:".length) : id;
+}
+
+const TASK_OUTPUT_TAIL = 8192;
+
+/**
+ * getTaskOutput은 출력을 UTF-8로만 풀어, PowerShell과 cmd가 CP949로 쓴 한글을 되돌릴 수
+ * 없게 깨뜨린다. CLI가 그 출력을 모으는 파일의 같은 끝부분을 바이트 그대로 읽는다.
+ */
+async function rawTaskOutput(sessionId, taskId, root = join(process.env.CLAUDE_CODE_TMPDIR || tmpdir(), "claude")) {
+  if (!/^[\w-]+$/.test(taskId) || !/^[\w-]+$/.test(sessionId)) return null;
+  for (const project of await readdir(root).catch(() => [])) {
+    const file = await open(join(root, project, sessionId, "tasks", `${taskId}.output`)).catch(() => null);
+    if (!file) continue;
+    try {
+      const { size } = await file.stat();
+      const start = Math.max(0, size - TASK_OUTPUT_TAIL);
+      const { buffer, bytesRead } = await file.read(Buffer.alloc(size - start), 0, size - start, start);
+      const tail = buffer.subarray(0, bytesRead);
+      // 글자 중간에서 시작하면 그 줄의 나머지까지 어긋나므로 잘린 첫 줄은 버린다.
+      const whole = tail.subarray(tail.indexOf(10) + 1);
+      return start && whole.length ? whole : tail;
+    } catch {
+      return null;
+    } finally {
+      await file.close().catch(() => {});
+    }
+  }
+  return null;
 }
 
 /** Follows the rename chain from an id the host still remembers to the live one. */
@@ -2477,13 +2505,21 @@ function desktopSource(source = DESKTOP_SOURCE) {
   return { DEVEZ_DESKTOP_SOURCE: code.slice(0, 30_000), DEVEZ_DESKTOP_SOURCE_2: code.slice(30_000) };
 }
 
+/** Windows PowerShell은 도우미가 뜨기 전에 난 오류를 UTF-8이 아니라 CP949로 쓴다. */
+function consoleText(bytes) {
+  for (const encoding of ["utf-8", "euc-kr"]) {
+    try { return new TextDecoder(encoding, { fatal: true }).decode(bytes); } catch { /* 다음 인코딩으로 푼다. */ }
+  }
+  return bytes.toString("utf8");
+}
+
 function startDesktopHelper() {
   const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const child = spawn(powershell, [
     "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(DESKTOP_HELPER, "utf16le").toString("base64"),
   ], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...desktopSource() } });
   const waiting = [];
-  let stderr = "";
+  let stderr = Buffer.alloc(0);
   const send = (command) => new Promise((resolve, reject) => {
     // A helper that stops answering would hold every later action, so restart it.
     const timer = setTimeout(() => child.kill(), 60_000);
@@ -2498,9 +2534,9 @@ function startDesktopHelper() {
     }
   };
   child.stdin.on("error", () => {});
-  child.stderr.on("data", (chunk) => { stderr = `${stderr}${chunk}`.slice(-2000); });
+  child.stderr.on("data", (chunk) => { stderr = Buffer.concat([stderr, chunk]).subarray(-2000); });
   child.on("error", stop);
-  child.on("exit", () => stop(new Error(`The Windows desktop helper stopped. ${firstLine(stderr, 300)}`.trim())));
+  child.on("exit", () => stop(new Error(`The Windows desktop helper stopped. ${firstLine(consoleText(stderr), 300)}`.trim())));
   createInterface({ input: child.stdout }).on("line", (line) => {
     const pending = waiting.shift();
     if (!pending) return;
@@ -7279,7 +7315,9 @@ async function dispatch(method, params = {}) {
     }
     if (!session || !taskId || typeof session.query.getTaskOutput !== "function") return {};
     const result = await withSessionQuery(session, (query) => query.getTaskOutput(taskId));
-    return { output: String(result?.output ?? "") };
+    const output = String(result?.output ?? "");
+    const rawOutput = output.includes("\ufffd") ? await rawTaskOutput(liveSessionId(params.sessionId), taskId) : null;
+    return rawOutput ? { output, rawOutput: rawOutput.toString("base64") } : { output };
   }
   if (method === "session/watchSubagent") {
     const session = lookupSession(params.sessionId);
@@ -8410,6 +8448,32 @@ async function runSelfTest() {
   if (shellOutput.output !== "tick 3\n" || outputReads.join() !== "bash-1,bash-2,bash-3" || "output" in unknownOutput
     || placeholderOutput.output !== "tick 3\n") {
     throw new Error(`Claude task output self-test failed: ${outputReads}`);
+  }
+  if (consoleText(Buffer.from([0xc7, 0xd1, 0xb1, 0xdb])) !== "한글" || consoleText(Buffer.from("한글")) !== "한글"
+    || consoleText(Buffer.from([0x61, 0xff])) !== "a\ufffd") {
+    throw new Error("Windows PowerShell error decoding self-test failed");
+  }
+  // CP949 출력은 CLI가 깨뜨린 글자 대신 원본 파일의 끝부분을 바이트로 넘긴다.
+  const taskRoot = join(tmpdir(), `devez-task-output-self-test-${randomUUID()}`);
+  try {
+    const taskDir = join(taskRoot, "project", "session-1", "tasks");
+    await mkdir(taskDir, { recursive: true });
+    await mkdir(join(taskRoot, "another-project"));
+    const korean = Buffer.from([0xc7, 0xd1, 0xb1, 0xdb, 0x0a]);
+    await writeFile(join(taskDir, "short.output"), korean);
+    await writeFile(join(taskDir, "long.output"), Buffer.concat(Array(2000).fill(korean)));
+    await writeFile(join(taskDir, "one-line.output"), `${"x".repeat(9000)}\n`);
+    const long = await rawTaskOutput("session-1", "long", taskRoot);
+    if (!korean.equals(await rawTaskOutput("session-1", "short", taskRoot) ?? Buffer.alloc(0))
+      || long?.length !== 8190 || !korean.equals(long.subarray(0, 5))
+      || (await rawTaskOutput("session-1", "one-line", taskRoot))?.length !== 8192
+      || await rawTaskOutput("session-1", "missing", taskRoot) !== null
+      || await rawTaskOutput("session-1", "../tasks/short", taskRoot) !== null
+      || await rawTaskOutput("session-1", "short", join(taskRoot, "missing")) !== null) {
+      throw new Error("Claude raw task output self-test failed");
+    }
+  } finally {
+    await rm(taskRoot, { recursive: true, force: true });
   }
   // 작업 창의 x도 행 id를 SDK 작업 id로 바꿔 멈춘다. 작업 id를 모르거나 세션이 없으면 멈춘 척하지 않는다.
   const stops = [];

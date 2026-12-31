@@ -31,7 +31,7 @@ pub fn uncommitted(cwd: &Path) -> Vec<FileDiff> {
     if !output.status.success() {
         return Vec::new();
     }
-    parse(&String::from_utf8_lossy(&output.stdout))
+    parse(&crate::output_text::file_content(&output.stdout))
 }
 
 fn parse(diff: &str) -> Vec<FileDiff> {

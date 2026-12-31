@@ -2669,16 +2669,43 @@ impl Renderer {
         if !found {
             return false;
         }
-        let target_start = preceding_lines.len();
-        let max_back = self
-            .fullscreen_transcript_len()
-            .saturating_sub(self.last_transcript_rows);
-        let target = max_back.saturating_sub(target_start.min(max_back));
-        let moved = target != self.scroll_back || self.fold_gap() > 0;
-        self.scroll_back = target;
+        self.bring_row_to_top(preceding_lines.len(), self.fullscreen_transcript_len())
+    }
+
+    /// `Alt+↑`와 `Alt+↓`: 지금 맨 위에 보이는 줄의 앞이나 뒤에 있는 가장 가까운 질문을
+    /// 본문 맨 위에 맞춘다. 본문은 Updated Plan 아래에서 시작하므로 계획이 떠 있으면
+    /// 질문은 그 바로 아래에 선다. 뒤에 질문이 더 없으면 맨 아래로 간다.
+    pub fn scroll_by_prompt(&mut self, previous: bool) -> bool {
+        self.wheel_drain = None;
+        if self.last_transcript_rows == 0 {
+            return false;
+        }
+        let lines = &self.fullscreen_display_lines;
+        // 키를 누르고 있으면 다음 화면을 그리기 전에 또 들어오므로, 가려던 줄부터 센다.
+        let top = self.history_view_start_anchor.unwrap_or(self.last_transcript_start);
+        let row = if previous {
+            (0..top.min(lines.len())).rev().find(|row| starts_prompt(lines, *row))
+        } else {
+            (top + 1..lines.len()).find(|row| starts_prompt(lines, *row))
+        };
+        match row {
+            Some(row) => self.bring_row_to_top(row, lines.len()),
+            None if previous => false,
+            None => self.scroll_to_bottom(),
+        }
+    }
+
+    /// 본문 `row`번째 줄을 맨 위에 맞춘다. 끝에 가까우면 남은 줄이 허락하는 만큼만 올린다.
+    fn bring_row_to_top(&mut self, row: usize, transcript_len: usize) -> bool {
+        let target = scroll_back_for_transcript_start(transcript_len, self.last_transcript_rows, row);
+        if target == self.scroll_back && self.fold_gap() == 0 {
+            return false;
+        }
+        // 맨 아래를 벗어나면 본문이 한 줄 줄어 `scroll_back`만으로는 첫 줄이 잘리므로 줄 번호로
+        // 맞춘다. `scroll_back`은 새 글이 함께 들어와 그 번호를 버리는 화면에서 쓴다.
+        let moved = self.scroll_to_row(row);
         if moved {
-            self.release_view_anchors();
-            self.clear_selection();
+            self.scroll_back = target;
         }
         moved
     }
@@ -5769,7 +5796,7 @@ fn paint_text_into_frame(
     background: Option<Rgb>,
     selected_columns: Option<&Range<usize>>,
     hovered_columns: Option<&Range<usize>>,
-    bold_hover: Option<Tone>,
+    hover_tone: Option<Tone>,
 ) {
     for (unit, width) in display_units(text) {
         let end = column.saturating_add(width);
@@ -5778,16 +5805,16 @@ fn paint_text_into_frame(
         let mut style = cell_style(
             tone,
             bold,
-            if hovered && bold_hover.is_none() {
+            if hovered && hover_tone.is_none() {
                 Some(theme::palette().hover_bg)
             } else {
                 background
             },
             selected,
         );
-        if hovered && let Some(hover_tone) = bold_hover {
+        if hovered && let Some(hover_tone) = hover_tone {
             style.bold = true;
-            if tone == Tone::Muted {
+            if tone == Tone::Muted || hover_tone != Tone::Plain {
                 style.foreground = tone_rgb(hover_tone);
             }
         }
@@ -5905,13 +5932,15 @@ fn paint_line_into_frame(
     } else {
         (line, hovered_columns)
     };
-    // 단계 선택 줄은 밝은 글자, 접기 줄은 `Point` 색 글자로 배경 없이 굵게 마우스가 올라간 곳을 가리킨다.
-    let bold_hover = line.pick.as_ref().and_then(|regions| {
-        regions.0.iter().find_map(|(_, _, pick)| match pick {
-            Pick::Effort(_) | Pick::Ultracode => Some(Tone::Plain),
-            Pick::History(_) => Some(CONCLUSION_TONE),
-            _ => None,
-        })
+    // 배경 대신 굵은 글자로 마우스가 올라간 곳을 가리키는 항목이다. 단계 선택은 밝은 색,
+    // 접기 줄과 Shell, 파일 변경 제목, 사이드패널 단추는 `Point` 색을 쓴다.
+    let hover_tone = hovered_columns.as_ref().and_then(|hovered| {
+        match line.pick.as_ref().and_then(|regions| regions.at(hovered.start)) {
+            Some(Pick::Effort(_) | Pick::Ultracode) => Some(Tone::Plain),
+            Some(Pick::History(_) | Pick::SidePanelToggle) => Some(CONCLUSION_TONE),
+            Some(_) => None,
+            None => line.tool_heading.map(|_| CONCLUSION_TONE),
+        }
     });
     let question_card = is_question_card_line(line);
     let background = if question_card { Some(theme::palette().user_prompt_bg) } else { row_background(line.tone) };
@@ -5993,7 +6022,7 @@ fn paint_line_into_frame(
         prefix_background,
         selected_columns.as_ref(),
         text_hovered_columns,
-        bold_hover,
+        hover_tone,
     );
     }
     paint_text_into_frame(
@@ -6008,7 +6037,7 @@ fn paint_line_into_frame(
             .or(background),
         selected_columns.as_ref(),
         text_hovered_columns,
-        bold_hover,
+        hover_tone,
     );
     for (index, span) in line.tail.iter().enumerate() {
         if matches!(span.tone, Tone::CopyJoin(_)) {
@@ -6032,7 +6061,8 @@ fn paint_line_into_frame(
             span_background,
             selected_columns.as_ref(),
             text_hovered_columns,
-            bold_hover,
+            // `1 failed`처럼 뜻이 있는 색은 그대로 둔다.
+            hover_tone.map(|tone| if matches!(span.tone, Tone::Muted | Tone::Plain) { tone } else { span.tone }),
         );
     }
 }
@@ -6538,7 +6568,7 @@ fn split_pane_header(label: &str, width: u16, active: bool) -> PaintLine {
         + UnicodeWidthStr::width(label)
         + UnicodeWidthStr::width(marker);
     let shortcut = compact_right(
-        "Shift+Tab switch · Ctrl+C close",
+        "Shift+Tab switch   Ctrl+C close",
         usize::from(width).saturating_sub(used + COMPOSER_RULE_MIN + 2),
     );
     let rule_width = usize::from(width).saturating_sub(
@@ -6770,7 +6800,7 @@ fn folded_history_lines(
         if let Some(at) = holder.response_finished_at {
             label.push_str(&format!(" · {}", format_clock_time(at)));
         }
-        set_fold_label(&mut lines[0], block.id(), label);
+        set_fold_label(&mut lines[0], block.id(), label, width);
     }
     lines
 }
@@ -9176,6 +9206,36 @@ fn rule_tail_spans(rule_width: usize, corner: char, closable: bool) -> Vec<Paint
     ]
 }
 
+/// 선택 창 아래 안내에서 `키 동작` 한 쌍과 다음 쌍 사이의 간격.
+const HINT_GAP: &str = "   ";
+
+fn is_key_label(word: &str) -> bool {
+    word.split('/').all(|key| {
+        matches!(key, "Enter" | "Esc" | "Tab" | "Space" | "↑↓" | "←→" | "←" | "↓")
+            || ["Ctrl+", "Alt+", "Shift+"].iter().any(|modifier| key.starts_with(modifier))
+            || matches!(key.as_bytes(), [b'A'..=b'Z'] | [b'0'..=b'9', b'-', b'0'..=b'9'])
+    })
+}
+
+/// 안내(`↑↓ move   Enter select   Esc cancel`)에서 키만 밝은 글자로 나눈다.
+fn hint_spans(hint: &str) -> Vec<PaintSpan> {
+    let span = |text: &str, tone| PaintSpan { text: text.to_owned(), tone, bold: false };
+    let mut spans = Vec::new();
+    for (index, pair) in hint.split(HINT_GAP).enumerate() {
+        if index > 0 {
+            spans.push(span(HINT_GAP, Tone::Muted));
+        }
+        match pair.split_once(' ').filter(|(key, _)| is_key_label(key)) {
+            Some((key, action)) => {
+                spans.push(span(key, Tone::Plain));
+                spans.push(span(&format!(" {action}"), Tone::Muted));
+            }
+            None => spans.push(span(pair, Tone::Muted)),
+        }
+    }
+    spans
+}
+
 fn panel_rule_row(opening: &str, label: &str, corner: char, panel_width: usize) -> PaintLine {
     panel_rule_row_closable(opening, label, corner, panel_width, false)
 }
@@ -9192,19 +9252,30 @@ fn panel_rule_row_closable(
         + UnicodeWidthStr::width(label.as_str())
         + 1  // the space after the label
         + 1; // the closing corner
+    let rule = rule_tail_spans(panel_width.saturating_sub(used), corner, closable);
+    if corner == '╯' {
+        let mut spans = hint_spans(&format!("{label} ")).into_iter();
+        let first = spans.next().expect("a split always yields one part");
+        return PaintLine {
+            prefix: opening.to_owned(),
+            prefix_tone: Tone::Border,
+            text: first.text,
+            tone: first.tone,
+            bold: false,
+            tool_heading: None,
+            pick: None,
+            tail: spans.chain(rule).collect(),
+        };
+    }
     PaintLine {
         prefix: opening.to_owned(),
         prefix_tone: Tone::Border,
         text: format!("{label} "),
-        tone: if corner == '╮' {
-            Tone::Accent
-        } else {
-            Tone::Muted
-        },
-        bold: corner == '╮',
+        tone: Tone::Accent,
+        bold: true,
         tool_heading: None,
         pick: None,
-        tail: rule_tail_spans(panel_width.saturating_sub(used), corner, closable),
+        tail: rule,
     }
     .with_picks(&[(CLOSE_SPAN, Pick::Close)])
 }
@@ -9466,14 +9537,31 @@ fn help_card_lines(block: &Block, width: u16) -> Vec<PaintLine> {
             lines.push(PaintLine::blank());
             continue;
         }
-        lines.extend(wrapped_line(
-            "  - ",
-            Tone::Muted,
-            row.trim_end(),
-            Tone::Plain,
-            false,
-            width,
-        ));
+        if let Some(section) = row.strip_prefix("# ") {
+            lines.push(PaintLine {
+                tone: Tone::MarkdownHeading,
+                bold: true,
+                ..PaintLine::plain(format!("  {section}"))
+            });
+            continue;
+        }
+        // 이름 칸을 맞춰 설명이 한 줄로 서게 한다. 칸보다 긴 이름은 설명을 다음 줄에 둔다.
+        let (name, description) = row.split_once("  ").unwrap_or((row, ""));
+        let name_width = (usize::from(width) / 3).clamp(14, 30);
+        let indent = " ".repeat(4 + name_width + 2);
+        let mut described = wrapped_line(&indent, Tone::Plain, description, Tone::Muted, false, width);
+        if UnicodeWidthStr::width(name) > name_width || description.is_empty() {
+            lines.extend(wrapped_line("    ", Tone::Plain, name, Tone::Plain, false, width));
+            if description.is_empty() {
+                continue;
+            }
+        } else if let Some(first) = described.first_mut() {
+            let text = std::mem::replace(&mut first.text, format!("{name}{}", " ".repeat(name_width + 2 - UnicodeWidthStr::width(name))));
+            first.tail.insert(0, PaintSpan { text, tone: Tone::Muted, bold: false });
+            first.prefix = "    ".to_owned();
+            first.tone = Tone::Plain;
+        }
+        lines.extend(described);
     }
     lines.push(PaintLine::blank());
     lines.push(PaintLine {
@@ -10876,17 +10964,25 @@ fn status_line_rows(
     let mut rows = Vec::new();
     while rows.len() + 1 < max_rows {
         // 모델과 제공자처럼 색만 다른 조각은 함께 두고 항목 사이 구분자에서만 넘긴다.
+        // 모델과 추론처럼 점으로 이은 짝은 통째로 내리고, 짝만으로 한 줄이 넘칠 때만 점에서 나눈다.
         let mut used = 0;
-        let mut separator = None;
+        let mut bar = None;
+        let mut dot = None;
         let mut split = None;
         for (index, span) in spans.iter().enumerate() {
             if span.tone == Tone::StatusSeparator {
-                separator = Some(index);
+                if span.text == STATUS_PAIR_SEPARATOR {
+                    dot = Some(index);
+                } else {
+                    bar = Some(index);
+                }
             }
             used += console_width(&span.text).max(UnicodeWidthStr::width(span.text.as_str()));
-            if used > max_width && separator.is_some() {
-                split = separator;
-                break;
+            if used > max_width {
+                split = bar.or(dot);
+                if split.is_some() {
+                    break;
+                }
             }
         }
         let Some(at) = split else { break };
@@ -12938,7 +13034,11 @@ fn progress_group_lines(
     } else {
         block.title.clone()
     };
-    set_fold_label(&mut heading, block.id(), label);
+    let failed = failed_work_count(&rows, diff_display_mode);
+    if failed > 0 {
+        heading.tail.push(PaintSpan { text: format!("  {failed} failed"), tone: Tone::Warning, bold: false });
+    }
+    set_fold_label(&mut heading, block.id(), label, width);
     let mut lines = vec![heading];
     let shown = rows.into_iter().filter(|row| expanded || is_turn_notice(row, diff_display_mode));
     let mut body = stacked_block_lines(shown, width, shell_display_mode, diff_display_mode, expanded_tools);
@@ -12948,10 +13048,11 @@ fn progress_group_lines(
     if body.is_empty() {
         return lines;
     }
+    // 화살표 바로 아래 빈 줄부터 세로선이 이어지도록 본문에 넣고 긋는다.
+    body.insert(0, PaintLine::blank());
     if expanded {
         draw_fold_rail(&mut body);
     }
-    lines.push(PaintLine::blank());
     lines.extend(body);
     lines
 }
@@ -12962,8 +13063,21 @@ fn fold_line_row(lines: &[PaintLine], id: u64) -> Option<usize> {
     })
 }
 
-fn set_fold_label(line: &mut PaintLine, id: u64, label: String) {
+/// 접힌 줄 가운데 실패한 명령과 파일 변경의 수. 펼쳐도 볼 수 없는 실패는 세지 않도록
+/// 지금 모드에서 보이는 줄만 받는다.
+fn failed_work_count(rows: &[&Block], diff_display_mode: DiffDisplayMode) -> usize {
+    rows.iter()
+        .filter(|row| matches!(row.kind, BlockKind::Warning) && !is_turn_notice(row, diff_display_mode))
+        .map(|row| row.children().iter().filter(|child| matches!(child.kind, BlockKind::Warning)).count().max(1))
+        .sum()
+}
+
+fn set_fold_label(line: &mut PaintLine, id: u64, label: String, width: u16) {
     line.text = label;
+    // 좁은 화면에서 잘린 실패 수를 남기지 않는다.
+    if painted_line_width(line) >= usize::from(width) {
+        line.tail.clear();
+    }
     line.pick = Some(PickRegions::span(0, painted_line_width(line), Pick::History(id)));
 }
 
@@ -13976,6 +14090,16 @@ fn block_lines_with_expansion(block: &Block, width: u16, expanded: bool) -> Vec<
 
 fn user_prompt_lines(block: &Block, width: u16) -> Vec<PaintLine> {
     user_prompt_lines_in_layout(block, width, chat_layout())
+}
+
+/// 보낸 질문 상자의 첫 줄인지. 질문 카드의 답변은 보낸 질문이 아니다.
+fn starts_prompt(lines: &[PaintLine], row: usize) -> bool {
+    let in_prompt = |line: &PaintLine| {
+        matches!(line.tone, Tone::UserPrompt | Tone::UserPromptPadding) && !is_question_card_line(line)
+    };
+    lines[row].tone == Tone::UserPromptPadding
+        && in_prompt(&lines[row])
+        && !row.checked_sub(1).is_some_and(|above| in_prompt(&lines[above]))
 }
 
 fn has_prompt_model_border(line: &PaintLine) -> bool {
@@ -16902,7 +17026,7 @@ mod tests {
         assert!(active.lines[0] == PaintLine::blank());
         assert!(
             painted_line_text(&active.lines[1])
-                .starts_with("┌─ BTW · Shift+Tab switch · Ctrl+C close ─")
+                .starts_with("┌─ BTW · Shift+Tab switch   Ctrl+C close ─")
         );
         assert_eq!(painted_line_width(&active.lines[1]), 79);
         assert_eq!(active.lines[1].prefix_tone, Tone::Muted);
@@ -24507,7 +24631,7 @@ mod tests {
     #[test]
     fn command_help_keeps_corner_rules_without_side_walls() {
         let lines = block_lines(
-            &Block::new(BlockKind::System, "Commands", "/quit  Exit\n\n/new  New chat"),
+            &Block::new(BlockKind::System, "Commands", "# App\n/quit  Exit\n\n/theme [minimal|soft|dark|gray]  Screen theme"),
             80,
         );
         let rendered = lines.iter().map(painted).collect::<Vec<_>>();
@@ -24521,8 +24645,12 @@ mod tests {
         assert!(rendered[closing].ends_with('┘'));
         // Every row between the rules stays free of side walls.
         assert!(rendered[1..closing].iter().all(|line| !line.contains('│')));
-        // Rows carry the plan marker instead of the notice card's arrow.
-        assert!(lines.iter().any(|line| line.prefix == "  - "));
+        // 묶음 제목 아래에 이름과 설명이 각자의 칸에 서고, 긴 이름의 설명은 다음 줄 같은 칸에 선다.
+        assert_eq!(rendered[2], "  App");
+        let column = |text: &str| rendered.iter().find_map(|line| line.find(text)).expect("description");
+        assert_eq!(rendered[3].trim_end(), format!("    /quit{}Exit", " ".repeat(column("Exit") - 9)));
+        assert_eq!(rendered[5].trim_end(), "    /theme [minimal|soft|dark|gray]");
+        assert_eq!(column("Screen theme"), column("Exit"));
         assert!(lines.iter().all(|line| line.prefix != "  ↳ "));
     }
 
@@ -28678,6 +28806,22 @@ mod tests {
         let tasks = status_line_row(status(Some("2 shells")), "", 69, false);
         assert_eq!(painted(&tasks), " Builder | Opus 5.6 · max | ctx 200k/1000k (20%) | 2 shells");
         assert_eq!(pick_on(&tasks, "2 shells"), Some(Pick::BackgroundTasks));
+
+        // 자리가 모자라면 항목을 가운데서 가르지 않고 통째로 다음 줄로 내린다.
+        for width in 23..=75 {
+            let rows = status_line_rows(status(Some("1 shell, 1 monitor")), "", width, false, 9);
+            for item in ["Builder", "Opus 5.6 · max", "ctx 200k/1000k (20%)", "1 shell, 1 monitor"] {
+                assert!(rows.iter().any(|row| painted(row).contains(item)), "{width}: {item}");
+            }
+            for (label, pick) in [("max", Pick::EffortSetting), ("1 shell, 1 monitor", Pick::BackgroundTasks)] {
+                let row = rows.iter().find(|row| painted(row).contains(label)).unwrap();
+                assert_eq!(pick_on(row, label), Some(pick), "{width}: {label}");
+            }
+        }
+        // 한 줄에 다 들어가지 않는 짝은 잘라 내지 않고 점에서 나눈다.
+        let rows = status_line_rows(status(None), "", 16, false, 9);
+        assert_eq!(painted(&rows[1]), " Opus 5.6");
+        assert!(painted(&rows[2]).starts_with(" max"));
     }
 
     #[test]
@@ -33659,6 +33803,153 @@ mod tests {
     }
 
     #[test]
+    fn tool_headings_and_the_side_panel_button_hover_in_the_point_color() {
+        theme::set_current(ThemeKind::Dark);
+        let point = tone_rgb(CONCLUSION_TONE);
+        let failed = Block::shell_group(BlockKind::Warning, "Shell · 1 command · 1 failed", Vec::new());
+        let edited = Block::new(BlockKind::FileChange, "Update(a.rs)", "Added 1 line\n@@ -1 +1 @@\n+new");
+        for block in [&failed, &edited] {
+            let line = &block_lines(block, 80)[0];
+            let hovered = Renderer::hover_columns(line, line.tool_heading, None);
+            let start = hovered.as_ref().expect("heading").start;
+            let mut frame = CellFrame::new(80, 1);
+            paint_line_into_frame(&mut frame, 0, line, None, hovered, None);
+            let style = frame.cell(start, 0).style;
+            assert_eq!((style.foreground, style.bold, style.background), (point, true, None));
+            assert_ne!(frame.cell(0, 0).style.foreground, point);
+        }
+
+        // 상태줄의 다른 항목은 지금처럼 배경으로 가리킨다.
+        let line = PaintLine {
+            tail: vec![PaintSpan { text: "  ".to_owned(), tone: Tone::Muted, bold: false },
+                PaintSpan { text: "Show SidePanel".to_owned(), tone: Tone::Muted, bold: false }],
+            ..PaintLine::plain("Builder")
+        }
+        .with_picks(&[(0, Pick::AgentMode), (2, Pick::SidePanelToggle)]);
+        for (pick, column, expected) in [
+            (Pick::SidePanelToggle, 10, (point, true, None)),
+            (Pick::AgentMode, 2, (tone_rgb(Tone::Plain), false, Some(theme::palette().hover_bg))),
+        ] {
+            let mut frame = CellFrame::new(80, 1);
+            paint_line_into_frame(&mut frame, 0, &line, None, Renderer::hover_columns(&line, None, Some(&pick)), None);
+            let style = frame.cell(column, 0).style;
+            assert_eq!((style.foreground, style.bold, style.background), expected, "{pick:?}");
+        }
+    }
+
+    #[test]
+    fn a_fold_line_counts_the_failures_it_hides() {
+        theme::set_current(ThemeKind::Dark);
+        let shell = |kind| Block::new(kind, "Shell · cargo test · exit 1", "");
+        let work = vec![
+            Block::new(BlockKind::Assistant, "Codex", "진행"),
+            Block::shell_group(BlockKind::Warning, "Shell · 3 commands · 2 failed",
+                vec![shell(BlockKind::Warning), shell(BlockKind::Tool), shell(BlockKind::Warning)]),
+            Block::new(BlockKind::Warning, format!("{FAILED_CHANGE_PREFIX}Update(a.rs)"), ""),
+            // 앱이 알린 경고는 접어도 그대로 보이므로 세지 않는다.
+            Block::new(BlockKind::Warning, "Connection lost", ""),
+        ];
+        let hidden = block_group_lines(&Block::progress_group(work.clone()), 80, ShellDisplayMode::Hide, DiffDisplayMode::Hide, false);
+        assert!(!painted(&hidden[0]).contains("failed"), "{}", painted(&hidden[0]));
+        let heading = |work: &[Block], width, diff| {
+            block_group_lines(&Block::progress_group(work.to_vec()), width, ShellDisplayMode::Collapse, diff, false).remove(0)
+        };
+        let line = heading(&work, 80, DiffDisplayMode::Collapse);
+        assert!(painted(&line).ends_with("earlier updates  3 failed"), "{}", painted(&line));
+        // 파일 변경을 숨기는 모드에서는 실패한 변경이 접기 줄 아래에 남는다.
+        assert!(painted(&heading(&work, 80, DiffDisplayMode::Hide)).ends_with("  2 failed"));
+        assert!(!painted(&heading(&work[..1], 80, DiffDisplayMode::Collapse)).contains("failed"));
+        assert!(!painted(&heading(&work, 24, DiffDisplayMode::Collapse)).contains("failed"));
+
+        let pick = line.pick.as_ref().and_then(|regions| regions.at(2)).expect("fold");
+        let hovered = Renderer::hover_columns(&line, None, Some(&pick));
+        assert_eq!(hovered, Some(0..painted_width(&line)));
+        let mut frame = CellFrame::new(80, 1);
+        paint_line_into_frame(&mut frame, 0, &line, None, hovered, None);
+        assert_eq!(frame.cell(2, 0).style.foreground, tone_rgb(CONCLUSION_TONE));
+        assert_eq!(frame.cell(painted_width(&line) - 1, 0).style.foreground, tone_rgb(Tone::Warning));
+    }
+
+    #[test]
+    fn hints_brighten_only_their_keys() {
+        let line = panel_rule_row("╰─ ", "Type to search   ↑↓ move   Space/Enter toggle   Ctrl+R reconnect   1-4 select   Esc close", '╯', 100);
+        let keys = std::iter::once((line.text.as_str(), line.tone))
+            .chain(line.tail.iter().map(|span| (span.text.as_str(), span.tone)))
+            .filter_map(|(text, tone)| (tone == Tone::Plain).then_some(text))
+            .collect::<Vec<_>>();
+        assert_eq!(keys, ["↑↓", "Space/Enter", "Ctrl+R", "1-4", "Esc"]);
+        assert_eq!(painted_width(&line), 100);
+        // 좁아서 잘린 안내와 알림 문장도 테두리 폭을 지킨다.
+        for hint in ["↑↓ move   Enter select   Esc cancel", "서버를 찾을 수 없습니다.", ""] {
+            assert_eq!(painted_width(&panel_rule_row("╰─ ", hint, '╯', 24)), 24, "{hint}");
+        }
+    }
+
+    /// 맨 아래에서는 마지막 빈 줄이 입력칸 위 여백과 합쳐져 본문이 한 줄 길다. 그 차이로
+    /// 질문의 첫 줄이 잘리지 않는지 실제로 그린 화면에서 본다.
+    #[test]
+    fn prompt_keys_bring_each_prompt_to_the_top_right_below_the_plan() {
+        let editor = Editor::default();
+        let plan = PlanSummary {
+            explanation: None,
+            steps: Vec::new(),
+            expanded: false,
+            started_at: Instant::now(),
+            elapsed: None,
+        };
+        let history = (1..=4)
+            .flat_map(|turn| {
+                let answer = (0..30).map(|row| format!("답 {turn}-{row}")).collect::<Vec<_>>().join("\n");
+                [Block::new(BlockKind::User, "Codex", format!("질문 {turn}\n\n둘째 줄")), Block::new(BlockKind::Assistant, "Codex", answer)]
+            })
+            .collect::<Vec<_>>();
+        for (chat, plan) in [(false, None), (false, Some(&plan)), (true, None), (true, Some(&plan))] {
+            set_chat_layout(chat);
+            let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+            renderer.chat_layout = chat;
+            renderer.scroll_rows_export = true;
+            renderer.set_terminal_size((80, 24));
+            let draw = |renderer: &mut Renderer, blocks: &[Block]| {
+                let mut view = split_test_view(&editor);
+                view.plan_summary = plan;
+                renderer.render(blocks, view).unwrap();
+            };
+            draw(&mut renderer, &history);
+            let on_top = |renderer: &Renderer| {
+                let top = renderer.rows_export.as_ref().unwrap().geometry.2;
+                assert_eq!(top > 0, plan.is_some());
+                assert!(starts_prompt(&renderer.previous_lines[top..], 0), "chat {chat}: {:?}", painted(&renderer.previous_lines[top]));
+                painted(&renderer.previous_lines[top + 1]).chars().filter(char::is_ascii_digit).collect::<String>()
+            };
+            for turn in ["4", "3", "2", "1"] {
+                assert!(renderer.scroll_by_prompt(true));
+                draw(&mut renderer, &[]);
+                assert_eq!(on_top(&renderer), turn);
+            }
+            assert!(!renderer.scroll_by_prompt(true));
+            for turn in ["2", "3", "4"] {
+                assert!(renderer.scroll_by_prompt(false));
+                draw(&mut renderer, &[]);
+                assert_eq!(on_top(&renderer), turn);
+            }
+            assert!(renderer.scroll_by_prompt(false));
+            draw(&mut renderer, &[]);
+            assert_eq!(renderer.scroll_back, 0);
+            // 다시 그리기 전에 연달아 눌러도 누른 만큼 간다.
+            assert!(renderer.scroll_by_prompt(true) && renderer.scroll_by_prompt(true));
+            draw(&mut renderer, &[]);
+            assert_eq!(on_top(&renderer), "3");
+            // 사이드패널에서 질문을 눌러도 같은 자리에 선다.
+            renderer.scroll_to_bottom();
+            draw(&mut renderer, &[]);
+            assert!(renderer.scroll_to_prompt(history[2].id()));
+            draw(&mut renderer, &[]);
+            assert_eq!(on_top(&renderer), "2");
+        }
+        set_chat_layout(true);
+    }
+
+    #[test]
     fn a_scrolled_fold_line_answers_clicks_and_the_prompt_copies_drags() {
         for chat in [false, true] {
             set_chat_layout(chat);
@@ -34267,6 +34558,10 @@ mod tests {
                     "{provider}, chat {chat}"
                 );
                 assert_eq!(expanded.iter().all(|line| line.prefix == FOLD_RAIL_PREFIX), !chat);
+                let gap = &progress_group_lines(
+                    &group, 80, ShellDisplayMode::Hide, DiffDisplayMode::Hide, true, &HashSet::new(),
+                )[1];
+                assert_eq!(painted(gap).trim(), if chat { "" } else { "│" });
                 assert!(!expanded.windows(2).any(|rows| rows.iter().all(|line| body(line).trim().is_empty())));
             }
         }

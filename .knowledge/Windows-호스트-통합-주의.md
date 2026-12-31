@@ -213,6 +213,16 @@ DevezCode는 재배선·커튼 걷기 뒤 화면을 ConPTY 재방출로 복원�
 
 커서 위치로 외부 화면 쓰기를 감지하는 복구 장치는 이 경로를 잡지 못한다. 킥이 커서를 제자리로 되돌리기 때문이다. 그래서 터미널이 알린 리사이즈는 크기 변화가 없어도 항상 재배치를 무장시킨다. 폴링으로 읽는 크기에는 이 규칙을 넓히지 않는다. 매 틱이 전체 재도색이 된다.
 
+## 외부 출력의 한글 인코딩(2026-12-31)
+
+- 한국어 Windows에서 Git Bash가 부른 `powershell.exe`와 `cmd.exe`는 한글을 CP949로 쓴다. Claude Code는 대화에 넣는 Bash 결과는 바르게 풀지만, 작업 창(Shell details)이 쓰는 `getTaskOutput`은 UTF-8로만 풀어 `�`를 돌려주고 원래 글자는 되찾을 수 없다.
+- 그래서 브리지는 답에 `�`가 있을 때만 원본 파일의 끝 8KiB를 `rawOutput`(base64)으로 함께 보내고 호스트가 푼다. 원본은 `%TEMP%/claude/<프로젝트>/<세션 id>/tasks/<작업 id>.output`이며, 최근 기록 975건에서 경로 규칙이 모두 맞았고 `[exited with code N]`과 `[killed]` 표식도 이 파일에 있다. 파일을 못 찾으면 이전처럼 깨진 글자가 보인다.
+- 외부 프로그램의 바이트는 `String::from_utf8_lossy`가 아니라 `src/output_text.rs`로 푼다. 줄마다 UTF-8을 먼저 보고 아니면 Windows 코드 페이지로 푼다. `echo "상태: $(powershell …)"`처럼 한 줄에 섞이면 낱말마다 정한다. `cut -c`가 글자 중간을 자른 UTF-8 줄은 CP949로도 풀려 엉뚱한 한자가 되므로 제외한다.
+- tokio의 `lines()`는 UTF-8이 아닌 줄에서 오류를 내 읽기 반복이 끝난다. 백엔드 stderr에 CP949 줄이 하나만 섞여도 그 뒤 오류 내용이 사라지므로, 백엔드 출력은 `OutputLines`로 읽는다.
+- 제공자가 이미 깨뜨려 보내 Devez Vibe가 되살릴 수 없는 곳(실측): Claude의 Monitor 알림과 상세 창(원본 `.output`에도 `EF BF BD`로 저장됨), Claude Bash 결과 중 한 줄에 UTF-8과 CP949가 섞인 줄, OpenCode 2.7.0에서 Git Bash가 부른 PowerShell과 Python 출력. Antigravity 1.6.4는 깨지지 않았고, Codex는 최근 45일 기록에서 5,714건 중 3건에만 `�`가 있었다.
+- 위 경우는 명령이 UTF-8로 쓰게 하면 깨지지 않는다. 두 기본 지침(`DEVEZ_INSTRUCTIONS`, `CLAUDE_DEVEZ_INSTRUCTIONS`)이 PowerShell은 앞에 `[Console]::OutputEncoding=[Text.Encoding]::UTF8;`를, Python은 `PYTHONIOENCODING=utf-8`을 붙이라고 한다. 효과와 토큰은 [기본, 역할 지침 축약 검증](지침-축약-검증.md)에 있다. 모든 명령에 `chcp 65001`을 거는 방식은 CP949로 저장된 `.bat` 파일이 잘못 읽힐 수 있어 쓰지 않았다.
+- Bash 결과에 남은 `�`는 대부분 `cut -c`가 한글 중간을 자른 것으로 추정한다. 이 경우는 표시 문제가 아니다.
+
 ## 배치 파일 안의 PowerShell 본문
 
 - 구분 표식을 찾을 때 명령줄에 적힌 표식이 먼저 잡힐 수 있으므로 첫 위치가 아니라 마지막 위치를 기준으로 본문을 분리한다.

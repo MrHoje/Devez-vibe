@@ -23,18 +23,20 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "이제 Builder는 완료를 알리기 전에 기존 테스트에서 다루지 않은 실패 상황과 원래 오류가 가려지는지 확인합니다.",
-    "이제 Planner는 요구사항을 확인할 때 최종 보고서 대신 결정에 필요한 질문과 선택지의 차이만 보여 줍니다.",
-    "이제 Reviewer는 실제 사용자 피해에 따라 심각도를 다시 판단하고, 계획에서 고칠 부분과 구조 변경이 필요한 부분을 구분합니다.",
-    "이제 Goal Runner는 검토 결과만 확인할 때는 후속 작업을 시작하지 않고, 간단한 수정에서도 예상 밖의 오류가 그대로 전달되는지 확인합니다.",
+    "백그라운드 명령의 상세 창, `!` 명령, 변경 내용 보기에서 한글이 깨져 보이던 문제를 수정했습니다.",
+    "이제 `Alt+↑`와 `Alt+↓`로 이전, 다음 질문을 화면 맨 위로 불러올 수 있습니다.",
+    "이제 접힌 작업에 실패한 명령이나 파일 변경이 있으면 `Worked for` 줄에 개수를 표시합니다.",
+    "이제 선택 창의 단축키 안내를 같은 형식으로 보여 주고 `/help`를 용도별로 나눠 보여 줍니다.",
+    "밝은 테마 `Minimal`과 `Soft`의 상태줄 글자를 읽기 쉽게 더 진하게 했습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Before reporting completion, Builder now checks failure cases the existing tests do not cover and whether the original error gets masked.",
-    "While confirming requirements, Planner now shows only the questions to decide and how the options differ, not a final report.",
-    "Reviewer now rejudges severity by the actual harm to users, and separates plan fixes from problems that need a structural change.",
-    "Goal Runner no longer starts follow-up work when only checking a review result, and confirms unexpected errors still surface even in simple fixes.",
+    "Fixed garbled Korean text in the background command details window, `!` commands, and the file changes view.",
+    "`Alt+↑` and `Alt+↓` now bring the previous or next question to the top of the screen.",
+    "When folded work includes failed commands or file changes, the `Worked for` line now shows how many.",
+    "Selection windows now show shortcut hints in one consistent format, and `/help` is grouped by purpose.",
+    "Status line text in the light themes `Minimal` and `Soft` is now darker and easier to read.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
@@ -316,7 +318,8 @@ fn run_npm_with_progress(
                 return Ok(true);
             }
             println!("{}", tr(format!("실패: {label}"), format!("Failed: {label}")));
-            if let Ok(details) = fs::read_to_string(&log_path)
+            if let Ok(log) = fs::read(&log_path)
+                && let details = crate::output_text::command_output(&log)
                 && !details.trim().is_empty()
             {
                 eprintln!("{}\n{}", tr("오류 상세:", "Error details:"), details.trim());

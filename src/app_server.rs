@@ -14,14 +14,14 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncWrite, AsyncWriteExt},
     process::{Child, Command},
     sync::{Mutex, mpsc, oneshot, watch},
     task::JoinHandle,
     time::timeout,
 };
 
-use crate::language::tr;
+use crate::{language::tr, output_text::OutputLines};
 
 type PendingResponse = oneshot::Sender<Result<Value, String>>;
 pub(crate) type PendingMap = Arc<StdMutex<HashMap<u64, PendingResponse>>>;
@@ -389,7 +389,7 @@ impl AppServer {
         let reader_events = event_tx.clone();
         let reader_stderr = Arc::clone(&stderr_tail);
         let reader_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
+            let mut lines = OutputLines::new(stdout);
             loop {
                 match lines.next_line().await {
                     Ok(Some(line)) => {
@@ -445,7 +445,7 @@ impl AppServer {
 
         let stderr_buffer = Arc::clone(&stderr_tail);
         let stderr_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
+            let mut lines = OutputLines::new(stderr);
             while let Ok(Some(line)) = lines.next_line().await {
                 let mut tail = stderr_buffer.lock().await;
                 if tail.len() == 20 {

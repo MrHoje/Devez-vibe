@@ -15,7 +15,7 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String> {
     crate::child_process::isolate_launcher(&mut command);
     let output = command.output().context(tr("Git을 실행할 수 없습니다.", "Can't run Git."))?;
     if !output.status.success() {
-        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+        bail!("{}", crate::output_text::command_output(&output.stderr).trim());
     }
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }

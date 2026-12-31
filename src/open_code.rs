@@ -15,14 +15,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::{Map, Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::AsyncWriteExt,
     process::{Child, Command},
     sync::{Mutex, mpsc, oneshot},
     task::JoinHandle,
     time::{sleep, timeout},
 };
 
-use crate::{app_server::{PendingMap, PendingRequest, ServerEvent}, language::tr};
+use crate::{app_server::{PendingMap, PendingRequest, ServerEvent}, language::tr, output_text::OutputLines};
 
 /// OpenCode provider 연동. /provider opencode와 /connect가 이 스위치를 따른다.
 pub const PROVIDER_ENABLED: bool = true;
@@ -855,7 +855,7 @@ impl ProviderAuthServer {
             "OpenCode provider API 서버 stdout 연결 실패",
             "OpenCode provider API server stdout connection failed",
         ))?;
-        let mut lines = BufReader::new(stdout).lines();
+        let mut lines = OutputLines::new(stdout);
         let url = timeout(Duration::from_secs(30), async {
             while let Ok(Some(line)) = lines.next_line().await {
                 let url = serde_json::from_str::<Value>(&line)
@@ -1592,7 +1592,7 @@ impl OpenCodeServer {
         let last_selection = Arc::new(StdMutex::new(None));
         let reader_selection = Arc::clone(&last_selection);
         let reader_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
+            let mut lines = OutputLines::new(stdout);
             loop {
                 match lines.next_line().await {
                     Ok(Some(line)) if !line.trim().is_empty() => {
@@ -1676,7 +1676,7 @@ impl OpenCodeServer {
 
         let stderr_events = event_tx.clone();
         let stderr_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
+            let mut lines = OutputLines::new(stderr);
             while let Ok(Some(line)) = lines.next_line().await {
                 if line.contains("ERROR") || line.contains("Error") {
                     let _ = stderr_events.send(ServerEvent::ProtocolWarning(line));
@@ -3793,6 +3793,8 @@ fn image_mime(path: &Path) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
     use super::*;
 
     fn test_client() -> (

@@ -645,7 +645,7 @@ impl McpPicker {
             hint: self
                 .notice
                 .clone()
-                .unwrap_or_else(|| "Move ↑↓  ·  Toggle Space  ·  Details Enter  ·  Reconnect Ctrl+R  ·  Close Esc".to_owned()),
+                .unwrap_or_else(|| "↑↓ move   Space toggle   Ctrl+R reconnect   Enter details   Esc close".to_owned()),
             style: OverlayStyle::ManagementPanel,
             input: Some(&self.query),
             input_label: "",
@@ -664,7 +664,7 @@ impl McpPicker {
                     muted: true,
                 }],
                 slider: None,
-                hint: "Esc Back".to_owned(),
+                hint: "Esc back".to_owned(),
                 style: OverlayStyle::ManagementPanel,
                 input: None,
                 input_label: "",
@@ -762,9 +762,9 @@ impl McpPicker {
 
         let hint = self.notice.clone().unwrap_or_else(|| {
             if server.needs_login() {
-                "Sign in L  ·  Toggle Space  ·  Reconnect R  ·  Scroll tools ↑↓  ·  Back Esc".to_owned()
+                "↑↓ scroll tools   Space toggle   L sign in   R reconnect   Esc back".to_owned()
             } else {
-                "Toggle Space  ·  Reconnect R  ·  Scroll tools ↑↓  ·  Back Esc".to_owned()
+                "↑↓ scroll tools   Space toggle   R reconnect   Esc back".to_owned()
             }
         });
         OverlayView {
@@ -1648,7 +1648,7 @@ impl PluginPicker {
                         .map(|error| tr(format!("오류 · {error}"), format!("Error · {error}")))
                 })
                 .unwrap_or_else(|| {
-                    "Move ↑↓  ·  Open Enter  ·  Marketplaces M  ·  Close Esc".to_owned()
+                    "↑↓ move   M marketplaces   Enter open   Esc close".to_owned()
                 }),
             style: OverlayStyle::ManagementPanel,
             input: None,
@@ -1718,7 +1718,7 @@ impl PluginPicker {
             hint: self
                 .notice
                 .clone()
-                .unwrap_or_else(|| "Move ↑↓  ·  Toggle Space  ·  Details Enter  ·  Back Esc".to_owned()),
+                .unwrap_or_else(|| "↑↓ move   Space toggle   Enter details   Esc back".to_owned()),
             style: OverlayStyle::ManagementPanel,
             input: Some(&self.query),
             input_label: "",
@@ -1850,7 +1850,7 @@ impl PluginPicker {
                     muted: true,
                 }],
                 slider: None,
-                hint: "Esc Back".to_owned(),
+                hint: "Esc back".to_owned(),
                 style: OverlayStyle::ManagementPanel,
                 input: None,
                 input_label: "",
@@ -1865,28 +1865,28 @@ impl PluginPicker {
         // Only advertise the actions this plugin's policy actually allows.
         let mut actions = Vec::new();
         if !plugin.installed && plugin.available {
-            actions.push("I Install");
+            actions.push("I install");
         }
         if plugin.uninstall_allowed {
-            actions.push("X Remove");
+            actions.push("X remove");
         }
         if plugin.toggle_allowed {
             actions.push(if plugin.enabled {
-                "D Disable"
+                "D disable"
             } else {
-                "E Enable"
+                "E enable"
             });
         }
         if plugin.website_url.is_some() {
-            actions.push("O Website");
+            actions.push("O website");
         }
-        actions.push("Esc Back");
+        actions.push("Esc back");
         OverlayView {
             closable: false,
             title: format!("Plugin · {}", plugin.display_name),
             lines,
             slider: None,
-            hint: self.notice.clone().unwrap_or_else(|| actions.join("  ")),
+            hint: self.notice.clone().unwrap_or_else(|| actions.join("   ")),
             style: OverlayStyle::ManagementPanel,
             input: None,
             input_label: "",
@@ -2144,7 +2144,7 @@ impl MarketplacePicker {
                 hint: self
                     .notice
                     .clone()
-                    .unwrap_or_else(|| "Enter Add  Esc Cancel".to_owned()),
+                    .unwrap_or_else(|| "Enter add   Esc cancel".to_owned()),
                 style: OverlayStyle::ManagementPanel,
                 input: Some(source),
                 input_label: "Source",
@@ -2177,7 +2177,7 @@ impl MarketplacePicker {
                 hint: self
                     .notice
                     .clone()
-                    .unwrap_or_else(|| "Enter Select  Esc Back".to_owned()),
+                    .unwrap_or_else(|| "Enter select   Esc back".to_owned()),
                 style: OverlayStyle::ManagementPanel,
                 input: None,
                 input_label: "",
@@ -2222,7 +2222,7 @@ impl MarketplacePicker {
             lines,
             slider: None,
             hint: self.notice.clone().unwrap_or_else(|| {
-                "Enter Open  A Add  X Remove  U Refresh all  Esc Back".to_owned()
+                "A add   X remove   U refresh all   Enter open   Esc back".to_owned()
             }),
             style: OverlayStyle::ManagementPanel,
             input: None,
@@ -2917,9 +2917,9 @@ mod tests {
             .into_detail(slack, PluginDetail::default(), None);
 
         let hint = picker.overlay_view().hint;
-        assert!(hint.contains("I Install"));
-        assert!(!hint.contains("X Remove"));
-        assert!(!hint.contains("D Disable"));
+        assert!(hint.contains("I install"));
+        assert!(!hint.contains("X remove"));
+        assert!(!hint.contains("D disable"));
     }
 
     #[test]

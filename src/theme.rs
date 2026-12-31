@@ -283,10 +283,10 @@ pub const MINIMAL: ThemePalette = ThemePalette {
     model_astra: Rgb(0x0F, 0x76, 0x6E),
     model_helium: Rgb(0x33, 0x11, 0xC4),
     model_hydrogen: Rgb(0xC2, 0x18, 0x5B),
-    model_sol: Rgb(0xFF, 0x6B, 0x00),
+    model_sol: Rgb(0xB4, 0x4B, 0x00),
     model_terra: Rgb(0x2E, 0x7D, 0x32),
     model_luna: Rgb(0x6C, 0x5C, 0xE7),
-    model_spark: Rgb(0xEA, 0xB3, 0x08),
+    model_spark: Rgb(0x85, 0x66, 0x05),
     agent_builder: Rgb(0x34, 0x76, 0x9E),
     agent_planner: Rgb(0x15, 0x80, 0x3D),
     agent_goal_runner: Rgb(0xDC, 0x26, 0x26),
@@ -294,14 +294,14 @@ pub const MINIMAL: ThemePalette = ThemePalette {
     status: StatusLinePalette {
         text: Rgb(0x0F, 0x14, 0x22),
         separator: Rgb(0x0F, 0x14, 0x22),
-        branch: Rgb(0x00, 0x91, 0xD1),
-        context: Rgb(0x00, 0x8E, 0x5A),
-        model_haiku: Rgb(0x00, 0xD1, 0xD1),
-        model_sonnet: Rgb(0xCA, 0x8A, 0x04),
+        branch: Rgb(0x00, 0x72, 0xA4),
+        context: Rgb(0x00, 0x7A, 0x4D),
+        model_haiku: Rgb(0x00, 0x77, 0x77),
+        model_sonnet: Rgb(0x90, 0x62, 0x03),
         model_opus: Rgb(0xD1, 0x00, 0x00),
         model_fable: Rgb(0xB5, 0x00, 0xD1),
-        effort_low: Rgb(0xD1, 0x9F, 0x00),
-        effort_medium: Rgb(0x00, 0xA7, 0x40),
+        effort_low: Rgb(0x86, 0x66, 0x00),
+        effort_medium: Rgb(0x00, 0x7C, 0x30),
         effort_high: Rgb(0x43, 0x38, 0xCA),
         effort_xhigh: Rgb(0x7C, 0x00, 0xD1),
         effort_max: Rgb(0xD1, 0x00, 0x00),
@@ -355,10 +355,10 @@ pub const SOFT: ThemePalette = ThemePalette {
     model_astra: Rgb(0x0F, 0x76, 0x6E),
     model_helium: Rgb(0x33, 0x11, 0xC4),
     model_hydrogen: Rgb(0xB0, 0x12, 0x4F),
-    model_sol: Rgb(0xD9, 0x77, 0x06),
+    model_sol: Rgb(0xB4, 0x4B, 0x00),
     model_terra: Rgb(0x55, 0x7A, 0x46),
     model_luna: Rgb(0x8E, 0x7A, 0xB5),
-    model_spark: Rgb(0xC2, 0x9B, 0x38),
+    model_spark: Rgb(0x85, 0x66, 0x05),
     agent_builder: Rgb(0x3D, 0x6E, 0x8E),
     agent_planner: Rgb(0x16, 0x65, 0x34),
     agent_goal_runner: Rgb(0xA3, 0x3E, 0x3E),
@@ -366,14 +366,14 @@ pub const SOFT: ThemePalette = ThemePalette {
     status: StatusLinePalette {
         text: Rgb(0x16, 0x12, 0x0C),
         separator: Rgb(0x16, 0x12, 0x0C),
-        branch: Rgb(0x00, 0x8D, 0xCC),
-        context: Rgb(0x00, 0x8B, 0x58),
-        model_haiku: Rgb(0x00, 0xCC, 0xCC),
-        model_sonnet: Rgb(0xC9, 0x7C, 0x1A),
+        branch: Rgb(0x00, 0x72, 0xA4),
+        context: Rgb(0x00, 0x7A, 0x4D),
+        model_haiku: Rgb(0x00, 0x77, 0x77),
+        model_sonnet: Rgb(0x90, 0x62, 0x03),
         model_opus: Rgb(0xCC, 0x00, 0x00),
         model_fable: Rgb(0xB1, 0x00, 0xCC),
-        effort_low: Rgb(0xCC, 0x9C, 0x00),
-        effort_medium: Rgb(0x00, 0xA3, 0x3F),
+        effort_low: Rgb(0x86, 0x66, 0x00),
+        effort_medium: Rgb(0x00, 0x7C, 0x30),
         effort_high: Rgb(0x43, 0x38, 0xCA),
         effort_xhigh: Rgb(0x79, 0x00, 0xCC),
         effort_max: Rgb(0xCC, 0x00, 0x00),
@@ -1055,12 +1055,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn minimal_and_soft_status_colors_are_readable() {
+        for theme in [ThemeKind::Minimal, ThemeKind::Soft] {
+            let palette = palette_of(theme);
+            let status = palette.status;
+            for color in [
+                palette.model_sol, palette.model_spark, status.branch, status.context,
+                status.model_haiku, status.model_sonnet, status.effort_low, status.effort_medium,
+            ] {
+                assert!(contrast_ratio(color, palette.background) >= 4.5, "{} {color:?}", theme.display_name());
+            }
+        }
+    }
+
     /// The status line is exempt from the 4.5:1 bar that
     /// `every_theme_has_readable_core_contrast` holds the rest of the palette
     /// to, because its colors mirror DevezCode's shared statusline script,
     /// which favours hue separation over contrast on light backgrounds. This
     /// floor is only a backstop against a segment going invisible: the lowest
-    /// today is Soft `eff: low` at 2.17:1.
+    /// today is Gray `branch` at 3.2:1.
     #[test]
     fn status_line_colors_stay_visible() {
         for theme in ThemeKind::ALL {
@@ -1084,7 +1098,7 @@ mod tests {
             for (name, color) in segments {
                 let ratio = contrast_ratio(color, palette.background);
                 assert!(
-                    ratio >= 2.0,
+                    ratio >= 3.0,
                     "{} status {name} contrast is only {ratio:.2}:1",
                     theme.display_name()
                 );
@@ -1098,14 +1112,14 @@ mod tests {
             (
                 ThemeKind::Minimal,
                 [
-                    Rgb(0x00, 0xD1, 0xD1),
-                    Rgb(0xCA, 0x8A, 0x04),
+                    Rgb(0x00, 0x77, 0x77),
+                    Rgb(0x90, 0x62, 0x03),
                     Rgb(0xD1, 0x00, 0x00),
                     Rgb(0xB5, 0x00, 0xD1),
                 ],
                 [
-                    Rgb(0xD1, 0x9F, 0x00),
-                    Rgb(0x00, 0xA7, 0x40),
+                    Rgb(0x86, 0x66, 0x00),
+                    Rgb(0x00, 0x7C, 0x30),
                     Rgb(0x43, 0x38, 0xCA),
                     Rgb(0x7C, 0x00, 0xD1),
                     Rgb(0xD1, 0x00, 0x00),
@@ -1114,14 +1128,14 @@ mod tests {
             (
                 ThemeKind::Soft,
                 [
-                    Rgb(0x00, 0xCC, 0xCC),
-                    Rgb(0xC9, 0x7C, 0x1A),
+                    Rgb(0x00, 0x77, 0x77),
+                    Rgb(0x90, 0x62, 0x03),
                     Rgb(0xCC, 0x00, 0x00),
                     Rgb(0xB1, 0x00, 0xCC),
                 ],
                 [
-                    Rgb(0xCC, 0x9C, 0x00),
-                    Rgb(0x00, 0xA3, 0x3F),
+                    Rgb(0x86, 0x66, 0x00),
+                    Rgb(0x00, 0x7C, 0x30),
                     Rgb(0x43, 0x38, 0xCA),
                     Rgb(0x79, 0x00, 0xCC),
                     Rgb(0xCC, 0x00, 0x00),
@@ -1223,7 +1237,7 @@ mod tests {
             (
                 ThemeKind::Minimal,
                 [
-                    Rgb(0x00, 0x8E, 0x5A),
+                    Rgb(0x00, 0x7A, 0x4D),
                     Rgb(0x00, 0x5E, 0xD1),
                     Rgb(0x35, 0x00, 0xD1),
                 ],
@@ -1231,7 +1245,7 @@ mod tests {
             (
                 ThemeKind::Soft,
                 [
-                    Rgb(0x00, 0x8B, 0x58),
+                    Rgb(0x00, 0x7A, 0x4D),
                     Rgb(0x00, 0x5B, 0xCC),
                     Rgb(0x33, 0x00, 0xCC),
                 ],

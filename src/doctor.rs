@@ -316,7 +316,7 @@ fn output_detail(stdout: &[u8], stderr: &[u8], success: bool) -> String {
     } else {
         stdout
     };
-    let detail = one_line(&String::from_utf8_lossy(preferred));
+    let detail = one_line(&crate::output_text::command_output(preferred));
     if detail.is_empty() {
         if success {
             tr("실행 성공", "Ran successfully").to_owned()

@@ -1,6 +1,6 @@
 [package]
 name = "devez-vibe"
-version = "1.11.155"
+version = "1.11.156"
 edition = "2024"
 license = "MIT"
 description = "A stable terminal client for Codex and Claude Agent SDK"
@@ -47,6 +47,7 @@ tokio = { version = "1.48", features = ["test-util"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Media",
     "Win32_Networking_WinHttp",

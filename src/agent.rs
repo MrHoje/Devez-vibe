@@ -255,7 +255,8 @@ fn load_custom_roles() -> Vec<CustomRole> {
 }
 
 fn read_custom_role(path: &Path) -> Option<CustomRole> {
-    let text = fs::read_to_string(path).ok()?;
+    // 메모장이 ANSI로 저장한 역할 파일도 목록에서 말없이 빠지지 않게 읽는다.
+    let text = crate::output_text::file_content(&fs::read(path).ok()?).into_owned();
     let stem = path.file_stem()?.to_str()?.trim();
     let id = stem.to_ascii_lowercase();
     // A file cannot take over a built-in name: Builder stays Builder.

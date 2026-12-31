@@ -13,14 +13,14 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::AsyncWriteExt,
     process::{Child, Command},
     sync::{Mutex, mpsc, oneshot},
     task::JoinHandle,
     time::timeout,
 };
 
-use crate::{app_server::{PendingMap, PendingRequest, ServerEvent}, language::tr};
+use crate::{app_server::{PendingMap, PendingRequest, ServerEvent}, language::tr, output_text::OutputLines};
 
 /// `/api`로 켠 API 키. 브리지는 요청마다 받은 값으로 다음 CLI의 `ANTHROPIC_API_KEY`를 정한다.
 static SERVED_API_KEY: std::sync::LazyLock<StdMutex<Option<String>>> =
@@ -223,7 +223,7 @@ impl ClaudeClient {
         let reader_tail = Arc::clone(&stderr_tail);
         let reader_outbound = Arc::clone(&self.outbound);
         let reader_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
+            let mut lines = OutputLines::new(stdout);
             loop {
                 match lines.next_line().await {
                     Ok(Some(line)) if line.trim().is_empty() => continue,
@@ -291,7 +291,7 @@ impl ClaudeClient {
 
         let stderr_buffer = Arc::clone(&stderr_tail);
         let stderr_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
+            let mut lines = OutputLines::new(stderr);
             while let Ok(Some(line)) = lines.next_line().await {
                 let mut tail = stderr_buffer.lock().await;
                 if tail.len() == 20 {
