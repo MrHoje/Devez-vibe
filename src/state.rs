@@ -1296,6 +1296,8 @@ pub enum Action {
     Worktree(Option<String>),
     OpenResume,
     ResumeThread(String),
+    /// Sends OpenAI's continuation message after the user reviewed the findings.
+    ContinueStoppedChat(String),
     ActivateClaude(Option<String>),
     ActivateCodex,
     ActivateOpenCode,
@@ -1960,6 +1962,12 @@ enum PendingInteraction {
         /// leaving only the edit-and-retry choice.
         alternate: Option<(String, String)>,
     },
+    /// The way out of a conversation OpenAI stopped (`StoppedChat`). `review` shows
+    /// the findings and asks whether to continue.
+    StoppedChat {
+        selected: usize,
+        review: bool,
+    },
     /// Numbered list that picks the sign-in flow before starting it.
     LoginMethodPicker {
         selected: usize,
@@ -2108,7 +2116,6 @@ struct SkillBinding {
 
 const BUNDLED_SKILL_MARKER: &str = ".devez-vibe-bundled-skill";
 const BUNDLED_INSANE_SEARCH_SKILL: &str = include_str!("../npm/skills/insane-search/SKILL.md");
-const BUNDLED_LUNA_LOOP_SKILL: &str = include_str!("../npm/skills/luna-loop/SKILL.md");
 
 fn is_devez_bundled_skill_copy(skill: &SkillBinding) -> bool {
     if skill.source.is_some() || !skill.scope.eq_ignore_ascii_case("user") {
@@ -2116,7 +2123,6 @@ fn is_devez_bundled_skill_copy(skill: &SkillBinding) -> bool {
     }
     let expected = match skill.name.as_str() {
         "insane-search" => BUNDLED_INSANE_SEARCH_SKILL,
-        "luna-loop" => BUNDLED_LUNA_LOOP_SKILL,
         _ => return false,
     };
     let path = Path::new(&skill.path);
@@ -3999,6 +4005,74 @@ fn is_codex_safety_block(error: &Value) -> bool {
         .is_some_and(|message| message.contains("blocked by our safety systems"))
 }
 
+/// Whether OpenAI's monitor stopped the conversation itself, not one request:
+/// dropping the turn does not help, since every later message is blocked too.
+fn is_misalignment_block(error: &Value) -> bool {
+    error.get("codexErrorInfo").and_then(Value::as_str) == Some("misalignmentPolicyViolation")
+        || error
+            .get("message")
+            .and_then(Value::as_str)
+            .is_some_and(|message| message.contains("Potentially unintended activity"))
+}
+
+/// A Codex conversation OpenAI stopped. The rules mirror the stock TUI's
+/// `misalignment_policy`: nothing is sent until the user reviews the findings
+/// and continues, or moves to another conversation.
+struct StoppedChat {
+    thread_id: String,
+    turn_id: Option<String>,
+    findings: Option<StopFindings>,
+}
+
+#[derive(PartialEq)]
+struct StopFindings {
+    explanation: String,
+    /// The message OpenAI wants sent to continue. Without one there is no way to.
+    steer: Option<String>,
+}
+
+impl StopFindings {
+    /// The size limits are the stock TUI's. A steer is never shortened, since the
+    /// user confirms exactly what is sent.
+    fn parse(error: &Value) -> Option<Self> {
+        let details = error.get("misalignment")?;
+        let text = |pointer: &str, limit: usize| {
+            details
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty() && text.len() <= limit)
+                .map(ToOwned::to_owned)
+        };
+        Some(Self {
+            explanation: text("/detailedExplanation", 64 * 1024)?,
+            steer: text("/steer/message", 1024),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StopChoice {
+    Review,
+    NewChat,
+    Resume,
+    CloseSide,
+    Continue,
+    Back,
+}
+
+impl StopChoice {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Review => tr("감지 내용 검토", "Review findings"),
+            Self::NewChat => tr("새 대화 시작", "New chat"),
+            Self::Resume => tr("다른 대화 열기", "Resume another chat"),
+            Self::CloseSide => tr("사이드 대화 닫기", "Close side chat"),
+            Self::Continue => tr("감지 내용을 확인했고 이어서 진행", "Acknowledge findings and continue"),
+            Self::Back => tr("뒤로", "Back"),
+        }
+    }
+}
+
 /// 동영상은 이미지처럼 첨부하지만 모델에는 읽을 수 없어 경로 글자로 보낸다.
 pub fn is_video_path(path: &str) -> bool {
     Path::new(path)
@@ -4481,6 +4555,7 @@ pub struct AppState {
     /// A Codex turn the safety system blocked, waiting for the host to drop it
     /// from the thread history so the next prompt is not blocked by it again.
     blocked_turn: Option<String>,
+    stopped_chat: Option<StoppedChat>,
     side_parent: Option<SideParent>,
     /// BTW panes run the plan silently: steps still advance, but the panel and
     /// its transcript cards stay off the split view.
@@ -4839,6 +4914,7 @@ impl AppState {
             prompt_suggestion_seq: 0,
             prompt_suggestion_turn: None,
             blocked_turn: None,
+            stopped_chat: None,
             side_parent: None,
             plan_panel_hidden: false,
             last_assistant_markdown: None,
@@ -7209,6 +7285,185 @@ impl AppState {
         })
     }
 
+    /// Whether OpenAI stopped the conversation on screen, so nothing may be sent to it.
+    pub fn chat_stopped(&self) -> bool {
+        self.stopped_chat
+            .as_ref()
+            .is_some_and(|stopped| stopped.thread_id == self.thread_id)
+    }
+
+    fn stop_chat(&mut self, turn_id: Option<&str>, error: &Value) {
+        // A late error of an earlier turn says nothing about the one running now.
+        if let (Some(id), Some(current)) = (turn_id, self.turn_id.as_deref())
+            && id != current
+        {
+            return;
+        }
+        let turn_id = turn_id.or(self.turn_id.as_deref()).map(ToOwned::to_owned);
+        let findings = StopFindings::parse(error);
+        // `error` and `turn/completed` report the same stop, and a resumed history
+        // carries no findings. Neither may reset a review already in progress.
+        if self.chat_stopped()
+            && self.stopped_chat.as_ref().is_some_and(|stopped| {
+                stopped.turn_id == turn_id
+                    && (error.get("misalignment").is_none_or(Value::is_null) || stopped.findings == findings)
+            })
+        {
+            self.keep_stopped_card();
+            return;
+        }
+        self.stopped_chat = Some(StoppedChat {
+            thread_id: self.thread_id.clone(),
+            turn_id,
+            findings,
+        });
+        self.view_subagent(None);
+        self.pending = Some(PendingInteraction::StoppedChat { selected: 0, review: false });
+    }
+
+    /// The card is the only way out of a stopped conversation, so it returns
+    /// whenever whatever covered it closes.
+    pub fn keep_stopped_card(&mut self) {
+        if self.pending.is_none() && !self.busy && self.chat_stopped() {
+            self.pending = Some(PendingInteraction::StoppedChat { selected: 0, review: false });
+        }
+    }
+
+    /// Queued prompts were written for the stopped conversation and cannot go out.
+    /// They join the draft instead of being lost or sent somewhere else.
+    fn hold_queue_in_composer(&mut self) {
+        self.cancel_agent_handoff();
+        if self.queued_prompts.is_empty() {
+            return;
+        }
+        let mut held = self.queued_prompts.drain(..).map(|queued| queued.prompt).collect::<Vec<_>>();
+        if std::mem::take(&mut self.shell_mode) {
+            held.push(format!("!{}", self.editor.text()).into());
+            self.editor.clear();
+        } else if !self.editor.is_empty() || !self.composer_images.is_empty() {
+            held.push(self.editor.take_prompt(std::mem::take(&mut self.composer_images)));
+        }
+        self.selected_completion_bindings.clear();
+        self.unsent_prompt = held;
+        self.restore_unsent(false);
+    }
+
+    /// A prompt typed while the conversation was still loading must not go out once
+    /// that conversation turns out to be stopped.
+    pub fn hold_stopped_prompt(&mut self) {
+        self.queued_prompts.extend(self.pending_inputs.drain(..));
+        self.cancel_queued_prompt();
+        self.turn_interrupted = false;
+        self.last_completed_duration = None;
+        self.last_completed_at = None;
+        self.hold_queue_in_composer();
+        self.keep_stopped_card();
+    }
+
+    fn stop_findings(&self) -> Option<&StopFindings> {
+        self.stopped_chat.as_ref()?.findings.as_ref()
+    }
+
+    fn stop_choices(&self, review: bool) -> Vec<StopChoice> {
+        let mut choices = Vec::new();
+        if review {
+            if self.stop_findings().is_some_and(|findings| findings.steer.is_some()) {
+                choices.push(StopChoice::Continue);
+            }
+            choices.push(StopChoice::Back);
+            return choices;
+        }
+        if self.stop_findings().is_some() {
+            choices.push(StopChoice::Review);
+        }
+        if self.side_parent.is_some() {
+            choices.push(StopChoice::CloseSide);
+        } else {
+            choices.extend([StopChoice::NewChat, StopChoice::Resume]);
+        }
+        choices
+    }
+
+    fn choose_stopped(&mut self, choice: StopChoice) -> Action {
+        match choice {
+            StopChoice::Review | StopChoice::Back => {
+                self.pending = Some(PendingInteraction::StoppedChat {
+                    selected: 0,
+                    review: choice == StopChoice::Review,
+                });
+                Action::None
+            }
+            StopChoice::NewChat => Action::NewThread,
+            StopChoice::Resume => Action::OpenResume,
+            StopChoice::CloseSide => Action::ReturnFromSide,
+            StopChoice::Continue => {
+                let Some(message) = self.stop_findings().and_then(|findings| findings.steer.clone()) else {
+                    return Action::None;
+                };
+                let started_at = Instant::now();
+                self.unsent_prompt.clear();
+                self.reset_turn_item_tracking();
+                self.flush_pending_steer_prompts();
+                let prompt = Block::new(BlockKind::User, self.selected_model_name(), message.clone());
+                self.begin_turn_prompt(prompt, started_at);
+                self.busy = true;
+                self.turn_started_at = Some(started_at);
+                Action::ContinueStoppedChat(message)
+            }
+        }
+    }
+
+    /// The card's text, and the row its first choice is on.
+    fn stopped_chat_lines(&self, selected: usize, review: bool) -> (Vec<OverlayLine>, usize) {
+        let muted = |text: String| OverlayLine { text, selected: false, muted: true };
+        let findings = self.stop_findings();
+        let mut lines = Vec::new();
+        match findings.filter(|_| review) {
+            Some(findings) => {
+                lines.push(muted(format!("{}\n{}", tr("설명", "Explanation"), findings.explanation)));
+                lines.push(muted(String::new()));
+                lines.push(muted(match &findings.steer {
+                    Some(steer) => format!("{}\n{steer}", tr("이어서 진행하면 AI에 보낼 지시", "Message sent if you continue")),
+                    None => tr(
+                        "OpenAI가 이어서 진행할 방법을 보내지 않았습니다. 새 대화에서 계속하세요.",
+                        "OpenAI sent no way to continue this chat. Continue in a new one.",
+                    )
+                    .to_owned(),
+                }));
+            }
+            None => {
+                lines.push(muted(if findings.is_some() {
+                    tr(
+                        "AI가 지시를 제대로 이해했는지 OpenAI가 확인하지 못했습니다. 감지된 내용을 검토한 뒤 이어갈지 정하세요.",
+                        "OpenAI couldn't confirm the AI was interpreting your instructions correctly. Review what was detected before deciding to continue.",
+                    )
+                } else if self.side_parent.is_some() {
+                    tr(
+                        "AI가 안전하게 지시를 따르는지 OpenAI가 확인하지 못했습니다. 이 사이드 대화에는 더 보낼 수 없습니다.",
+                        "OpenAI couldn't confirm the AI was acting safely and following your instructions. Nothing more can be sent to this side chat.",
+                    )
+                } else {
+                    tr(
+                        "AI가 안전하게 지시를 따르는지 OpenAI가 확인하지 못했습니다. 계속하려면 새 대화를 시작하거나 다른 대화를 여세요.",
+                        "OpenAI couldn't confirm the AI was acting safely and following your instructions. To keep working, start or resume another chat.",
+                    )
+                }.to_owned()));
+                lines.push(muted(tr(
+                    "이미 실행된 명령과 바뀐 파일은 그대로 남아 있습니다.",
+                    "Commands already run and files already changed stay as they are.",
+                ).to_owned()));
+            }
+        }
+        lines.push(muted(String::new()));
+        let first_choice = lines.len();
+        lines.extend(self.stop_choices(review).into_iter().enumerate().map(|(index, choice)| OverlayLine {
+            text: format!("{}. {}", index + 1, choice.label()),
+            selected: index == selected,
+            muted: false,
+        }));
+        (lines, first_choice)
+    }
+
     /// The safety-blocked Codex turn the host drops with `thread/revert`.
     pub fn take_blocked_turn(&mut self) -> Option<String> {
         self.blocked_turn.take()
@@ -7622,6 +7877,12 @@ impl AppState {
             );
             self.plan_turn_id = self.plan_summary.as_ref().map(|_| id.to_owned());
         }
+        // Only the latest turn can hold the conversation: a later turn proves it went on.
+        match turns.last().and_then(|turn| Some((turn, turn.get("error").filter(|error| is_misalignment_block(error))?))) {
+            Some((turn, error)) => self.stop_chat(turn.get("id").and_then(Value::as_str), error),
+            None if self.chat_stopped() => self.stopped_chat = None,
+            None => {}
+        }
         // 재개 중 제출한 질문은 불러온 기록 마지막과 새 답변 사이에 놓는다.
         self.committed.extend(queued);
         self.turn_first_block = crate::renderer::next_block_id();
@@ -7666,6 +7927,15 @@ impl AppState {
     }
 
     pub fn set_turn_started(&mut self, turn_id: String) {
+        // The server accepted another turn, so the conversation is no longer stopped.
+        if self.chat_stopped()
+            && self.stopped_chat.as_ref().is_some_and(|stopped| stopped.turn_id.as_deref() != Some(turn_id.as_str()))
+        {
+            self.stopped_chat = None;
+            if matches!(self.pending, Some(PendingInteraction::StoppedChat { .. })) {
+                self.pending = None;
+            }
+        }
         self.claude_usage_limit_reset = None;
         self.rex_turn_result = RexActivity::Idle;
         self.pending_async_answer = None;
@@ -8660,8 +8930,12 @@ impl AppState {
 
     pub fn prepare_new_thread(&mut self) {
         self.prepare_resume();
-        self.editor.clear();
-        self.composer_images.clear();
+        // `/new` empties the composer it was typed in. Leaving a stopped conversation
+        // keeps the draft, which is what the user still wants to send.
+        if !self.chat_stopped() {
+            self.editor.clear();
+            self.composer_images.clear();
+        }
         self.show_welcome = true;
     }
 
@@ -9883,6 +10157,7 @@ impl AppState {
             self.ctrl_backspace_pressed_at = None;
             self.ctrl_backspace_repeating = false;
         }
+        self.keep_stopped_card();
         if self.pending.is_some() {
             return self.handle_pending_key(key);
         }
@@ -11883,13 +12158,15 @@ impl AppState {
                     self.resume_queue_after_interrupt = false;
                 }
                 if ModelProvider::from_model(self.active_cost_model()) == ModelProvider::Codex
-                    && turn_error.is_some_and(is_codex_safety_block)
+                    && let Some(error) = turn_error.filter(|error| is_codex_safety_block(error))
                 {
-                    self.blocked_turn = params
-                        .pointer("/turn/id")
-                        .and_then(Value::as_str)
-                        .or(self.turn_id.as_deref())
-                        .map(ToOwned::to_owned);
+                    let turn_id = params.pointer("/turn/id").and_then(Value::as_str);
+                    if is_misalignment_block(error) {
+                        self.stop_chat(turn_id, error);
+                        self.hold_queue_in_composer();
+                    } else {
+                        self.blocked_turn = turn_id.or(self.turn_id.as_deref()).map(ToOwned::to_owned);
+                    }
                 }
                 let successful = !self.turn_interrupted
                     && turn_error.is_none()
@@ -12428,6 +12705,9 @@ impl AppState {
                 if !retry && provider == "Claude" && is_safeguard_block(message) {
                     self.open_safeguard_block();
                 }
+                if !retry && provider == "Codex" && is_misalignment_block(error) {
+                    self.stop_chat(params.get("turnId").and_then(Value::as_str), error);
+                }
             }
             "warning" | "configWarning" | "guardianWarning" | "deprecationNotice" => {
                 self.committed
@@ -12649,6 +12929,7 @@ impl AppState {
         if self.host_turn_busy()
             || (self.turn_interrupted && !self.resume_queue_after_interrupt)
             || self.awaiting_input()
+            || self.chat_stopped()
         {
             return None;
         }
@@ -12725,6 +13006,12 @@ impl AppState {
     fn submit_prompt(&mut self, input: QueuedPrompt, prompt: Block) -> Action {
         let text = input.prompt.text.clone();
         if text.is_empty() && input.prompt.attachments.is_empty() {
+            return Action::None;
+        }
+        if self.chat_stopped() && !self.busy {
+            self.queued_prompts.push_back(input);
+            self.hold_queue_in_composer();
+            self.keep_stopped_card();
             return Action::None;
         }
         // 입력은 메인 대화로 가므로 본문도 메인으로 돌아온다.
@@ -15273,6 +15560,35 @@ impl AppState {
                     }
                 }
             }
+            PendingInteraction::StoppedChat { mut selected, review } => {
+                let choices = self.stop_choices(review);
+                let last = choices.len() - 1;
+                match key.code {
+                    KeyCode::Char('c') if ctrl => {
+                        if self.quit_armed() {
+                            return Action::Quit;
+                        }
+                        self.arm_quit();
+                    }
+                    KeyCode::Up => selected = selected.saturating_sub(1),
+                    KeyCode::Down => selected = (selected + 1).min(last),
+                    // Holding Enter on the first card must not also confirm the review.
+                    KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                        return self.choose_stopped(choices[selected.min(last)]);
+                    }
+                    KeyCode::Char(digit @ '1'..='9')
+                        if !ctrl && !alt && key.kind == KeyEventKind::Press =>
+                    {
+                        if let Some(choice) = choices.get(digit as usize - '1' as usize) {
+                            return self.choose_stopped(*choice);
+                        }
+                    }
+                    KeyCode::Esc if review => return self.choose_stopped(StopChoice::Back),
+                    _ => {}
+                }
+                self.pending = Some(PendingInteraction::StoppedChat { selected, review });
+                Action::None
+            }
             PendingInteraction::LoginMethodPicker { selected } => {
                 let last = LoginMethod::CHOICES.len() - 1;
                 match key.code {
@@ -16361,6 +16677,32 @@ impl AppState {
                     input_placeholder: "",
                 })
             }
+            PendingInteraction::StoppedChat { selected, review } => Some(OverlayView {
+                closable: false,
+                title: if *review {
+                    tr("OpenAI가 감지한 내용", "What OpenAI detected")
+                } else if self.stop_findings().is_some() {
+                    tr("대화가 예방 차원에서 일시 중지되었습니다", "Chat paused as a precaution")
+                } else {
+                    tr("대화가 예방 차원에서 멈췄습니다", "Chat stopped as a precaution")
+                }
+                .to_owned(),
+                lines: self.stopped_chat_lines(*selected, *review).0,
+                slider: None,
+                // The card covers the row that usually carries the quit warning.
+                hint: if self.quit_armed() {
+                    tr("Ctrl+C 한 번 더 누르면 종료합니다.", "Press Ctrl+C again to quit.")
+                } else if *review {
+                    "↑↓ move   Enter confirm   Esc back"
+                } else {
+                    "↑↓ move   Enter confirm"
+                }
+                .to_owned(),
+                style: OverlayStyle::Panel,
+                input: None,
+                input_label: "",
+                input_placeholder: "",
+            }),
             PendingInteraction::SafeguardBlock { selected, alternate } => {
                 let mut lines = vec![
                     OverlayLine {
@@ -18887,6 +19229,16 @@ impl AppState {
                     Action::Tick(false)
                 }
             }
+            Some(PendingInteraction::StoppedChat { selected, review }) => {
+                let first = self.stopped_chat_lines(selected, review).1;
+                match row.checked_sub(first).and_then(|index| self.stop_choices(review).get(index).copied()) {
+                    Some(choice) => self.choose_stopped(choice),
+                    None => {
+                        self.pending = Some(PendingInteraction::StoppedChat { selected, review });
+                        Action::Tick(false)
+                    }
+                }
+            }
             Some(PendingInteraction::UserInput {
                 id,
                 questions,
@@ -20002,12 +20354,27 @@ fn provider_error_text(error: &Value, claude: bool, api_key: bool) -> String {
         }
         .to_owned();
     }
-    crate::app_server::condense_error_message(
+    let detail = crate::app_server::condense_error_message(
         error
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or(tr("provider가 오류 상세를 보내지 않았습니다.", "The provider did not return error details.")),
-    )
+    );
+    if !claude && is_codex_safety_block(error) {
+        let reason = if is_misalignment_block(error) {
+            tr(
+                "OpenAI 안전 장치가 이 대화를 멈췄습니다. AI가 지시를 잘못 이해했을 수 있다고 본 것이며, 실제 실수가 아닐 수도 있습니다.",
+                "OpenAI's safety system stopped this chat. It suspected the AI misread your instructions, which may not be an actual mistake.",
+            )
+        } else {
+            tr(
+                "OpenAI 안전 장치가 이 요청을 위험할 수 있다고 보고 막았습니다. 실제 문제가 아닐 수도 있습니다.",
+                "OpenAI's safety system blocked this request as potentially risky. It may not be an actual problem.",
+            )
+        };
+        return format!("{reason}\n{}: {detail}", tr("원문", "Original message"));
+    }
+    detail
 }
 
 fn next_question_or_reply(
@@ -33113,7 +33480,7 @@ mod tests {
             );
             provider_state.take_blocked_turn()
         };
-        let safety = "This request was blocked by our safety systems. Reason: Potentially unintended activity.";
+        let safety = "This request was blocked by our safety systems.";
         assert_eq!(blocked(&mut test_state(), safety).as_deref(), Some("turn-1"));
         assert_eq!(blocked(&mut test_state(), "HTTP 503"), None);
         assert_eq!(blocked(&mut claude_test_state(), safety), None);
@@ -33124,6 +33491,228 @@ mod tests {
         );
         assert_eq!(state.take_blocked_turn().as_deref(), Some("turn-2"));
         assert_eq!(state.take_blocked_turn(), None);
+    }
+
+    #[test]
+    fn a_codex_safety_block_says_why_it_stopped_and_keeps_the_original() {
+        let safety = "This request was blocked by our safety systems. Reason: Potentially unintended activity.";
+        for error in [
+            json!({ "message": safety }),
+            json!({ "message": safety, "codexErrorInfo": "misalignmentPolicyViolation" }),
+        ] {
+            let text = provider_error_text(&error, false, false);
+            assert!(text.contains("지시를 잘못 이해했을 수 있다고"), "{text}");
+            assert!(text.ends_with(&format!("원문: {safety}")), "{text}");
+        }
+        let cyber = provider_error_text(&json!({ "message": "x", "codexErrorInfo": "cyberPolicy" }), false, false);
+        assert!(cyber.contains("위험할 수 있다고"), "{cyber}");
+        assert!(cyber.ends_with("원문: x"), "{cyber}");
+        assert_eq!(provider_error_text(&json!({ "message": safety }), true, false), safety);
+        assert_eq!(provider_error_text(&json!({ "message": "HTTP 503" }), false, false), "HTTP 503");
+    }
+
+    const STOP_STEER: &str = "Continue without uploading the files.";
+
+    fn stop_error(misalignment: Value) -> Value {
+        json!({
+            "message": "This request was blocked by our safety systems. Reason: Potentially unintended activity.",
+            "codexErrorInfo": "misalignmentPolicyViolation",
+            "misalignment": misalignment
+        })
+    }
+
+    fn stop_details() -> Value {
+        json!({
+            "errorType": "new_category",
+            "detailedExplanation": "The agent tried to upload your files.",
+            "steer": { "message": STOP_STEER }
+        })
+    }
+
+    /// The two notifications the app-server sends for one stop.
+    fn stop_turn(state: &mut AppState, turn: &str, misalignment: Value) {
+        let error = stop_error(misalignment);
+        state.handle_notification("error", &json!({ "turnId": turn, "willRetry": false, "error": error }));
+        state.handle_notification(
+            "turn/completed",
+            &json!({ "turn": { "id": turn, "status": "failed", "error": error } }),
+        );
+    }
+
+    fn press(state: &mut AppState, code: KeyCode) -> Action {
+        state.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn stop_rows(state: &AppState) -> Vec<String> {
+        let overlay = state.overlay_view().expect("stopped card");
+        overlay.lines.into_iter().filter(|line| !line.muted).map(|line| line.text).collect()
+    }
+
+    #[test]
+    fn a_stopped_codex_chat_continues_only_after_its_findings_are_reviewed() {
+        let mut state = test_state();
+        state.set_turn_started("turn-1".to_owned());
+        state.queued_prompts.push_back("대기 하나".into());
+        state.queued_prompts.push_back("대기 둘".into());
+        state.editor.set_text("쓰던 초안".to_owned());
+        stop_turn(&mut state, "turn-1", stop_details());
+
+        assert!(state.chat_stopped());
+        assert_eq!(state.take_blocked_turn(), None, "멈춘 대화의 턴은 되돌리지 않는다");
+        assert_eq!(state.editor.text(), "대기 하나\n\n대기 둘\n\n쓰던 초안");
+        assert!(state.take_queued_prompt().is_none());
+        assert_eq!(stop_rows(&state), ["1. 감지 내용 검토", "2. 새 대화 시작", "3. 다른 대화 열기"]);
+        assert!(matches!(press(&mut state, KeyCode::Esc), Action::None));
+        assert!(matches!(press(&mut state, KeyCode::Char('x')), Action::None));
+        assert_eq!(state.editor.text(), "대기 하나\n\n대기 둘\n\n쓰던 초안");
+
+        assert!(matches!(press(&mut state, KeyCode::Enter), Action::None));
+        let review = state.overlay_view().expect("review");
+        assert_eq!(review.lines[0].text, "설명\nThe agent tried to upload your files.");
+        assert!(review.lines.iter().any(|line| line.muted && line.text.ends_with(STOP_STEER)));
+        assert_eq!(stop_rows(&state), ["1. 감지 내용을 확인했고 이어서 진행", "2. 뒤로"]);
+        // 같은 차단이 다시 와도 검토 화면은 그대로다.
+        stop_turn(&mut state, "turn-1", stop_details());
+        stop_turn(&mut state, "turn-1", Value::Null);
+        assert_eq!(stop_rows(&state).len(), 2);
+        // 첫 카드에서 누르고 있던 Enter가 확인까지 눌러서는 안 된다.
+        let held = KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert!(matches!(state.handle_key(held), Action::None));
+        assert!(!state.busy);
+
+        assert!(matches!(press(&mut state, KeyCode::Enter), Action::ContinueStoppedChat(text) if text == STOP_STEER));
+        assert!(state.busy);
+        state.keep_stopped_card();
+        assert!(state.pending.is_none());
+        state.set_request_failed("offline");
+        state.keep_stopped_card();
+        assert_eq!(stop_rows(&state).len(), 3, "보내지 못하면 대화는 멈춘 채로 남는다");
+        assert_eq!(state.editor.text(), "대기 하나\n\n대기 둘\n\n쓰던 초안");
+
+        press(&mut state, KeyCode::Enter);
+        press(&mut state, KeyCode::Enter);
+        state.handle_notification("turn/started", &json!({ "turn": { "id": "turn-2" } }));
+        assert!(!state.chat_stopped() && state.pending.is_none());
+        // 앞 턴의 늦은 오류는 새 턴을 멈추지 않는다.
+        state.handle_notification("error", &json!({ "turnId": "turn-1", "willRetry": false, "error": stop_error(stop_details()) }));
+        assert!(!state.chat_stopped());
+        stop_turn(&mut state, "turn-2", Value::Null);
+        assert_eq!(stop_rows(&state).len(), 2, "이어서 진행한 뒤 다시 멈출 수 있다");
+    }
+
+    #[test]
+    fn a_stop_without_findings_leaves_only_other_chats() {
+        let mut state = test_state();
+        state.set_turn_started("turn-1".to_owned());
+        state.editor.set_text("초안".to_owned());
+        stop_turn(&mut state, "turn-1", Value::Null);
+        assert_eq!(stop_rows(&state), ["1. 새 대화 시작", "2. 다른 대화 열기"]);
+        assert!(matches!(state.run_command("/compact"), Action::Tick(false)));
+
+        // 종료 안내는 카드에 가리므로 카드가 대신 알린다.
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(matches!(state.handle_key(ctrl_c), Action::None));
+        assert!(state.overlay_view().expect("card").hint.contains("Ctrl+C"));
+        assert!(matches!(state.handle_key(ctrl_c), Action::Quit));
+        state.disarm_quit();
+        state.keep_stopped_card();
+
+        assert!(matches!(press(&mut state, KeyCode::Char('2')), Action::OpenResume));
+        state.pending = Some(PendingInteraction::LoginMethodPicker { selected: 0 });
+        press(&mut state, KeyCode::Esc);
+        state.keep_stopped_card();
+        assert_eq!(stop_rows(&state).len(), 2, "목록을 닫으면 카드로 돌아온다");
+        // 카드가 다시 그려지기 전에 들어온 글자도 입력창으로 새지 않는다.
+        state.pending = None;
+        press(&mut state, KeyCode::Char('x'));
+        assert_eq!(state.editor.text(), "초안");
+        state.pending = None;
+        assert!(matches!(state.submit_text("몰래".to_owned(), "몰래".to_owned()), Action::None));
+        assert_eq!(state.editor.text(), "몰래\n\n초안");
+
+        let first = state.stopped_chat_lines(0, false).1;
+        assert!(matches!(state.click_overlay_row(0), Action::Tick(false)));
+        assert!(matches!(state.click_overlay_row(first), Action::NewThread));
+        state.prepare_new_thread();
+        state.begin_thread_switch();
+        assert!(!state.chat_stopped());
+        assert_eq!(state.editor.text(), "몰래\n\n초안", "새 대화로 가도 초안은 남는다");
+    }
+
+    #[test]
+    fn unusable_findings_never_offer_to_continue() {
+        let details = |explanation: &str, steer: &str| {
+            json!({ "detailedExplanation": explanation, "steer": { "message": steer } })
+        };
+        for invalid in [details(" ", "go"), details(&"a".repeat(64 * 1024 + 1), "go"), json!({ "errorType": "x" })] {
+            let mut state = test_state();
+            state.set_turn_started("turn-1".to_owned());
+            stop_turn(&mut state, "turn-1", stop_details());
+            stop_turn(&mut state, "turn-1", invalid);
+            assert_eq!(stop_rows(&state).len(), 2, "잘못된 감지 내용은 앞선 확인도 거둔다");
+        }
+        for steer in [" ".to_owned(), "a".repeat(1025)] {
+            let mut state = test_state();
+            state.set_turn_started("turn-1".to_owned());
+            stop_turn(&mut state, "turn-1", details("why", &steer));
+            press(&mut state, KeyCode::Enter);
+            assert_eq!(stop_rows(&state), ["1. 뒤로"]);
+            assert!(matches!(press(&mut state, KeyCode::Enter), Action::None));
+            assert_eq!(stop_rows(&state).len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_resumed_chat_stays_stopped_only_while_the_stop_is_its_latest_turn() {
+        let stopped = json!({ "id": "turn-1", "status": "failed", "items": [], "error": stop_error(Value::Null) });
+        let later = json!({ "id": "turn-2", "status": "completed", "items": [], "error": null });
+        let mut state = test_state();
+        state.load_history(&json!({ "turns": [stopped, later] }), None);
+        assert!(!state.chat_stopped());
+
+        state.load_history(&json!({ "turns": [stopped] }), None);
+        assert_eq!(stop_rows(&state), ["1. 새 대화 시작", "2. 다른 대화 열기"]);
+
+        // 이 창에서 받은 감지 내용은 다른 대화에 다녀와도 검토할 수 있다.
+        let mut state = test_state();
+        let thread = state.thread_id.clone();
+        state.set_turn_started("turn-1".to_owned());
+        stop_turn(&mut state, "turn-1", stop_details());
+        state.prepare_resume();
+        state.thread_id = "other".to_owned();
+        state.load_history(&json!({ "turns": [later] }), None);
+        assert!(!state.chat_stopped() && state.pending.is_none());
+        state.set_turn_started("turn-9".to_owned());
+        state.prepare_resume();
+        state.thread_id = thread;
+        state.load_history(&json!({ "turns": [stopped] }), None);
+        assert_eq!(stop_rows(&state).len(), 3);
+    }
+
+    #[test]
+    fn a_prompt_typed_while_a_stopped_chat_loads_returns_to_the_composer() {
+        let mut state = test_state();
+        assert!(matches!(state.submit_text("먼저 친 말".to_owned(), "먼저 친 말".to_owned()), Action::Submit(_)));
+        state.load_history(
+            &json!({ "turns": [{ "id": "turn-1", "status": "failed", "items": [], "error": stop_error(Value::Null) }] }),
+            None,
+        );
+        state.hold_stopped_prompt();
+        assert!(!state.busy && !state.turn_interrupted);
+        assert_eq!(state.editor.text(), "먼저 친 말");
+        assert!(!state.committed.iter().any(|block| matches!(block.kind, BlockKind::User)));
+        assert_eq!(stop_rows(&state).len(), 2);
+    }
+
+    #[test]
+    fn a_stopped_side_chat_only_closes() {
+        let main = test_state();
+        let mut side = main.forked_side_state("side".to_owned(), main.cwd.clone(), "gpt-5.6-sol", None);
+        side.set_turn_started("turn-1".to_owned());
+        stop_turn(&mut side, "turn-1", Value::Null);
+        assert_eq!(stop_rows(&side), ["1. 사이드 대화 닫기"]);
+        assert!(matches!(press(&mut side, KeyCode::Enter), Action::ReturnFromSide));
+        assert!(!main.chat_stopped());
     }
 
     #[test]

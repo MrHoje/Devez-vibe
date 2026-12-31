@@ -1,6 +1,6 @@
 {
   "name": "devez-vibe",
-  "version": "1.11.157",
+  "version": "1.11.158",
   "type": "module",
   "description": "Stable terminal UI for Codex and Claude Agent SDK",
   "keywords": [
@@ -29,7 +29,6 @@
     "bridge/chrome-mcp.mjs",
     "install-skills.mjs",
     "prepare-search-deps.mjs",
-    "skills/luna-loop/",
     "skills/insane-search/",
     "README.md",
     "LICENSE"

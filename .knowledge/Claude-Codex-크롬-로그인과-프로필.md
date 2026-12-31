@@ -200,7 +200,7 @@ node "$env:LOCALAPPDATA\devez-chrome\launch.mjs" --self-test
 | 새 세션 연결 | 바뀐 실제 설정으로 새 Claude 세션과 Codex 스레드를 열자 `chrome-devtools`와 `devez-chrome`이 각각 도구 32개로 연결됐고 `launch.mjs`는 뜨지 않았다. Codex 등록이 공유 창으로 판별되는 것은 `live_codex_separate_chrome_leaves_no_blank_tab`이 전제 검사에서 멈추는 것으로 확인했다. | 이 확인에서는 모델 턴을 돌리지 않았다. Codex 스레드의 덮어쓰기 값은 확인 스크립트가 직접 넣었다. |
 | 예외 점검 | 실제 모델 턴에서 Claude와 Codex의 본 대화와 하위 에이전트가 모두 한 창을 썼다. 크롬이 꺼진 상태에서 연결 네 개가 동시에 첫 탭을 여는 시험도 3회 모두 창 1개였다. 두 연결이 동시에 입력, 클릭, 캡처를 해도 섞이지 않았다. Claude 프로젝트 106개와 Codex 후보 폴더 192개의 설정, 켜진 Claude 플러그인에는 다른 크롬이나 Playwright 등록이 없었다. 설정 파일을 계속 바꿔 쓰는 동안 4,780번 읽어도 실패가 없었다. 전환 뒤 사용자가 새로 연 세션도 모두 공유 창 중계를 썼다. | 모델 턴은 제공자마다 한두 번이다. |
 | 찾은 예외와 차단 | `new_page`의 `isolatedContext`는 공유 창에서도 컨텍스트마다 창을 하나씩 더 띄웠다. 일반 탭 2개일 때 창 1개였고, 이 옵션을 두 번 쓰자 창 3개가 됐다. 최근 14일 Claude 기록에서 새 탭 177회 중 78회가 이 옵션을 썼고, 피하라는 지침이 적용된 2026-12-21 이후에는 22회 중 0회였다. 지침만으로는 보장할 수 없어 중계에서 막았다. 공유 창 연결이 내놓는 도구 32개 중 창을 만드는 것은 이것뿐이다. [회귀 시험](../scripts/test-chrome-tabs.mjs) | 배포해야 설치본에 적용된다. 로그인이 없는 깨끗한 상태로 여는 시험은 공유 창에서 할 수 없다. |
-| 남은 예외 | 전환 전에 연 세션, 차단된 사이트를 읽을 때 자체 크롬을 잠깐 여는 `insane-search` 스킬, Devez Vibe 밖에서 실행한 Claude Code와 Codex(`luna-loop`가 부르는 `codex exec` 포함)는 별도 창을 쓴다. 최근 14일 Codex 기록에 `codex exec` 세션은 없었다. | 페이지가 스스로 여는 팝업 창과 사용자가 개인 크롬을 지정한 작업은 막지 않는다. |
+| 남은 예외 | 전환 전에 연 세션, 차단된 사이트를 읽을 때 자체 크롬을 잠깐 여는 `insane-search` 스킬, Devez Vibe 밖에서 실행한 Claude Code와 Codex(`codex exec` 포함)는 별도 창을 쓴다. 최근 14일 Codex 기록에 `codex exec` 세션은 없었다. | 페이지가 스스로 여는 팝업 창과 사용자가 개인 크롬을 지정한 작업은 막지 않는다. |
 
 되돌리려면 Claude `chrome-devtools`와 Codex `[mcp_servers.devez-chrome]`의 `command`를 `node`로, `args` 맨 앞을 `launch.mjs`의 전체 경로와 `npx`로 바꾼다. 실행기와 원본 폴더는 이를 위해 남겨 뒀다. 전환 전에 연 세션의 복사본 정리도 `launch.mjs`가 있어야 동작하므로 그 세션이 모두 끝나기 전에는 지우지 않는다.
 

@@ -2,6 +2,7 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  readFileSync,
   readdirSync,
   realpathSync,
   rmSync,
@@ -12,7 +13,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const packageRoot = dirname(fileURLToPath(import.meta.url));
-const skillNames = ["luna-loop", "insane-search"];
+const skillNames = ["insane-search"];
+const retiredSkillNames = ["luna-loop"];
 const bundledMarker = ".devez-vibe-bundled-skill";
 const userHome = homedir();
 const codexHome = process.env.CODEX_HOME?.trim() || join(userHome, ".codex");
@@ -50,7 +52,40 @@ function pruneTree(source, destination) {
   }
 }
 
+function isBundledCopy(target, skill) {
+  try {
+    return readFileSync(join(target, bundledMarker), "utf8").trim() === skill;
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
+    throw error;
+  }
+}
+
 let failed = false;
+// 배포를 끝낸 스킬은 이 설치기가 남긴 표식이 있는 복사본만 지운다.
+// 한쪽이 다른 쪽을 가리키는 링크일 수 있어, 지우기 전에 두 곳의 표식을 모두 확인한다.
+for (const skill of retiredSkillNames) {
+  const retired = [];
+  for (const home of homes) {
+    const target = join(home.root, skill);
+    try {
+      if (isBundledCopy(target, skill)) retired.push({ home, target });
+    } catch (error) {
+      failed = true;
+      console.error(`이전 스킬 확인 실패 (${home.name}/${skill}): ${error instanceof Error ? error.message : error}`);
+    }
+  }
+  for (const { home, target } of retired) {
+    try {
+      rmSync(target, { recursive: true, force: true });
+      console.log(`이전 스킬 제거 완료 (${home.name}/${skill}): ${target}`);
+    } catch (error) {
+      failed = true;
+      console.error(`이전 스킬 제거 실패 (${home.name}/${skill}): ${error instanceof Error ? error.message : error}`);
+    }
+  }
+}
+
 for (const skill of skillNames) {
   const sourceRoot = join(packageRoot, "skills", skill);
   // 원본이 없으면 그 스킬만 건너뛴다. 하나가 빠졌다고 나머지 설치까지 막지 않는다.

@@ -2774,8 +2774,10 @@ async fn event_loop(
             action => execute_action(server, state, renderer, &management_tx, action).await?,
         };
         state.settle_background_tasks();
+        state.keep_stopped_card();
         if let Some(btw) = btw_state.as_mut() {
             btw.settle_background_tasks();
+            btw.keep_stopped_card();
         }
         if returning_from_side {
             side_exit_key_guard = Some(Instant::now() + SIDE_EXIT_KEY_SETTLE);
@@ -3721,6 +3723,10 @@ async fn run_action(
                     state.push_notice(BlockKind::Error, "Worktree creation failed", error.to_string());
                 }
             }
+        }
+        Action::ContinueStoppedChat(text) => {
+            renderer.scroll_to_bottom();
+            continue_stopped_chat(server, state, &text).await;
         }
         Action::OpenResume => open_resume_picker(server, state),
         Action::ResumeThread(target) => {
@@ -5736,12 +5742,57 @@ async fn revert_blocked_turn(server: &BackendServer, state: &mut AppState) {
             BlockKind::System,
             "Blocked turn removed",
             tr(
-                "차단된 요청을 대화 기록에서 뺐습니다. 다음 메시지를 바로 보낼 수 있습니다.",
-                "Removed the blocked request from the conversation history. You can send the next message.",
+                "막힌 요청과 그 답변을 대화 기록에서 뺐습니다. AI는 이 내용을 기억하지 못합니다.\n이미 실행된 명령과 바뀐 파일은 그대로 남아 있으니 먼저 확인하세요.\n그다음 할 일을 구체적으로 적어 다시 보내고, 또 막히면 /new로 새 대화를 시작하세요.",
+                "Removed the blocked request and its reply from the conversation history. The AI won't remember them.\nCommands already run and files already changed stay as they are, so check them first.\nThen describe the task specifically and send it again. If it is blocked again, start a new conversation with /new.",
             ),
         ),
-        Err(error) => state.push_notice(BlockKind::Warning, "Blocked turn kept", error.to_string()),
+        Err(error) => state.push_notice(
+            BlockKind::Warning,
+            "Blocked turn kept",
+            tr(
+                format!("막힌 요청을 대화 기록에서 빼지 못해 다음 메시지도 막힐 수 있습니다. /new로 새 대화를 시작하세요.\n원문: {error}"),
+                format!("The blocked request is still in the conversation history, so the next message may be blocked too. Start a new conversation with /new.\nOriginal message: {error}"),
+            ),
+        ),
     }
+}
+
+/// Continues a conversation OpenAI stopped, once the user acknowledged its
+/// findings. The message and the metadata are what the stock TUI sends: the text
+/// goes out verbatim, and `misalignment_override` marks it as acknowledged.
+async fn continue_stopped_chat(server: &BackendServer, state: &mut AppState, text: &str) {
+    let params = continue_stopped_params(state, text, chrono::Utc::now().timestamp_millis());
+    if let Err(error) = server.request("turn/start", params).await {
+        state.set_request_failed(tr(
+            format!("이 대화를 이어가지 못했습니다.\n원문: {error}"),
+            format!("Couldn't continue this chat.\nOriginal message: {error}"),
+        ));
+    }
+}
+
+fn continue_stopped_params(state: &mut AppState, text: &str, timestamp: i64) -> Value {
+    let model = state.selected_model_name().to_owned();
+    let effort = state.selected_effort().to_owned();
+    state.note_pending_turn_model(&model);
+    state.note_pending_turn_effort(&effort);
+    let mut params = json!({
+        "threadId": state.thread_id,
+        "input": [{ "type": "text", "text": text, "text_elements": [] }],
+        "model": model,
+        "serviceTier": state.service_tier(),
+        "permissions": state.permission_profile(),
+        "responsesapiClientMetadata": {
+            "misalignment_override": json!({ "timestamp": timestamp }).to_string()
+        }
+    });
+    if !effort.is_empty() {
+        params["effort"] = json!(effort);
+    }
+    // The role's write restriction holds for this turn as for any other.
+    if let Some(policy) = state.open_turn_agent().tool_policy() {
+        params["toolPolicy"] = policy;
+    }
+    params
 }
 
 /// Sends a prompt typed during a switch. Returning from a side conversation can
@@ -7295,6 +7346,10 @@ async fn start_turn(
     text: String,
     provider_handoff: Option<Value>,
 ) -> Result<()> {
+    if state.chat_stopped() {
+        state.hold_stopped_prompt();
+        return Ok(());
+    }
     // Fixed before a session is built for it: the screen stays live while it
     // opens, and nothing typed meanwhile may reach this prompt's attachments.
     let Some(input) = state.checked_turn_input(text.clone(), false) else { return Ok(()) };
@@ -7904,7 +7959,11 @@ fn observe_composer_key_with_scroll(
             buffer.observe_targeted(key, now, BufferedTextTarget::PendingUserInput(target)),
         )
     } else if state.has_pending_interaction() {
-        state.handle_key(key)
+        // A panel whose text is cut off takes the scroll keys; the rest answer it.
+        match scroll_request(renderer, &key).filter(|_| renderer.panel_scrolls()) {
+            Some(delta) => Action::Tick(renderer.scroll(delta)),
+            None => state.handle_key(key),
+        }
     } else {
         arm_verified_collapsed_paste(state, buffer, &key, now);
         if apply_fragile_clipboard_paste_from_key(state, buffer, &key, now) {
@@ -12001,6 +12060,49 @@ b");
 
     /// A failed switch must not strand the UI pending against a thread that will
     /// never arrive — the session goes back to the one it left.
+    /// 카드가 열려 있을 때의 스크롤 키는 카드가 받고, 잘린 글이 없으면 카드의 답으로 간다.
+    #[test]
+    fn page_keys_reach_the_text_cut_off_inside_an_open_card() {
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.set_terminal_size((100, 40));
+        let mut state = AppState::new(
+            "thread-1".to_owned(), ".".to_owned(), "시험".to_owned(), Vec::new(), "gpt-5.6-sol", None,
+        );
+        let steps = (1..=40).map(|step| format!("step-{step}")).collect::<Vec<_>>().join("\n");
+        state.handle_notification("error", &json!({ "turnId": "turn-1", "willRetry": false, "error": {
+            "message": "stopped", "codexErrorInfo": "misalignmentPolicyViolation",
+            "misalignment": { "detailedExplanation": steps, "steer": { "message": "go on" } }
+        } }));
+        let mut buffer = ComposerPasteBuffer::default();
+        let mut key = |state: &mut AppState, renderer: &mut Renderer, code| {
+            renderer.render(&[], state.view()).unwrap();
+            observe_composer_key_with_scroll(state, renderer, &mut buffer, press(code, KeyModifiers::NONE), Instant::now())
+        };
+        assert!(matches!(key(&mut state, &mut renderer, KeyCode::PageDown), Action::None));
+        key(&mut state, &mut renderer, KeyCode::Enter);
+        assert!(matches!(key(&mut state, &mut renderer, KeyCode::PageUp), Action::Tick(false)));
+        assert!(matches!(key(&mut state, &mut renderer, KeyCode::PageDown), Action::Tick(true)));
+        assert!(matches!(key(&mut state, &mut renderer, KeyCode::PageUp), Action::Tick(true)));
+        assert!(matches!(key(&mut state, &mut renderer, KeyCode::Enter), Action::ContinueStoppedChat(text) if text == "go on"));
+    }
+
+    #[test]
+    fn continuing_a_stopped_chat_sends_the_message_verbatim_as_acknowledged() {
+        let mut state = AppState::new(
+            "thread-1".to_owned(), ".".to_owned(), "시험".to_owned(), Vec::new(), "gpt-5.6-sol", Some("high"),
+        );
+        let steer = "/new $skill @file 그대로";
+        let params = continue_stopped_params(&mut state, steer, 1234);
+        assert_eq!(params["threadId"], "thread-1");
+        assert_eq!(params["input"], json!([{ "type": "text", "text": steer, "text_elements": [] }]));
+        // 서버는 문자열 값만 받으므로 순정처럼 JSON을 글자로 담는다.
+        assert_eq!(params["responsesapiClientMetadata"], json!({ "misalignment_override": "{\"timestamp\":1234}" }));
+        // 빼면 대화에 이미 실린 지침이 유지되고, 보내면 확인한 메시지에 다른 글이 붙는다.
+        assert!(params.get("additionalContext").is_none());
+        assert_eq!(params["effort"], "high");
+        assert_eq!(params["model"], state.selected_model_name());
+    }
+
     #[test]
     fn a_failed_switch_falls_back_to_the_previous_thread() {
         let mut state = starting_state();

@@ -168,6 +168,16 @@ Codex 0.x.y 기준으로 호환성 업데이트해
 - 기본값 변경: 캐시된 도구 목록이 있는 stdio MCP 서버는 첫 도구 호출 때 시작한다(#62366). MCP 목록에 시작 전 상태가 더 자주 보일 수 있으나 기존 상태 표시로 처리된다. 실제 화면은 확인하지 않았다.
 - 실제 0.172.0 app-server 모델 목록 10개(기본 `gpt-6.2-sol`)는 0.171.0과 같고 모두 단가 표에 있다.
 
+### 2026-12-31 안전 차단(`misalignmentPolicyViolation`) 확인 카드
+
+- `Potentially unintended activity` 차단은 요청이 아니라 대화를 멈춘다. 막힌 턴을 `thread/revert`로 빼도 같은 모델의 다음 메시지와 압축이 다시 막혔다(0.180.0 세션 한 건). 그래서 이 차단은 되돌리지 않고 순정 TUI의 `chatwidget/misalignment_policy.rs`, `app/misalignment_policy.rs`와 같은 규칙으로 붙든다. `cyberPolicy`, `bioPolicy`는 기존처럼 되돌린다.
+- 감지 내용은 실시간 `error`, `turn/completed`의 `error.misalignment`(`detailedExplanation`, `steer.message`)로만 온다. 기록에는 저장되지 않아 다시 연 대화는 새 대화와 다른 대화만 고를 수 있다. 설명은 64KiB, 지시는 1,024바이트까지만 받는다.
+- 이어서 진행은 `steer.message`를 그대로 `turn/start`로 보내고 `responsesapiClientMetadata.misalignment_override`에 `{"timestamp": 밀리초}`를 글자로 넣는다. `additionalContext`는 빼야 기존 지침이 유지되고 확인한 지시에 다른 글이 붙지 않는다.
+- 순정과 다른 점: 순정은 대기 메시지와 초안을 지우지만 여기서는 보내지 않고 입력창에 남긴다. 에이전트 센터 항목은 없는 기능이라 뺐고, 사이드 대화에서는 닫기만 제공한다.
+- 카드는 `keep_stopped_card`가 다시 띄운다. 새 전송 경로를 만들면 `chat_stopped`로 막는지 확인한다.
+- 실제 차단 없이 시험하는 방법: 임시 `CODEX_HOME`의 `config.toml`에 `model_provider`로 로컬 가짜 Responses 서버를 지정하고(`requires_openai_auth = false`, `supports_websockets = false`), `response.failed`에 `code: misalignment_policy_violation`을 돌려준다. 화면은 [ConPTY 절차](Windows-호스트-통합-주의.md)로 본다. 새 `APPDATA`에는 `settings.toml`에 `codex_provider_enabled = "true"`, `claude_provider_enabled = "false"`를 넣어야 입력이 실제 Claude로 가지 않는다.
+- 카드가 열려 있을 때 `PageUp`/`PageDown`이 스크롤로 가지 않던 결함을 `observe_composer_key_with_scroll`에서 고쳤다. 1.11.157의 승인 창 스크롤은 렌더러 시험만 통과했고 키 경로를 시험하지 않아 휠만 됐다.
+
 ### 2026-11-23 Codex 0.171.0 기준 갱신 — 코드 변경 없음
 
 - 0.170.0→0.171.0 스키마는 `modelProvider/default/set`·`thread/realtime/list`·`thread/search/cancel`·`thread/search/stream`(취소 포함) 요청, `thread/search/partial` 알림, 오류 값 `bioPolicy`, 선택 필드(`environmentId`, `AccountUpdatedNotification.reason` 등) 추가와 서버 요청 `currentTime/read` 제거다. DevezVibe는 제거·추가 항목을 쓰지 않고 `thread/sample`도 그대로다.

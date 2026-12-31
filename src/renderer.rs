@@ -5901,7 +5901,7 @@ fn paint_text_into_frame(
         );
         if hovered && let Some(hover_tone) = hover_tone {
             style.bold = true;
-            if matches!(tone, Tone::Muted | CONCLUSION_TONE) || hover_tone != Tone::Plain {
+            if tone == Tone::Muted || hover_tone != Tone::Plain {
                 style.foreground = tone_rgb(hover_tone);
             }
         }
@@ -6020,12 +6020,10 @@ fn paint_line_into_frame(
         (line, hovered_columns)
     };
     // 배경 대신 굵은 글자로 마우스가 올라간 곳을 가리키는 항목이다. 단계 선택은 밝은 색,
-    // 접기 줄과 Shell, 파일 변경 제목, 사이드패널 단추는 `Point` 색을 쓴다. 펼친 접기 줄은
-    // 평소에 이미 그 색이라 본문 글자색으로 바꾼다.
+    // 접기 줄과 Shell, 파일 변경 제목, 사이드패널 단추는 `Point` 색을 쓴다.
     let hover_tone = hovered_columns.as_ref().and_then(|hovered| {
         match line.pick.as_ref().and_then(|regions| regions.at(hovered.start)) {
             Some(Pick::Effort(_) | Pick::Ultracode) => Some(Tone::Plain),
-            Some(Pick::History(_)) if line.tone == CONCLUSION_TONE => Some(Tone::Plain),
             Some(Pick::History(_) | Pick::SidePanelToggle) => Some(CONCLUSION_TONE),
             Some(_) => None,
             None => line.tool_heading.map(|_| CONCLUSION_TONE),
@@ -13179,12 +13177,12 @@ fn progress_group_lines(
     expanded_tools: &HashSet<u64>,
 ) -> Vec<PaintLine> {
     let rows = visible_transcript_blocks(block.children(), shell_display_mode, diff_display_mode);
-    let (marker, tone) = if expanded { ("▾ ", CONCLUSION_TONE) } else { ("▸ ", Tone::Muted) };
+    let marker = if expanded { "▾ " } else { "▸ " };
     let mut heading = PaintLine {
         prefix: marker.to_owned(),
-        prefix_tone: tone,
+        prefix_tone: Tone::Muted,
         text: String::new(),
-        tone,
+        tone: Tone::Muted,
         bold: false,
         tool_heading: None,
         pick: None,
@@ -34136,25 +34134,18 @@ mod tests {
     }
 
     #[test]
-    fn a_fold_line_rests_and_hovers_in_different_colors_and_leaves_the_background() {
+    fn hovering_a_fold_line_paints_its_text_in_the_point_color_and_leaves_the_background() {
         theme::set_current(ThemeKind::Dark);
         let group = Block::progress_group(vec![Block::new(BlockKind::Assistant, "Codex", "진행")]);
-        for (expanded, text, resting, pointed) in [
-            (false, "▸ 1 earlier update", Tone::Muted, CONCLUSION_TONE),
-            (true, "▾ 1 earlier update", CONCLUSION_TONE, Tone::Plain),
-        ] {
-            let line = &block_group_lines(&group, 80, ShellDisplayMode::Hide, DiffDisplayMode::Hide, expanded)[0];
-            assert_eq!(painted(line), text);
-            let hovered = Renderer::hover_columns(line, None, Some(&Pick::History(group.id())));
-            assert_eq!(hovered, Some(0..18));
-            for (hover, tone, bold) in [(None, resting, false), (hovered, pointed, true)] {
-                let mut frame = CellFrame::new(80, 1);
-                paint_line_into_frame(&mut frame, 0, line, None, hover, None);
-                for column in [0, 2] {
-                    let style = frame.cell(column, 0).style;
-                    assert_eq!((style.foreground, style.bold, style.background), (tone_rgb(tone), bold, None));
-                }
-            }
+        let line = &block_group_lines(&group, 80, ShellDisplayMode::Hide, DiffDisplayMode::Hide, false)[0];
+        assert_eq!(painted(line), "▸ 1 earlier update");
+        let hovered = Renderer::hover_columns(line, None, Some(&Pick::History(group.id())));
+        assert_eq!(hovered, Some(0..18));
+        for (hover, tone, bold) in [(None, Tone::Muted, false), (hovered, CONCLUSION_TONE, true)] {
+            let mut frame = CellFrame::new(80, 1);
+            paint_line_into_frame(&mut frame, 0, line, None, hover, None);
+            let style = frame.cell(2, 0).style;
+            assert_eq!((style.foreground, style.bold, style.background), (tone_rgb(tone), bold, None));
         }
     }
 

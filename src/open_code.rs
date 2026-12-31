@@ -6069,13 +6069,13 @@ mod tests {
     #[test]
     fn explicit_skill_items_request_the_native_open_code_skill_tool() {
         let instruction = explicit_skill_instruction(&[
-            json!({ "type": "text", "text": "$luna-loop 검증" }),
-            json!({ "type": "skill", "name": "luna-loop", "path": "SKILL.md" }),
+            json!({ "type": "text", "text": "$insane-search 검색" }),
+            json!({ "type": "skill", "name": "insane-search", "path": "SKILL.md" }),
         ])
         .expect("명시적 Skill 지침");
 
         assert!(instruction.contains("native skill tool"));
-        assert!(instruction.contains("luna-loop"));
+        assert!(instruction.contains("insane-search"));
     }
 
     #[test]

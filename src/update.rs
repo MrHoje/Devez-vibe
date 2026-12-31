@@ -23,20 +23,14 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "이제 거부된 명령, 연결 재시도, 사용량 한도 대기 알림도 작업이 끝나면 `Worked for` 줄 안으로 접고, 거부된 명령은 실패 개수에 포함합니다.",
-    "이제 응답 중에 역할을 바꿔 메시지를 보내면 그 메시지부터 새 역할이 적용됩니다. Codex에서 Reviewer로 바꾸거나 Reviewer에서 바꾸면 응답이 끝난 뒤 시작합니다.",
-    "Claude가 답변을 시작하기 전에 Esc로 멈추고 다시 보내면 작업 중에도 `X Interrupted`가 계속 표시되던 문제를 수정했습니다.",
-    "이제 승인 창의 긴 명령을 12줄씩 보여 주고, 휠이나 `PageUp`/`PageDown`으로 끝까지 읽을 수 있습니다.",
-    "이제 펼친 `Worked for` 줄을 파란색으로 표시해 접힌 줄과 쉽게 구분할 수 있습니다.",
+    "이제 OpenAI 안전 장치가 Codex 대화를 멈추면 확인 카드가 열립니다. 감지 내용이 오면 검토한 뒤 이어서 진행할 수 있고, 새 대화나 다른 대화로 넘어갈 수도 있습니다.",
+    "승인 창의 긴 명령이 `PageUp`/`PageDown`으로 스크롤되지 않던 문제를 수정했습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Denied commands, connection retries, and usage limit waits now fold into the `Worked for` line once the work finishes, and denied commands count as failed.",
-    "Switching roles and sending a message mid-response now applies the new role from that message on. In Codex, switching to or from Reviewer takes effect after the response ends.",
-    "Fixed `X Interrupted` staying on screen while work was running after you pressed Esc before Claude began answering and sent the message again.",
-    "Long commands in the approval window now show 12 lines at a time, and you can read the rest with the wheel or `PageUp`/`PageDown`.",
-    "An open `Worked for` line is now blue, so it is easy to tell from a folded one.",
+    "When OpenAI's safety system stops a Codex chat, a card now opens. If findings arrive, you can review them and continue, or move to a new or another chat.",
+    "Fixed long commands in the approval window not scrolling with `PageUp`/`PageDown`.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

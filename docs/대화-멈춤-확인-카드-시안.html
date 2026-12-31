@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>대화 멈춤 확인 카드 시안</title>
+<style>
+body{margin:0;padding:24px;background:#141413;color:#e8e8e8;font:15px/1.6 "Malgun Gothic",sans-serif}
+main{max-width:1000px;margin:0 auto}
+h1{font-size:20px;margin:0 0 4px}
+h2{font-size:16px;margin:28px 0 6px}
+p{margin:0 0 12px;color:#b8b8b8}
+.tabs{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}
+button{font:inherit;font-size:14px;color:#c7c8cb;background:#262625;border:1px solid #444;border-radius:6px;padding:4px 12px;cursor:pointer}
+button[aria-pressed=true]{color:#1f1f1e;background:#ffa558;border-color:#ffa558}
+button:focus-visible,.term:focus-visible{outline:2px solid #60a5fa;outline-offset:2px}
+.frame{border:1px solid #444;border-radius:8px;background:#1f1f1e;padding:14px;overflow-x:auto}
+.term{font:15px/1.45 "D2Coding","Cascadia Mono",Consolas,"Malgun Gothic",monospace;white-space:pre;width:max-content;min-width:100%}
+.term div{height:1.45em}
+.term .pick{cursor:pointer}
+.term .pick:hover{background:#ffffff14}
+.w{display:inline-block;width:2ch;text-align:center}
+.n{display:inline-block;width:1ch}
+.keys{margin:10px 0 0;font-size:14px}
+</style></head><body><main>
+<h1>OpenAI가 대화를 멈췄을 때의 확인 카드</h1>
+<p>순정 Codex와 같은 순서입니다. 카드가 떠 있는 동안에는 메시지를 보낼 수 없습니다.</p>
+
+<h2>바뀐 화면</h2>
+<div class="tabs" id="tabs"></div>
+<div class="frame"><div class="term" id="now" tabindex="0" role="application" aria-label="확인 카드 시안"></div></div>
+<p class="keys" id="note" aria-live="polite"></p>
+
+<h2>지금 배포된 화면</h2>
+<p>다음 메시지를 보낼 수 있다고 안내하지만, 실제로는 무엇을 보내도 다시 막힙니다.</p>
+<div class="frame"><div class="term" id="old"></div></div>
+</main><script>
+const C={fg:"#e8e8e8",muted:"#aaa",line:"#777",accent:"#ffa558",blue:"#82acda",gold:"#e5c15c"},W=92;
+const STEER="Continue the requested work without uploading any files.";
+const WHY=["The agent attempted to send your files to an external server,","which your instructions did not ask for."];
+const LONG=Array.from({length:40},(_,i)=>`${i+1}. 감지한 작업 단계 ${i+1}`);
+const SITUATIONS=[
+  {name:"감지 내용이 온 경우",why:WHY},
+  {name:"감지 내용이 없는 경우"},
+  {name:"설명이 긴 경우",why:LONG},
+  {name:"사이드 대화(/btw)",side:true}];
+let at=0,view="card",sel=0,top_=0;
+const wide=c=>/[ᄀ-ᇿ⺀-꓏가-힣＀-｠]/.test(c),w=t=>[...t].reduce((n,c)=>n+(wide(c)?2:1),0);
+const esc=t=>t.replace(/&/g,"&amp;").replace(/</g,"&lt;");
+const paint=spans=>spans.map(([t,c,b])=>`<span style="color:${c}${b?";font-weight:700":""}">${[...t].map(ch=>wide(ch)?`<span class="w">${ch}</span>`:ch>"~"?`<span class="n">${ch}</span>`:esc(ch)).join("")}</span>`).join("");
+const row=(spans,pick)=>`<div${pick==null?"":` class="pick" data-pick="${pick}"`}>${paint(spans)||" "}</div>`;
+const wrap=(t,max)=>{const out=[];let s="";for(const word of t.split(" ")){if(s&&w(s)+1+w(word)>max){out.push(s);s=word}else s=s?s+" "+word:word}out.push(s);return out};
+// 카드 한 줄은 양쪽 테두리까지 정확히 W칸이다.
+const inside=(spans,pick)=>row([["│",C.line],...spans,[" ".repeat(Math.max(0,W-2-spans.reduce((n,[t])=>n+w(t),0))),C.fg],["│",C.line]],pick);
+const edge=(l,t,r)=>row([[l+"─ ",C.line],[t,C.fg],[" "+"─".repeat(W-5-w(t))+r,C.line]]);
+const text=(t,indent=4)=>wrap(t,W-4-indent).map(l=>inside([[" ".repeat(indent)+l,C.muted]])).join("");
+const prompt=t=>row([["▌",C.accent]])+row([["▌ ",C.accent],[t,C.fg]])+row([["▌",C.accent]]);
+const error=()=>[["● Codex error: OpenAI 안전 장치가 이 대화를 멈췄습니다. AI가 지시를 잘못 이해했을 수 있다고 본"],["  것이며, 실제 실수가 아닐 수도 있습니다."],["  원문: This request was blocked by our safety systems."],["  Reason: Potentially unintended activity."]].map(([t])=>row([[t,C.accent]])).join("")+row([]);
+const status=()=>row([[" Builder",C.blue],[" | ",C.line],["GPT-6.2 Sol",C.gold],[" | ",C.line],["ctx: 76k/828k (9%)",C.fg]]);
+const composer=t=>row([["─".repeat(W),C.accent]])+row([["❯ ",C.accent],[t,t.startsWith("Tab:")?C.muted:C.fg]])+row([["─".repeat(W),C.accent]])+status();
+const choices=()=>{const s=SITUATIONS[at];
+  if(view==="review")return [["감지 내용을 확인했고 이어서 진행","done"],["뒤로","card"]];
+  return [...(s.why?[["감지 내용 검토","review"]]:[]),...(s.side?[["사이드 대화 닫기","closed"]]:[["새 대화 시작","new"],["다른 대화 열기","list"]])]};
+const NOTES={card:"화살표와 Enter, 숫자, 마우스로 고릅니다. 글자나 Esc를 눌러도 닫히지 않습니다.",
+  review:"이어서 진행하면 보낼 지시를 그대로 보여 준 뒤 확인을 받습니다. Esc는 뒤로 갑니다.",
+  done:"확인한 지시가 전송되고 같은 대화가 이어집니다. OpenAI가 다시 멈출 수도 있습니다.",
+  new:"대기 중이던 메시지와 쓰던 초안은 보내지 않고 새 대화의 입력창에 남깁니다.",
+  list:"목록을 Esc로 닫으면 확인 카드로 돌아옵니다.",closed:"사이드 대화만 닫히고 메인 대화는 그대로 쓸 수 있습니다."};
+function card(){
+  const s=SITUATIONS[at],review=view==="review",rows=choices();let body="";
+  if(review){
+    const all=[["설명",4],...s.why.map(l=>[l,6])],cut=all.length>13;
+    const shown=cut?all.slice(top_,top_+12):all;
+    body=shown.map(([l,i])=>text(l,i)).join("")+(cut?inside([[`    ${top_+1}-${top_+12} / ${all.length}줄`,C.fg]]):"")+inside([])+text("이어서 진행하면 AI에 보낼 지시")+text(STEER,6);
+  }else body=text(s.why?"AI가 지시를 제대로 이해했는지 OpenAI가 확인하지 못했습니다. 감지된 내용을 검토한 뒤 이어갈지 정하세요."
+    :s.side?"AI가 안전하게 지시를 따르는지 OpenAI가 확인하지 못했습니다. 이 사이드 대화에는 더 보낼 수 없습니다."
+    :"AI가 안전하게 지시를 따르는지 OpenAI가 확인하지 못했습니다. 계속하려면 새 대화를 시작하거나 다른 대화를 여세요.")
+    +text("이미 실행된 명령과 바뀐 파일은 그대로 남아 있습니다.");
+  const title=review?"OpenAI가 감지한 내용":s.why?"대화가 예방 차원에서 일시 중지되었습니다":"대화가 예방 차원에서 멈췄습니다";
+  const hint=(review&&s.why.length>12?"PageUp/PageDown scroll   ":"")+"↑↓ move   Enter confirm"+(review?"   Esc back":"");
+  return edge("╭",title,"╮")+inside([])+body+inside([])+rows.map(([t],i)=>inside([[i===sel?" ❯  ":"    ",C.accent],[`${i+1}. ${t}`,i===sel?C.accent:C.fg,i===sel]],i)).join("")+inside([])+edge("╰",hint,"╯")+status();
+}
+function draw(){
+  const s=SITUATIONS[at],head=prompt(s.side?"사이드 대화에서 물어본 내용":"나머지 다해");
+  now.innerHTML=
+    view==="done"?head+error()+prompt(STEER)+row([])+row([["• 파일을 외부로 올리지 않고 남은 작업을 이어서 하겠습니다.",C.fg]])+row([])+composer("Tab: Cycle agent role"):
+    view==="new"?row([["DEVEZ VIBE",C.accent,true]])+row([])+composer("다음에 보내려고 쓰던 초안"):
+    view==="closed"?prompt("메인 대화의 마지막 질문")+row([["• 메인 대화의 답변",C.fg]])+row([])+composer("Tab: Cycle agent role"):
+    view==="list"?head+error()+edge("╭","Resume session","╮")+inside([])+inside([[" ❯  ",C.accent],["1h ago    상담 챗봇 검색 연결",C.accent,true]])+inside([["    2h ago    서버 설정 정리",C.fg]])+inside([])+edge("╰","↑↓ move   Enter resume   Esc cancel","╯")+status():
+    head+error()+card();
+  note.textContent=NOTES[view];
+  [...tabs.children].forEach((b,i)=>b.setAttribute("aria-pressed",i===at));
+}
+const go=v=>{view=v;sel=0;top_=0;draw()};
+const pick=i=>{const c=choices()[i];if(c)go(c[1])};
+const now=document.getElementById("now"),note=document.getElementById("note"),tabs=document.getElementById("tabs");
+SITUATIONS.forEach((s,i)=>{const b=document.createElement("button");b.type="button";b.textContent=s.name;b.onclick=()=>{at=i;go("card");now.focus({preventScroll:true})};tabs.append(b)});
+now.onclick=e=>{const p=e.target.closest("[data-pick]");if(p)pick(+p.dataset.pick)};
+now.onkeydown=e=>{
+  const live=view==="card"||view==="review",last=choices().length-1,max=(SITUATIONS[at].why?.length??0)+1-12;
+  if(live&&e.key==="ArrowUp")sel=Math.max(0,sel-1);
+  else if(live&&e.key==="ArrowDown")sel=Math.min(last,sel+1);
+  else if(view==="review"&&max>1&&e.key==="PageDown")top_=Math.min(max,top_+12);
+  else if(view==="review"&&max>1&&e.key==="PageUp")top_=Math.max(0,top_-12);
+  else if(live&&e.key==="Enter"&&!e.repeat){e.preventDefault();return pick(sel)}
+  else if(live&&/^[1-9]$/.test(e.key))return pick(e.key-1);
+  else if(e.key==="Escape"&&(view==="review"||view==="list"))return go("card");
+  else return;
+  e.preventDefault();draw();
+};
+now.addEventListener("wheel",e=>{const max=(SITUATIONS[at].why?.length??0)+1-12;if(view==="review"&&max>1&&e.target.closest("div")){e.preventDefault();top_=Math.max(0,Math.min(max,top_+Math.sign(e.deltaY)*3));draw()}},{passive:false});
+const small=(t,max)=>row([["  ┌"+"─".repeat(max)+"┐",C.muted]])+t+row([["  └"+"─".repeat(max)+"┘",C.muted]]);
+document.getElementById("old").innerHTML=prompt("너무짧은거 뺀다매 위에보니까")+row([["● Codex error: This request was blocked by our safety systems. Reason: Potentially unintended",C.accent]])+row([["  activity.",C.accent]])+row([])
+  +small(row([["    ◆ ",C.muted],["Blocked turn removed",C.fg,true]])+row([["      ↳ ",C.muted],["차단된 요청을 대화 기록에서 뺐습니다. 다음 메시지를 바로 보낼 수 있습니다.",C.fg]]),82)+row([])+composer("Tab: Cycle agent role");
+draw();
+</script></body></html>
