@@ -5563,7 +5563,7 @@ function resumeAfterUsageLimit(session, wait, now = Date.now()) {
   session.turn.assistantError = null;
   session.turn.sawStreamText = false;
   session.turn.sawVisibleText = false;
-  notify("warning", { threadId: session.id, message: "Claude 사용량 한도 초기화 시각이 되어 작업을 이어갑니다." });
+  notify("warning", { threadId: session.id, recovery: "usageLimit", message: "Claude 사용량 한도 초기화 시각이 되어 작업을 이어갑니다." });
   // Reuse the live query: model, effort, role policy and permission checks stay
   // intact. Never replay the original prompt (which may contain side effects).
   try {
@@ -5606,6 +5606,7 @@ function waitForUsageLimit(session) {
   }, 1000);
   notify("warning", {
     threadId: session.id,
+    recovery: "usageLimit",
     message: `Claude 사용량 한도에 도달했습니다. ${new Date(resetsAt).toLocaleString("ko-KR")} 이후 자동으로 이어갑니다.\nEsc로 대기를 취소할 수 있습니다.`,
   });
   return true;
@@ -5952,6 +5953,7 @@ async function consumeMessage(session, message) {
     notify("warning", {
       threadId: session.id,
       provider: "Claude",
+      deniedTool: message.tool_name || "Tool",
       message: `${message.tool_name || "Tool"} was denied${reason ? `: ${reason}` : "."}`,
     });
   } else if (message.type === "prompt_suggestion") {
@@ -5965,7 +5967,7 @@ async function consumeMessage(session, message) {
     else session.pendingRateLimitInfo = message.rate_limit_info;
     notify("claude/account/updated", { threadId: session.id, rateLimitInfo: message.rate_limit_info });
   } else if (message.type === "system" && message.subtype === "api_retry") {
-    notify("warning", { threadId: session.id, provider: "Claude", message: `Claude API 재시도 ${message.attempt}/${message.max_retries}` });
+    notify("warning", { threadId: session.id, provider: "Claude", recovery: "retry", message: `Claude API 재시도 ${message.attempt}/${message.max_retries}` });
   } else if (message.type === "system" && message.subtype === "session_writes_lost") {
     const lost = [];
     if (message.lost?.includes("transcript")) lost.push("대화 기록");
@@ -6167,6 +6169,7 @@ function takeInterruptedInputs(id, messages) {
 // Steering pushes the prompt straight into the SDK input stream, so the running
 // turn picks it up at its next model request instead of waiting for the turn to
 // end. Model, effort and permission mode stay untouched: the turn is mid-flight.
+// The role may change with it, so its read-only policy is applied here too.
 async function steerPrompt(params) {
   const id = liveSessionId(params.sessionId);
   const session = sessions.get(id);
@@ -6195,8 +6198,17 @@ async function steerPrompt(params) {
   // instead of arriving with no turn to attach to.
   session.steerPending = (session.steerPending || 0) + 1;
   const content = await inputContent(params.input, params.handoffContext);
+  applyToolPolicy(session, params);
   pushUserInput(session, content, params.handoffContext);
   return { turn: { id: turnId }, steered: true };
+}
+
+// The role's read-only policy, or none: it binds the turn and the background work
+// it starts, until the next prompt or steer replaces it. An input that names no
+// policy, such as /compact, keeps the one in force rather than silently lifting it.
+function applyToolPolicy(session, params) {
+  if (!("toolPolicy" in params)) return;
+  session.toolPolicy = params.toolPolicy && typeof params.toolPolicy === "object" ? params.toolPolicy : null;
 }
 
 async function runPrompt(session, params) {
@@ -6260,16 +6272,7 @@ async function runPrompt(session, params) {
         });
       }
     }
-    // The role's read-only policy, or none: it binds this turn and the background
-    // work it starts, until the next prompt replaces it. Steering carries no
-    // policy of its own — it joins the turn already running — so a steer that
-    // lands here because that turn is gone must keep the policy in force rather
-    // than silently lifting the role's restrictions.
-    if ("toolPolicy" in params) {
-      session.toolPolicy = params.toolPolicy && typeof params.toolPolicy === "object"
-        ? params.toolPolicy
-        : null;
-    }
+    applyToolPolicy(session, params);
     // Without a handoff the input is a bare command such as /compact, which must
     // stay at the start of the text; the notice waits for the next prompt.
     const forkNotice = session.forkedMidTurn && params.handoffContext;
@@ -6292,6 +6295,7 @@ async function runPrompt(session, params) {
       content = recovery.inputs.flatMap((input) => input.content);
     }
     const uuid = pushUserInput(session, content, context);
+    session.turn.promptUuid = uuid;
     if (forkNotice) session.forkedMidTurn = false;
     if (params.crashRestart) {
       session.turn.restartUuid = uuid;
@@ -7353,15 +7357,20 @@ async function dispatch(method, params = {}) {
       // a new turn after the stop (measured on 0.3.309). `cancelQueued` drops
       // them; the runtime has it (capability `interrupt_cancel_queued_v1`)
       // though the typings do not, and older CLIs ignore the field.
-      const interrupt = withSessionQuery(session, (current) => current.interrupt({ cancelQueued: true }));
+      let receipt;
+      const interrupt = withSessionQuery(session, (current) => current.interrupt({ cancelQueued: true }))
+        .then((answer) => { receipt = answer; });
       // 답 없는 중단을 기다리면 호스트 화면이 요청 상한(10분)까지 멈춘다.
       if (!await cliAnswers(interrupt, CLI_INTERRUPT_TIMEOUT_MS)) {
         dropUnresponsiveCli(session, query);
         return {};
       }
-      // Kept open for a steer whose run has not begun: nothing is running to
-      // send the result that would close it.
-      if (session.turn === turn && turn.awaitingSteer) finishTurn(session, null);
+      // Kept open for a steer whose run has not begun, or for a prompt the CLI
+      // dropped before starting it (a session's first waits seconds for MCP
+      // servers): nothing is running to send the result that would close it.
+      if (session.turn === turn && (turn.awaitingSteer || receipt?.cancelled?.includes(turn.promptUuid))) {
+        finishTurn(session, null);
+      }
     }
     return {};
   }
@@ -8185,7 +8194,7 @@ function startupFailureGuideGaps() {
 async function runSystemWarningSelfTest() {
   const captured = [];
   const originalWrite = process.stdout.write;
-  const session = { id: "system-warning-self-test", subagents: new Map() };
+  const session = { id: "system-warning-self-test", subagents: new Map(), permissionDenials: [] };
   const losses = [
     [["transcript"], "ENOSPC", "대화 기록"],
     [["global_config"], "EDQUOT", "전역 설정"],
@@ -8200,8 +8209,18 @@ async function runSystemWarningSelfTest() {
     await consumeMessage(session, { type: "system", subtype: "informational", level: "warning", content: "hook callback failed" });
     await consumeMessage(session, { type: "system", subtype: "informational", level: "warning", content: "" });
     await consumeMessage(session, { type: "system", subtype: "informational", level: "info", content: "ordinary status" });
+    await consumeMessage(session, { type: "system", subtype: "permission_denied", tool_name: "Bash", tool_use_id: "denied", decision_reason: "Dangerous rm" });
+    await consumeMessage(session, { type: "system", subtype: "api_retry", attempt: 1, max_retries: 10 });
   } finally {
     process.stdout.write = originalWrite;
+  }
+  const retry = captured.pop();
+  if (retry?.method !== "warning" || retry.params.recovery !== "retry" || !retry.params.message.includes("1/10")) {
+    throw new Error(`Claude API retry warning self-test failed: ${JSON.stringify(retry)}`);
+  }
+  const denied = captured.pop();
+  if (denied?.method !== "warning" || denied.params.deniedTool !== "Bash" || denied.params.message !== "Bash was denied: Dangerous rm") {
+    throw new Error(`Claude permission denial warning self-test failed: ${JSON.stringify(denied)}`);
   }
   if (session.turn || captured.length !== losses.length + 1
     || captured.some((event) => event.method !== "warning" || event.params.threadId !== session.id || event.params.provider !== "Claude")
@@ -9922,6 +9941,8 @@ async function runSelfTest() {
       || retryInputs[0].message.content[0].text.includes("Usage limit reached")) {
       throw new Error("Usage limit continuation duplicated or replaced the session turn");
     }
+    const limitNotices = captured.join("").split("\n").filter((line) => line.includes('"recovery":"usageLimit"'));
+    if (limitNotices.length !== 2) throw new Error(`Usage limit notices are not marked as recovery: ${limitNotices.length}`);
     await rejectLimit();
     await consumeMessage(limitSession, failedResult);
     const cancelledWait = limitSession.usageLimitWait;
@@ -10096,9 +10117,24 @@ async function runSelfTest() {
       if (steerSession.turn || stopped?.status !== "interrupted") {
         throw new Error(`Claude steer wait survived Esc: ${JSON.stringify(stopped)}`);
       }
-      // The CLI had saved the prompt and first steer, but only enqueued the second.
       steerSession.queue = new AsyncQueue();
       const send = (text) => ({ sessionId: steerSession.id, input: [{ type: "text", text }], handoffContext: "role" });
+      // Esc before the CLI starts the prompt drops it, and no result will ever close
+      // the turn. A dropped steer leaves the running turn to its own result.
+      for (const [dropped, open] of [["steer", true], ["prompt", false]]) {
+        await startPrompt(send("prompt"));
+        await steerPrompt(send("steer"));
+        const cancelled = steerSession.queue.values.filter((sent) => sent.message.content[0].text === dropped).map((sent) => sent.uuid);
+        steerSession.query.interrupt = async () => ({ still_queued: [], cancelled });
+        steerNotices.length = 0;
+        await dispatch("session/interrupt", { sessionId: steerSession.id });
+        if (Boolean(steerSession.turn) !== open) throw new Error(`Claude Esc with a dropped ${dropped} left its turn ${open ? "closed" : "open"}`);
+        await consumeMessage(steerSession, { ...steerResult(0), subtype: "error_during_execution" });
+        const ends = steerNotices.filter((notice) => notice.method === "turn/completed").map((notice) => notice.params.turn.status);
+        if (ends.join() !== "interrupted") throw new Error(`Claude Esc with a dropped ${dropped} ended its turn as ${ends}`);
+        steerSession.queue.values.length = 0;
+      }
+      // The CLI had saved the prompt and first steer, but only enqueued the second.
       await startPrompt(send("original"));
       await steerPrompt(send("saved"));
       await steerPrompt(send("missing"));
@@ -10157,6 +10193,19 @@ async function runSelfTest() {
       if (plainSlash !== "\n/compact 설명" || fromSubagent || pieces.join("") !== longContext
         || pieces.some((piece) => piece.length > TURN_CONTEXT_PIECE || /[\uD800-\uDBFF]$/.test(piece))) {
         throw new Error(`Claude turn context self-test failed: ${JSON.stringify([plainSlash, fromSubagent, pieces.map((piece) => piece.length)])}`);
+      }
+      // A steer that changes the role changes what the running turn may write; one
+      // that names no policy leaves it as it was.
+      const steerDecisions = [];
+      await startPrompt({ ...send("build"), toolPolicy: null });
+      for (const change of [{}, { toolPolicy: { readOnly: true, writableRoots: [] } }, {}, { toolPolicy: null }]) {
+        await steerPrompt({ ...send("follow-up"), ...change });
+        const decision = await toolPolicyHook(steerSession.id, { tool_name: "Write", tool_input: { file_path: "a.txt" } });
+        steerDecisions.push(decision.hookSpecificOutput?.permissionDecision ?? "open");
+      }
+      finishTurn(steerSession, null);
+      if (steerDecisions.join() !== "open,deny,deny,open") {
+        throw new Error(`Claude steer role policy self-test failed: ${steerDecisions}`);
       }
     } finally {
       process.stdout.write = steerWrite;

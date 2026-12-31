@@ -148,6 +148,11 @@ impl AgentMode {
         }
     }
 
+    /// Whether a turn under this role may write nothing at all, not even a plan.
+    pub fn writes_nothing(self) -> bool {
+        self == Self::Reviewer
+    }
+
     /// The role's own instruction, sent on every turn.
     fn instruction(self) -> &'static str {
         match self {

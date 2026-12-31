@@ -601,8 +601,8 @@ impl BackendServer {
                                             .cloned()
                                             .unwrap_or(Value::Null),
                                         "handoffContext": turn_context,
-                                        // 합류할 턴이 사라져 새 턴이 되면 이 제한이
-                                        // 역할의 읽기 전용을 지키는 유일한 수단이다.
+                                        // 이 입력이 역할을 바꿨거나 합류할 턴이 사라져 새 턴이
+                                        // 될 수 있어, 지금 역할의 제한을 늘 함께 보낸다.
                                         "toolPolicy": params.get("toolPolicy").cloned().unwrap_or(Value::Null)
                                     }),
                                     &params,
@@ -4821,7 +4821,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
             prepare_codex_turn_context(&mut params);
             assert_eq!(params["additionalContext"]["devez-vibe-language"]["value"], rule);
             // 응답 중 추가 입력도 같은 묶음을 싣고, Claude 시스템 지침은 한국어일 때만 한 줄 늘어난다.
-            let steering = json!({"additionalContext": crate::steer_additional_context(None)});
+            let steering = json!({"additionalContext": crate::steer_additional_context(None, None)});
             assert!(combined_turn_instructions(&steering, RuntimeKind::Claude).unwrap().ends_with(&rule));
             let opening = json!({"claudeDeveloperInstructions": crate::CLAUDE_DEVEZ_INSTRUCTIONS});
             let request = claude_session_params(&opening, Path::new("."), None);

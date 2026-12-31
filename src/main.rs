@@ -1843,7 +1843,7 @@ async fn start_split_turn(
     state.note_pending_turn_model(&model);
     state.note_pending_turn_effort(&effort);
     let Some(input) = state.checked_turn_input(text.clone(), false) else { return };
-    let agent_mode = state.agent_mode();
+    let agent_mode = state.open_turn_agent();
     let mut params = json!({
         "threadId": state.thread_id,
         "input": input,
@@ -1966,7 +1966,7 @@ async fn execute_split_conversation_action(
                 return Ok(false);
             };
             let Some(input) = state.checked_turn_input(text.clone(), true) else { return Ok(false) };
-            if !steer_turn(server, state, turn_id, &text, input, false).await {
+            if !steer_turn(server, state, turn_id, &text, input).await {
                 state.restore_unsent_steer();
             }
             Ok(false)
@@ -2055,9 +2055,9 @@ async fn event_loop(
         if let Some(thread_id) = state.take_cost_restore() {
             cost_restore_rx = Some(start_cost_restore(thread_id));
         }
-        let mut steered = send_early_steers(server, state, true).await;
+        let mut steered = send_early_steers(server, state).await;
         if let Some(btw) = btw_state.as_mut() {
-            steered |= send_early_steers(server, btw, false).await;
+            steered |= send_early_steers(server, btw).await;
         }
         if steered {
             draw_conversations(state, &mut btw_state, split_focus, renderer)?;
@@ -3213,7 +3213,7 @@ fn pick_action(state: &mut AppState, pick: Pick) -> Action {
 /// Page keys move one viewport at a time while Ctrl+Down keeps the explicit
 /// shortcut to the latest row.
 fn scroll_request(renderer: &Renderer, key: &KeyEvent) -> Option<isize> {
-    if renderer.mode() != RenderMode::Fullscreen {
+    if renderer.mode() != RenderMode::Fullscreen && !renderer.panel_scrolls() {
         return None;
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Down {
@@ -3597,7 +3597,7 @@ async fn run_action(
                 return Ok(false);
             };
             let Some(input) = state.checked_turn_input(text.clone(), true) else { return Ok(false) };
-            if !steer_turn(server, state, turn_id, &text, input, true).await {
+            if !steer_turn(server, state, turn_id, &text, input).await {
                 state.restore_unsent_steer();
             }
         }
@@ -5758,10 +5758,10 @@ async fn send_queued_prompt(
     };
     let Some(input) = state.checked_turn_input(text.clone(), true) else { return Ok(()) };
     devezcode::note_prompt(&text);
-    let params = steer_turn_params(state, &turn_id, input, true);
-    if let Err(error) =
-        await_with_activity(state, renderer, server.request("turn/steer", params)).await?
-    {
+    let params = steer_turn_params(state, &turn_id, input);
+    let sent = await_with_activity(state, renderer, server.request("turn/steer", params)).await?;
+    state.settle_follow_up_role(sent.is_ok());
+    if let Err(error) = sent {
         state.push_notice(BlockKind::Error, "Follow-up input failed", error.to_string());
         state.restore_unsent_steer();
     }
@@ -6305,10 +6305,14 @@ fn turn_additional_context(agent: agent::AgentMode, auto_knowledge: Option<bool>
     context
 }
 
-/// Steering keeps the active turn's role but restates the knowledge state and
-/// the response language, which a steered message would otherwise lack.
-fn steer_additional_context(auto_knowledge: Option<bool>) -> Value {
+/// Steering restates the knowledge state and the response language, which a
+/// steered message would otherwise lack. The role is long and already in force, so
+/// it goes along only when this message changes it.
+fn steer_additional_context(new_role: Option<agent::AgentMode>, auto_knowledge: Option<bool>) -> Value {
     let mut context = json!({ "devez-vibe-language": response_language_context() });
+    if let Some(agent) = new_role {
+        context["devez-vibe-agent"] = json!({ "value": agent.render_turn_block(), "kind": "application" });
+    }
     if let Some(enabled) = auto_knowledge {
         context["devez-vibe-knowledge"] = auto_knowledge_context(enabled);
     }
@@ -7294,6 +7298,7 @@ async fn start_turn(
     // Fixed before a session is built for it: the screen stays live while it
     // opens, and nothing typed meanwhile may reach this prompt's attachments.
     let Some(input) = state.checked_turn_input(text.clone(), false) else { return Ok(()) };
+    let agent_mode = state.open_turn_agent();
     let title_prompt = state.last_sent_display().unwrap_or_else(|| text.clone());
     // A session that does not exist yet is built here, by the prompt that needs
     // it, so it is named after the runtime this prompt runs on.
@@ -7309,7 +7314,6 @@ async fn start_turn(
     }
     state.note_pending_turn_model(&model);
     state.note_pending_turn_effort(&effort);
-    let agent_mode = state.agent_mode();
     let mut params = json!({
         "threadId": state.thread_id,
         "input": input,
@@ -7351,20 +7355,20 @@ async fn start_turn(
     Ok(())
 }
 
-/// Sends follow-up input into the running turn. The split view's side chat
-/// carries no role policy of its own. False when the runtime refused it; the
-/// caller hands the input back.
+/// Sends follow-up input into the running turn. False when the runtime refused it;
+/// the caller hands the input back.
 async fn steer_turn(
     server: &BackendServer,
     state: &mut AppState,
     turn_id: String,
     text: &str,
     input: Vec<Value>,
-    with_role_policy: bool,
 ) -> bool {
     devezcode::note_prompt(text);
-    let params = steer_turn_params(state, &turn_id, input, with_role_policy);
-    match server.request("turn/steer", params).await {
+    let params = steer_turn_params(state, &turn_id, input);
+    let sent = server.request("turn/steer", params).await;
+    state.settle_follow_up_role(sent.is_ok());
+    match sent {
         Ok(_) => true,
         Err(error) => {
             state.push_notice(
@@ -7381,18 +7385,18 @@ fn steer_turn_params(
     state: &mut AppState,
     turn_id: &str,
     input: Vec<Value>,
-    with_role_policy: bool,
 ) -> Value {
+    let (agent, changed) = state.follow_up_role();
     let mut params = json!({
         "threadId": state.thread_id,
         "expectedTurnId": turn_id,
         "input": input,
-        "additionalContext": steer_additional_context(state.knowledge_context())
+        "additionalContext": steer_additional_context(changed.then_some(agent), state.knowledge_context())
     });
-    // The running turn keeps its own role, but the turn this input lands
-    // in may be a fresh one the backend had to reopen. Carrying the role's
-    // write restriction along is what keeps a read-only role read-only then.
-    if with_role_policy && let Some(policy) = state.agent_mode().tool_policy() {
+    // Every follow-up carries its role's write restriction: this message may change
+    // the role, and the turn it lands in may be a fresh one the backend had to
+    // reopen. None means the role has no restriction.
+    if let Some(policy) = agent.tool_policy() {
         params["toolPolicy"] = policy;
     }
     params
@@ -7404,7 +7408,6 @@ fn steer_turn_params(
 async fn send_early_steers(
     server: &BackendServer,
     state: &mut AppState,
-    with_role_policy: bool,
 ) -> bool {
     let steers = state.take_early_steers();
     if steers.is_empty() {
@@ -7418,7 +7421,7 @@ async fn send_early_steers(
         .join("\n\n");
     let input = steers.into_iter().flat_map(|(_, input)| input).collect();
     let turn_id = state.turn_id.clone().unwrap_or_default();
-    if !steer_turn(server, state, turn_id, &text, input, with_role_policy).await {
+    if !steer_turn(server, state, turn_id, &text, input).await {
         state.restore_last_unsent(count);
     }
     true

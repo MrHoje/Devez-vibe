@@ -4195,11 +4195,12 @@ struct McpFailure {
 }
 
 /// What a steer card needs to materialize later: how the prompt read, which
-/// model took it, and when Enter fired (so its duration keeps counting from
-/// the real send, not from when the card finally joins the transcript).
+/// model and role took it, and when Enter fired (so its duration keeps counting
+/// from the real send, not from when the card finally joins the transcript).
 struct PendingSteerPrompt {
     display: String,
     model: String,
+    agent: AgentMode,
     started_at: Instant,
 }
 
@@ -4259,12 +4260,16 @@ pub struct AppState {
     /// only created on flush, since block ids double as transcript order for
     /// progress grouping.
     pending_steer_prompts: Vec<PendingSteerPrompt>,
-    /// The role the next turn is sent under. Tab, `/agent` and the status line
+    /// The role the next prompt is sent under. Tab, `/agent` and the status line
     /// badge all move this one field; no provider owns it.
     agent_mode: AgentMode,
-    /// The role captured when the current turn started. Live plan chrome keeps
-    /// this colour even when Tab selects a different role for the next turn.
+    /// The role of the prompt the current turn answers, which live plan chrome
+    /// wears. Selecting another role leaves it alone; sending a follow-up under
+    /// that role moves it.
     active_turn_agent: AgentMode,
+    /// The role the runtime was last told, or `None` for a thread this process has
+    /// told nothing yet. A follow-up carries its role only when this differs.
+    runtime_agent: Option<AgentMode>,
     pub thread_id: String,
     /// The id a later `-r` has to use for this thread, when that is no longer the
     /// thread's own id. A Claude-named room whose turns moved to Codex keeps its
@@ -4725,6 +4730,7 @@ impl AppState {
             pending_steer_prompts: Vec::new(),
             agent_mode: AgentMode::Standard,
             active_turn_agent: AgentMode::Standard,
+            runtime_agent: None,
             thread_id,
             resume_id: String::new(),
             untitled_thread: None,
@@ -5048,8 +5054,8 @@ impl AppState {
             || !self.subagents.is_empty()
     }
 
-    /// The next turn carries the new role's block, which supersedes the one
-    /// still in history.
+    /// The next prompt carries the new role's block, which supersedes the one
+    /// still in history: a turn of its own, or a follow-up to the running one.
     pub fn set_agent_mode(&mut self, mode: AgentMode) -> Action {
         if self.agent_change_blocked() {
             self.set_composer_notice(
@@ -5213,9 +5219,49 @@ impl AppState {
         self.open_agent_picker()
     }
 
-    /// The role the next turn is sent under.
+    #[cfg(test)]
     pub fn agent_mode(&self) -> AgentMode {
         self.agent_mode
+    }
+
+    /// The role a follow-up sent now carries. An approved handoff already selected
+    /// Goal Runner, but for its own queued prompt: the Planner turn stays Planner.
+    fn follow_up_agent(&self) -> AgentMode {
+        if self.handoff_prompt.is_some() {
+            self.active_turn_agent
+        } else {
+            self.agent_mode
+        }
+    }
+
+    /// Codex fixes what a turn may write when the turn starts, so a follow-up that
+    /// moves it into or out of a role that writes nothing needs a turn of its own.
+    fn role_change_waits(&self) -> bool {
+        self.busy
+            && self.selected_provider() == ModelProvider::Codex
+            && self.follow_up_agent().writes_nothing() != self.active_turn_agent.writes_nothing()
+    }
+
+    /// The role the turn opening now starts under. Read it before awaiting anything:
+    /// a follow-up typed while the session is built may already carry another role.
+    pub fn open_turn_agent(&mut self) -> AgentMode {
+        self.runtime_agent = Some(self.active_turn_agent);
+        self.active_turn_agent
+    }
+
+    /// The running turn's role, and whether the runtime has yet to be told.
+    pub fn follow_up_role(&self) -> (AgentMode, bool) {
+        (self.active_turn_agent, self.runtime_agent != Some(self.active_turn_agent))
+    }
+
+    /// Records whether the follow-up reached the runtime. A refused one leaves the
+    /// turn under the role it had.
+    pub fn settle_follow_up_role(&mut self, delivered: bool) {
+        if delivered {
+            self.runtime_agent = Some(self.active_turn_agent);
+        } else if let Some(agent) = self.runtime_agent {
+            self.active_turn_agent = agent;
+        }
     }
 
     fn provider_model_indices(&self, provider: ModelProvider) -> Vec<usize> {
@@ -6410,6 +6456,10 @@ impl AppState {
                 format!("Couldn't verify the attachment. Reattach the file. {path}"),
             );
             if steer {
+                // Follow-ups still held for this turn go out under the role they moved it to.
+                if self.early_steers.is_empty() {
+                    self.settle_follow_up_role(false);
+                }
                 self.restore_unsent_steer();
                 self.push_notice(BlockKind::Error, "Follow-up input failed", message);
             } else {
@@ -7333,6 +7383,7 @@ impl AppState {
         self.pending_inputs.push(text.clone().into());
         let prompt = Block::new(BlockKind::User, self.selected_model_name(), text);
         let started_at = Instant::now();
+        self.active_turn_agent = self.agent_mode;
         self.begin_turn_prompt(prompt, started_at);
         self.turn_started_at = Some(started_at);
         self.busy = true;
@@ -7751,7 +7802,8 @@ impl AppState {
     /// completed assistant message, at turn end, or before a fresh prompt.
     fn flush_pending_steer_prompts(&mut self) {
         for pending in std::mem::take(&mut self.pending_steer_prompts) {
-            let prompt = Block::new(BlockKind::User, &pending.model, pending.display);
+            let mut prompt = Block::new(BlockKind::User, &pending.model, pending.display);
+            prompt.response_agent = Some(pending.agent);
             self.begin_turn_prompt(prompt, pending.started_at);
         }
     }
@@ -7800,7 +7852,7 @@ impl AppState {
             return;
         }
         self.finish_active_turn_prompt(started_at);
-        prompt.response_agent = Some(self.active_turn_agent);
+        prompt.response_agent.get_or_insert(self.active_turn_agent);
         self.turn_prompt_started_at.insert(prompt.id(), started_at);
         self.turn_prompts.push(prompt.clone());
         self.committed.push(prompt);
@@ -7925,6 +7977,7 @@ impl AppState {
         let text = self.editor.text();
         self.busy
             && !self.selected_provider().is_acp()
+            && !self.role_change_waits()
             && !self.shell_mode
             && !(text.starts_with('/')
                 && !text.contains('\n')
@@ -8602,6 +8655,7 @@ impl AppState {
         // Builder block, which supersedes any role still in history.
         self.agent_mode = AgentMode::Standard;
         self.active_turn_agent = AgentMode::Standard;
+        self.runtime_agent = None;
     }
 
     pub fn prepare_new_thread(&mut self) {
@@ -8966,7 +9020,7 @@ impl AppState {
                 "Run a shell command"
             } else if self.provider_switch_pending() {
                 "Enter: queue for switched provider · Alt+Enter: queue"
-            } else if self.busy && self.selected_provider().is_acp() {
+            } else if self.busy && (self.selected_provider().is_acp() || self.role_change_waits()) {
                 "Enter: queue · Alt+Enter: queue"
             } else if self.busy {
                 "Enter: steer · Alt+Enter: queue"
@@ -12349,7 +12403,7 @@ impl AppState {
                         BlockKind::Error
                     },
                     if retry {
-                        "Retrying"
+                        crate::renderer::RETRYING_TITLE
                     } else {
                         match provider {
                             "Codex" => "Codex error",
@@ -12704,14 +12758,29 @@ impl AppState {
             self.requeue(input);
             return Action::None;
         }
+        if self.role_change_waits() {
+            let role = self.agent_mode.label();
+            self.set_composer_notice(tr(
+                format!("• 이 응답이 끝나면 {role} 역할로 보냅니다."),
+                format!("• Sends as {role} once this response ends."),
+            ));
+            self.requeue(input);
+            return Action::None;
+        }
         // 인용은 컴포저 글자가 아니므로 실제로 나가는 순간에야 실린다. 줄에서
         // 되돌아간 프롬프트는 다시 이 자리를 지나므로, 그때까지 배지를 그대로 두면
         // 인용이 엉뚱한 프롬프트에 붙지 않는다. 슬래시 명령은 위에서 갈라졌다.
         self.stage_diff_reference();
         self.commit_welcome_card();
         let steering = self.busy;
-        if !steering {
-            self.active_turn_agent = self.agent_mode;
+        if steering {
+            self.active_turn_agent = self.follow_up_agent();
+        } else {
+            // A crash restart is the app continuing the turn it lost, so it keeps
+            // that turn's role: one only selected since has not been sent yet.
+            if !self.is_claude_restart(&text) {
+                self.active_turn_agent = self.agent_mode;
+            }
             self.reset_turn_item_tracking();
             // The handoff follow-up starting its turn has been delivered.
             if self.is_handoff_prompt(&text) {
@@ -12732,6 +12801,7 @@ impl AppState {
                 self.pending_steer_prompts.push(PendingSteerPrompt {
                     display: prompt.body,
                     model: prompt.title,
+                    agent: self.active_turn_agent,
                     started_at,
                 });
             } else {
@@ -19884,11 +19954,18 @@ fn codex_warning_block(method: &str, params: &Value) -> Block {
         body.push_str("\n\nFile: ");
         body.push_str(path);
     }
+    if let Some(tool) = params.get("deniedTool").and_then(Value::as_str) {
+        return Block::new(BlockKind::Warning, format!("{}{tool}", crate::renderer::DENIED_TOOL_PREFIX), body);
+    }
     let title = match method {
         "configWarning" => "Config warning",
         "guardianWarning" => "Safety warning",
         "deprecationNotice" => "Deprecation notice",
-        _ => "Warning",
+        _ => match params.get("recovery").and_then(Value::as_str) {
+            Some("retry") => crate::renderer::RETRYING_TITLE,
+            Some("usageLimit") => crate::renderer::USAGE_LIMIT_TITLE,
+            _ => "Warning",
+        },
     };
     Block::new(BlockKind::Warning, title, body)
 }
@@ -30932,6 +31009,24 @@ mod tests {
                 "일반 경고",
             ),
             (
+                "warning",
+                json!({ "message": "Bash was denied: Dangerous rm", "deniedTool": "Bash" }),
+                "Denied · Bash",
+                "Bash was denied: Dangerous rm",
+            ),
+            (
+                "warning",
+                json!({ "message": "Claude API 재시도 1/10", "recovery": "retry" }),
+                "Retrying",
+                "Claude API 재시도 1/10",
+            ),
+            (
+                "warning",
+                json!({ "message": "한도에 도달했습니다.", "recovery": "usageLimit" }),
+                "Usage limit",
+                "한도에 도달했습니다.",
+            ),
+            (
                 "guardianWarning",
                 json!({ "message": "안전 검토 필요" }),
                 "Safety warning",
@@ -36741,13 +36836,210 @@ mod tests {
         assert_eq!(state.agent_mode, AgentMode::Reviewer);
         assert_eq!(state.view().plan_agent, AgentMode::Planner);
         assert_eq!(state.turn_prompts.last().unwrap().response_agent, Some(AgentMode::Planner));
-        state.editor.set_text("steer while next role is reviewer");
-        assert!(matches!(state.submit_editor(), Action::Steer(_)));
-        assert_eq!(state.turn_prompts.last().unwrap().response_agent, Some(AgentMode::Planner));
         state.finish_active_turn_prompt(Instant::now());
         let completed = state.committed.last().unwrap();
         assert_eq!(completed.response_agent, Some(AgentMode::Planner));
         assert!(completed.response_duration().is_some());
+    }
+
+    /// 응답 중에 역할을 바꿔 보내면 그 메시지부터 새 역할이다. 카드와 진행 표시,
+    /// 런타임에 가는 지침과 쓰기 제한이 함께 바뀌고, 지침은 바뀐 때만 한 번 간다.
+    #[test]
+    fn a_follow_up_sent_under_another_role_moves_the_running_turn_to_it() {
+        let roles = [
+            AgentMode::Standard, AgentMode::Planner, AgentMode::Reviewer, AgentMode::GoalRunner, AgentMode::Custom(0),
+        ];
+        let models = ["claude:opus", "gpt-5.6-sol", "opencode:opencode/muse-spark", "antigravity:gemini-helium"];
+        for (model, from, to) in models.into_iter()
+            .flat_map(|model| roles.into_iter().flat_map(move |from| roles.map(|to| (model, from, to))))
+        {
+            let case = format!("{model}, {from:?} -> {to:?}");
+            let mut state = AppState::new(
+                "thread".to_owned(), "cwd".to_owned(), "account".to_owned(), vec![test_model(model, model, true)], model, Some("high"),
+            );
+            start_turn_under(&mut state, from);
+            state.set_agent_mode(to);
+            assert_eq!(state.view().plan_agent, from, "{case}: 고르기만 해서는 바뀌지 않는다");
+            assert_eq!(sent_role(&mut state).0, None, "{case}");
+
+            state.editor.set_text("second");
+            // ACP는 늘 새 턴을 기다린다. Codex는 턴이 열릴 때 쓰기 권한이 정해져, Reviewer가
+            // 끼면 기다린다.
+            let codex_waits = model.starts_with("gpt") && (from == AgentMode::Reviewer) != (to == AgentMode::Reviewer);
+            if codex_waits || model.starts_with("opencode:") || model.starts_with("antigravity:") {
+                assert!(!state.enter_steers(), "{case}");
+                assert!(state.view().composer_placeholder.starts_with("Enter: queue"), "{case}");
+                assert!(matches!(state.submit_editor(), Action::None), "{case}");
+                assert_eq!(state.composer_notice.as_ref().is_some_and(|(notice, _)| notice.contains(to.label())), codex_waits, "{case}");
+                assert_eq!(state.view().plan_agent, from, "{case}");
+                state.handle_notification("turn/completed", &json!({ "threadId": state.thread_id, "turn": { "id": "turn-1", "status": "completed" } }));
+                let queued = state.take_queued_prompt().expect("대기한 질문");
+                assert!(matches!(state.start_queued_prompt(queued), Action::Submit(_)), "{case}");
+                assert_eq!(state.open_turn_agent(), to, "{case}");
+            } else {
+                assert!(state.enter_steers(), "{case}");
+                assert!(matches!(state.submit_editor(), Action::Steer(_)), "{case}");
+                let block = (from != to).then(|| to.render_turn_block());
+                assert_eq!(sent_role(&mut state), (block, to.tool_policy()), "{case}");
+                state.settle_follow_up_role(true);
+                assert_eq!(sent_role(&mut state), (None, to.tool_policy()), "{case}: 지침은 한 번만 간다");
+            }
+            let cards = state.turn_prompts.iter().map(|prompt| prompt.response_agent.unwrap()).collect::<Vec<_>>();
+            assert_eq!(cards.last(), Some(&to), "{case}");
+            assert!(cards.len() == 1 || cards == [from, to], "{case}: {cards:?}");
+            assert_eq!(state.view().plan_agent, to, "{case}");
+        }
+    }
+
+    fn start_turn_under(state: &mut AppState, role: AgentMode) {
+        state.set_agent_mode(role);
+        state.editor.set_text("first");
+        assert!(matches!(state.submit_editor(), Action::Submit(_)));
+        assert_eq!(state.open_turn_agent(), role);
+        state.set_turn_started("turn-1".to_owned());
+    }
+
+    /// 지금 추가 입력을 보내면 실릴 역할 지침과 쓰기 제한.
+    fn sent_role(state: &mut AppState) -> (Option<String>, Option<Value>) {
+        let params = crate::steer_turn_params(state, "turn-1", Vec::new());
+        let block = params.pointer("/additionalContext/devez-vibe-agent/value").and_then(Value::as_str);
+        (block.map(ToOwned::to_owned), params.get("toolPolicy").cloned())
+    }
+
+    /// 답변이 나오는 중에 보낸 카드는 나중에 자리를 잡지만, 보낸 때의 역할을 단다.
+    #[test]
+    fn follow_ups_held_behind_an_answer_keep_the_role_each_was_sent_under() {
+        let mut state = claude_test_state();
+        start_turn_under(&mut state, AgentMode::GoalRunner);
+        let thread = state.thread_id.clone();
+        state.handle_notification("item/started", &json!({ "threadId": thread, "item": { "id": "a", "type": "agentMessage", "text": "" } }));
+        for role in [AgentMode::Standard, AgentMode::Planner] {
+            state.set_agent_mode(role);
+            state.editor.set_text("more");
+            assert!(matches!(state.submit_editor(), Action::Steer(_)));
+        }
+        assert_eq!(state.pending_steer_prompts.len(), 2);
+        state.flush_pending_steer_prompts();
+        let cards = state.turn_prompts.iter().map(|prompt| prompt.response_agent.unwrap()).collect::<Vec<_>>();
+        assert_eq!(cards, [AgentMode::GoalRunner, AgentMode::Standard, AgentMode::Planner]);
+    }
+
+    /// 거절된 추가 입력은 역할도 되돌리고, 다시 보내면 지침을 다시 싣는다.
+    #[test]
+    fn a_refused_follow_up_leaves_the_turn_under_its_role() {
+        let mut state = claude_test_state();
+        start_turn_under(&mut state, AgentMode::Reviewer);
+        state.set_agent_mode(AgentMode::Standard);
+        state.editor.set_text("fix it");
+        assert!(matches!(state.submit_editor(), Action::Steer(_)));
+        state.settle_follow_up_role(false);
+        assert_eq!(state.view().plan_agent, AgentMode::Reviewer);
+        assert_eq!(sent_role(&mut state), (None, AgentMode::Reviewer.tool_policy()));
+
+        state.editor.set_text("fix it");
+        assert!(matches!(state.submit_editor(), Action::Steer(_)));
+        assert_eq!(sent_role(&mut state), (Some(AgentMode::Standard.render_turn_block()), None));
+    }
+
+    /// 세션을 여는 동안 역할을 바꿔 보낸 입력은 첫 질문의 역할을 건드리지 않는다.
+    #[test]
+    fn a_follow_up_sent_while_its_session_opens_brings_its_own_role() {
+        let mut state = claude_test_state();
+        state.set_agent_mode(AgentMode::GoalRunner);
+        state.editor.set_text("first");
+        assert!(matches!(state.submit_editor(), Action::Submit(_)));
+        assert_eq!(state.open_turn_agent(), AgentMode::GoalRunner);
+        state.set_agent_mode(AgentMode::Standard);
+        state.editor.set_text("second");
+        let Action::Steer(text) = state.submit_editor() else { panic!("추가 입력이어야 한다") };
+        state.defer_steer(text);
+        state.set_turn_started("turn-1".to_owned());
+        assert_eq!(state.take_early_steers().len(), 1);
+        assert_eq!(sent_role(&mut state).0, Some(AgentMode::Standard.render_turn_block()));
+    }
+
+    /// 실행을 승인한 계획은 대기열의 질문부터 Goal Runner다. 남은 Planner 응답에 보탠
+    /// 말이 읽기 전용을 먼저 풀면 안 된다.
+    #[test]
+    fn a_follow_up_during_an_approved_handoff_stays_with_the_planner() {
+        let mut state = claude_test_state();
+        start_turn_under(&mut state, AgentMode::Planner);
+        assert!(state.request_agent_handoff("docs/plans/2026-12-31-x.md"));
+        state.editor.set_text("one more note");
+        assert!(matches!(state.submit_editor(), Action::Steer(_)));
+        assert_eq!(sent_role(&mut state), (None, AgentMode::Planner.tool_policy()));
+        assert_eq!(state.turn_prompts.last().unwrap().response_agent, Some(AgentMode::Planner));
+    }
+
+    /// Claude가 비정상 종료되면 앱이 하던 일을 스스로 이어 간다. 고르기만 하고 보내지
+    /// 않은 역할이 그 재개에 붙으면 검토나 계획의 읽기 전용이 풀린다.
+    #[test]
+    fn a_crash_restart_continues_under_the_role_that_was_running() {
+        for (running, handoff) in [(AgentMode::Reviewer, false), (AgentMode::Planner, false), (AgentMode::Planner, true)] {
+            let mut state = claude_test_state();
+            start_turn_under(&mut state, running);
+            if handoff {
+                assert!(state.request_agent_handoff("docs/plans/2026-12-31-x.md"));
+            } else {
+                state.set_agent_mode(AgentMode::GoalRunner);
+            }
+            state.handle_notification("turn/completed", &json!({"turn": {"status": "failed", "error": {
+                "message": "Claude Code process exited with code 3221225477"
+            }}}));
+            let restart = state.take_queued_prompt().expect("자동 재개");
+            assert!(state.is_claude_restart(&restart.prompt.text));
+            assert!(matches!(state.start_queued_prompt(restart), Action::Submit(_)));
+            assert_eq!(state.open_turn_agent(), running, "handoff {handoff}");
+            assert_eq!(sent_role(&mut state), (None, running.tool_policy()), "handoff {handoff}");
+
+            // 고른 역할은 사용자가 보내는 다음 메시지부터다.
+            state.handle_notification("turn/completed", &json!({"turn": {"status": "completed"}}));
+            let next = state.take_queued_prompt().unwrap_or_else(|| "next".into());
+            assert!(matches!(state.start_queued_prompt(next), Action::Submit(_)));
+            assert_eq!(state.open_turn_agent(), AgentMode::GoalRunner, "handoff {handoff}");
+        }
+    }
+
+    /// 첨부가 사라져 나가지 못한 추가 입력은 진행 중인 역할도 바꾸지 않는다. 턴을 기다리는
+    /// 앞선 추가 입력이 있으면 그 입력의 역할은 남아야 한다.
+    #[test]
+    fn a_follow_up_whose_attachment_is_gone_leaves_the_role_alone() {
+        fn send_with_a_vanishing_attachment(state: &mut AppState) {
+            let path = env::temp_dir().join(format!("dvz-role-removed-{}.png", std::process::id()));
+            fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+            state.attach_local_image(path.to_string_lossy().into_owned());
+            let Action::Steer(text) = state.submit_editor() else { panic!("추가 입력이어야 한다") };
+            fs::remove_file(&path).unwrap();
+            assert!(state.checked_turn_input(text, true).is_none());
+        }
+        let mut state = claude_test_state();
+        start_turn_under(&mut state, AgentMode::Reviewer);
+        state.set_agent_mode(AgentMode::Standard);
+        send_with_a_vanishing_attachment(&mut state);
+        assert_eq!(state.view().plan_agent, AgentMode::Reviewer);
+        assert_eq!(sent_role(&mut state), (None, AgentMode::Reviewer.tool_policy()));
+
+        let mut state = claude_test_state();
+        state.editor.set_text("first");
+        assert!(matches!(state.submit_editor(), Action::Submit(_)));
+        state.open_turn_agent();
+        state.set_agent_mode(AgentMode::Reviewer);
+        state.editor.set_text("review only");
+        let Action::Steer(text) = state.submit_editor() else { panic!("추가 입력이어야 한다") };
+        state.defer_steer(text);
+        send_with_a_vanishing_attachment(&mut state);
+        assert_eq!(sent_role(&mut state), (Some(AgentMode::Reviewer.render_turn_block()), AgentMode::Reviewer.tool_policy()));
+    }
+
+    /// 다른 대화로 옮기면 그 런타임이 아는 역할을 모르므로, 합류하는 입력이 역할을 싣는다.
+    #[test]
+    fn a_follow_up_joining_a_turn_after_a_thread_switch_states_its_role() {
+        let mut state = claude_test_state();
+        start_turn_under(&mut state, AgentMode::GoalRunner);
+        state.prepare_resume();
+        state.editor.set_text("typed during the switch");
+        assert!(matches!(state.submit_editor(), Action::Submit(_)));
+        assert_eq!(sent_role(&mut state).0, Some(AgentMode::Standard.render_turn_block()));
     }
 
     #[test]

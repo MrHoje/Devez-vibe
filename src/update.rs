@@ -23,20 +23,20 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "백그라운드 명령의 상세 창, `!` 명령, 변경 내용 보기에서 한글이 깨져 보이던 문제를 수정했습니다.",
-    "이제 `Alt+↑`와 `Alt+↓`로 이전, 다음 질문을 화면 맨 위로 불러올 수 있습니다.",
-    "이제 접힌 작업에 실패한 명령이나 파일 변경이 있으면 `Worked for` 줄에 개수를 표시합니다.",
-    "이제 선택 창의 단축키 안내를 같은 형식으로 보여 주고 `/help`를 용도별로 나눠 보여 줍니다.",
-    "밝은 테마 `Minimal`과 `Soft`의 상태줄 글자를 읽기 쉽게 더 진하게 했습니다.",
+    "이제 거부된 명령, 연결 재시도, 사용량 한도 대기 알림도 작업이 끝나면 `Worked for` 줄 안으로 접고, 거부된 명령은 실패 개수에 포함합니다.",
+    "이제 응답 중에 역할을 바꿔 메시지를 보내면 그 메시지부터 새 역할이 적용됩니다. Codex에서 Reviewer로 바꾸거나 Reviewer에서 바꾸면 응답이 끝난 뒤 시작합니다.",
+    "Claude가 답변을 시작하기 전에 Esc로 멈추고 다시 보내면 작업 중에도 `X Interrupted`가 계속 표시되던 문제를 수정했습니다.",
+    "이제 승인 창의 긴 명령을 12줄씩 보여 주고, 휠이나 `PageUp`/`PageDown`으로 끝까지 읽을 수 있습니다.",
+    "이제 펼친 `Worked for` 줄을 파란색으로 표시해 접힌 줄과 쉽게 구분할 수 있습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Fixed garbled Korean text in the background command details window, `!` commands, and the file changes view.",
-    "`Alt+↑` and `Alt+↓` now bring the previous or next question to the top of the screen.",
-    "When folded work includes failed commands or file changes, the `Worked for` line now shows how many.",
-    "Selection windows now show shortcut hints in one consistent format, and `/help` is grouped by purpose.",
-    "Status line text in the light themes `Minimal` and `Soft` is now darker and easier to read.",
+    "Denied commands, connection retries, and usage limit waits now fold into the `Worked for` line once the work finishes, and denied commands count as failed.",
+    "Switching roles and sending a message mid-response now applies the new role from that message on. In Codex, switching to or from Reviewer takes effect after the response ends.",
+    "Fixed `X Interrupted` staying on screen while work was running after you pressed Esc before Claude began answering and sent the message again.",
+    "Long commands in the approval window now show 12 lines at a time, and you can read the rest with the wheel or `PageUp`/`PageDown`.",
+    "An open `Worked for` line is now blue, so it is easy to tell from a folded one.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

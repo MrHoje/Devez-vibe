@@ -981,7 +981,7 @@ mod tests {
     fn a_reopened_turn_keeps_the_role_limit_and_effort() {
         let bridge = include_str!("../npm/bridge/claude-agent-sdk-bridge.mjs");
 
-        assert!(bridge.contains(r#"if ("toolPolicy" in params) {"#));
+        assert!(bridge.contains(r#"if (!("toolPolicy" in params)) return;"#));
         assert!(bridge.contains("params.effort ?? session.effort"));
     }
 

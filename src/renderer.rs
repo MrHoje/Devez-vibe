@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     env, fs,
+    hash::{DefaultHasher, Hash, Hasher},
     io::{BufWriter, Stdout, Write, stdout},
     ops::Range,
     path::PathBuf,
@@ -248,6 +249,35 @@ thread_local! {
 fn pointed_row() -> Option<usize> {
     POINTED_ROW.with(std::cell::Cell::get)
 }
+
+/// 창 안의 긴 설명(승인할 명령 등)을 한 번에 보여 주는 줄 수.
+const PANEL_TEXT_ROWS: usize = 12;
+/// 설명 창의 마지막 줄 아래에 붙는 여백, 테두리, 빈 줄, 상태 줄.
+const PANEL_FOOTER_ROWS: usize = 4;
+
+/// 창 안에서 스크롤하는 긴 설명의 위치. `max`가 0이면 잘린 부분이 없다.
+#[derive(Clone, Copy)]
+struct PanelScroll {
+    /// 창이 쓸 수 있는 화면 줄 수.
+    room: usize,
+    /// 어느 글의 위치인지. 다음 승인으로 바뀌면 첫 줄부터 다시 보인다.
+    key: u64,
+    offset: usize,
+    max: usize,
+    page: usize,
+    /// 화면 맨 아래에서 창의 윗테두리까지의 줄 수.
+    dock_rows: usize,
+}
+
+impl PanelScroll {
+    const NONE: Self = Self { room: usize::MAX, key: 0, offset: 0, max: 0, page: 0, dock_rows: 0 };
+}
+
+thread_local! {
+    /// 프레임을 만드는 동안만 쓴다. 창을 그리는 쪽이 잘린 줄 수를 여기에 돌려준다.
+    static PANEL_SCROLL: std::cell::Cell<PanelScroll> = const { std::cell::Cell::new(PanelScroll::NONE) };
+}
+
 /// Cells a chat bubble keeps between its edge and its text, per side.
 const CHAT_BUBBLE_PADDING: usize = 1;
 /// Extra cell that keeps the right edge visibly clear after terminal painting.
@@ -1144,6 +1174,8 @@ pub struct Renderer {
     painted_hovered_pick: Option<Pick>,
     /// Title of the panel the hovered row belongs to.
     overlay_title: Option<String>,
+    /// 지난 프레임의 창에서 잘려 있던 긴 설명의 위치.
+    panel_scroll: PanelScroll,
     selection: Selection,
     last_click: Option<(CellPosition, Instant)>,
     /// Where the composer's prompt text was last painted, so a drag over it can
@@ -2090,6 +2122,7 @@ impl Renderer {
             hovered_pick: None,
             painted_hovered_pick: None,
             overlay_title: None,
+            panel_scroll: PanelScroll::NONE,
             selection: Selection::default(),
             last_click: None,
             composer_selection: None,
@@ -2262,7 +2295,39 @@ impl Renderer {
     pub fn scroll(&mut self, delta: isize) -> bool {
         // A key scroll takes over from a wheel glide still in flight.
         self.wheel_drain = None;
+        if self.panel_scrolls() {
+            return self.scroll_panel(delta);
+        }
         self.scroll_rows(delta)
+    }
+
+    /// 창 안의 긴 설명이 잘려 있어 스크롤 키를 대화 대신 창이 받는지.
+    pub fn panel_scrolls(&self) -> bool {
+        self.panel_scroll.max > 0
+    }
+
+    fn scroll_panel(&mut self, delta: isize) -> bool {
+        let scroll = &mut self.panel_scroll;
+        let target = (scroll.offset as isize)
+            .saturating_sub(delta)
+            .clamp(0, scroll.max as isize) as usize;
+        let moved = target != scroll.offset;
+        scroll.offset = target;
+        if moved {
+            self.clear_selection();
+        }
+        moved
+    }
+
+    /// 대화와 창이 함께 보이면 마우스가 올라간 쪽이 움직인다.
+    fn panel_takes_wheel(&self, row: u16) -> bool {
+        let bottom = if self.split_active && self.split_focus == SplitFocus::Main {
+            self.split_main_rows
+        } else {
+            usize::from(self.last_height)
+        };
+        self.panel_scrolls()
+            && (bottom.saturating_sub(self.panel_scroll.dock_rows)..bottom).contains(&usize::from(row))
     }
 
     fn scroll_rows(&mut self, delta: isize) -> bool {
@@ -2375,6 +2440,9 @@ impl Renderer {
         {
             return self.scroll_side_panel(row, delta);
         }
+        if self.panel_takes_wheel(row) {
+            return self.scroll_panel(delta);
+        }
         if !self.split_active {
             return self.scroll_rows(delta);
         }
@@ -2436,7 +2504,7 @@ impl Renderer {
 
     /// Every offset a wheel can move. A scroll also reports a repaint when it
     /// only clears a selection, so this is what tells the glide it hit an end.
-    fn scroll_offsets(&self) -> [usize; 6] {
+    fn scroll_offsets(&self) -> [usize; 7] {
         [
             self.scroll_back,
             self.fold_gap(),
@@ -2444,6 +2512,7 @@ impl Renderer {
             self.split_btw_scroll_back,
             self.side_panel_scroll,
             self.side_panel_diff_scroll,
+            self.panel_scroll.offset,
         ]
     }
 
@@ -2726,6 +2795,9 @@ impl Renderer {
 
     /// Rows currently visible in the transcript viewport.
     pub fn page_rows(&self) -> isize {
+        if self.panel_scrolls() {
+            return self.panel_scroll.page as isize;
+        }
         if self.split_active {
             return match self.split_focus {
                 SplitFocus::Main => self.split_main_view_rows,
@@ -3024,6 +3096,17 @@ impl Renderer {
             _ => None,
         };
         POINTED_ROW.with(|pointed| pointed.set(row));
+    }
+
+    /// 창을 그리기 전에 지난 스크롤 위치를 넘긴다.
+    fn begin_panel_scroll(&self, room: usize) {
+        PANEL_SCROLL.set(PanelScroll { room, max: 0, ..self.panel_scroll });
+    }
+
+    /// 그린 결과를 받는다. 잘린 창이 없으면 위치도 잊는다.
+    fn finish_panel_scroll(&mut self) {
+        let scroll = PANEL_SCROLL.replace(PanelScroll::NONE);
+        self.panel_scroll = if scroll.max > 0 { scroll } else { PanelScroll::NONE };
     }
 
     /// The columns a row lights up when the pointer is on it: the heading's own
@@ -4058,6 +4141,7 @@ impl Renderer {
             view.subagents.as_slice()
         };
         self.set_pointed_row(view.overlay.as_ref().map(|overlay| overlay.title.as_str()));
+        self.begin_panel_scroll(usize::from(height.max(3)).saturating_sub(expanded_plan_lines.len()));
         let mut frame = if let Some(overlay) = view.overlay {
             overlay_frame_with_expansion(
                 live_lines,
@@ -4091,6 +4175,7 @@ impl Renderer {
                 usize::from(height).saturating_sub(expanded_plan_lines.len()),
             )
         };
+        self.finish_panel_scroll();
         let composer_navigation_layout = frame.composer_layout.clone();
 
         if self.mode == RenderMode::Fullscreen {
@@ -4316,6 +4401,7 @@ impl Renderer {
             SplitFocus::Btw => btw_view.overlay.as_ref(),
         };
         self.set_pointed_row(focused_overlay.map(|overlay| overlay.title.as_str()));
+        self.begin_panel_scroll(height);
         let main = split_pane_frame_scrolled(
             &self.history,
             main_view,
@@ -4338,6 +4424,7 @@ impl Renderer {
             self.split_btw_scroll_back,
             self.split_btw_max_scroll,
         );
+        self.finish_panel_scroll();
         self.split_main_rows = main_rows;
         self.split_main_max_scroll = main.max_scroll;
         self.split_main_scroll_back = main.scroll_back;
@@ -5814,7 +5901,7 @@ fn paint_text_into_frame(
         );
         if hovered && let Some(hover_tone) = hover_tone {
             style.bold = true;
-            if tone == Tone::Muted || hover_tone != Tone::Plain {
+            if matches!(tone, Tone::Muted | CONCLUSION_TONE) || hover_tone != Tone::Plain {
                 style.foreground = tone_rgb(hover_tone);
             }
         }
@@ -5933,10 +6020,12 @@ fn paint_line_into_frame(
         (line, hovered_columns)
     };
     // 배경 대신 굵은 글자로 마우스가 올라간 곳을 가리키는 항목이다. 단계 선택은 밝은 색,
-    // 접기 줄과 Shell, 파일 변경 제목, 사이드패널 단추는 `Point` 색을 쓴다.
+    // 접기 줄과 Shell, 파일 변경 제목, 사이드패널 단추는 `Point` 색을 쓴다. 펼친 접기 줄은
+    // 평소에 이미 그 색이라 본문 글자색으로 바꾼다.
     let hover_tone = hovered_columns.as_ref().and_then(|hovered| {
         match line.pick.as_ref().and_then(|regions| regions.at(hovered.start)) {
             Some(Pick::Effort(_) | Pick::Ultracode) => Some(Tone::Plain),
+            Some(Pick::History(_)) if line.tone == CONCLUSION_TONE => Some(Tone::Plain),
             Some(Pick::History(_) | Pick::SidePanelToggle) => Some(CONCLUSION_TONE),
             Some(_) => None,
             None => line.tool_heading.map(|_| CONCLUSION_TONE),
@@ -6742,6 +6831,18 @@ fn folded_time_holder<'a>(
 /// How the row of a file change that never landed starts.
 pub const FAILED_CHANGE_PREFIX: &str = "Failed \u{b7} ";
 
+/// How the row of a tool call refused by a permission check starts.
+pub const DENIED_TOOL_PREFIX: &str = "Denied \u{b7} ";
+
+/// Notices of trouble the turn waits out. A turn that never recovers does not fold, so one
+/// inside a folded turn is already settled.
+pub const RETRYING_TITLE: &str = "Retrying";
+pub const USAGE_LIMIT_TITLE: &str = "Usage limit";
+
+fn is_recovery_notice(block: &Block) -> bool {
+    matches!(block.kind, BlockKind::Warning) && [RETRYING_TITLE, USAGE_LIMIT_TITLE].contains(&block.title.as_str())
+}
+
 /// What stays on screen when its turn folds: a notice from the app or an error, rather
 /// than something the turn did. With file changes hidden, a failed one is the only trace
 /// that change leaves, so it stays too.
@@ -6751,6 +6852,7 @@ fn is_turn_notice(block: &Block, diff_display_mode: DiffDisplayMode) -> bool {
         BlockKind::Warning if block.title.starts_with(FAILED_CHANGE_PREFIX) => {
             diff_display_mode == DiffDisplayMode::Hide
         }
+        BlockKind::Warning if block.title.starts_with(DENIED_TOOL_PREFIX) || is_recovery_notice(block) => false,
         _ => !(is_bash_block(block) || is_context_compaction_block(block)),
     }
 }
@@ -6946,6 +7048,7 @@ fn split_pane_frame_scrolled(
     };
     let overlay = active.then_some(view.overlay).flatten();
     let mut frame = if let Some(overlay) = overlay {
+        PANEL_SCROLL.set(PanelScroll { room: body_rows, ..PANEL_SCROLL.get() });
         overlay_frame_with_expansion(
             live_lines,
             overlay,
@@ -9211,7 +9314,7 @@ const HINT_GAP: &str = "   ";
 
 fn is_key_label(word: &str) -> bool {
     word.split('/').all(|key| {
-        matches!(key, "Enter" | "Esc" | "Tab" | "Space" | "↑↓" | "←→" | "←" | "↓")
+        matches!(key, "Enter" | "Esc" | "Tab" | "Space" | "↑↓" | "←→" | "←" | "↓" | "PageUp" | "PageDown")
             || ["Ctrl+", "Alt+", "Shift+"].iter().any(|modifier| key.starts_with(modifier))
             || matches!(key.as_bytes(), [b'A'..=b'Z'] | [b'0'..=b'9', b'-', b'0'..=b'9'])
     })
@@ -9314,6 +9417,49 @@ fn close_panel_row(mut line: PaintLine, panel_width: usize) -> PaintLine {
         bold: false,
     });
     line
+}
+
+/// 창의 `text` 줄들이 `PANEL_TEXT_ROWS`나 남은 화면을 넘으면 그만큼만 남기고 보이는 범위를
+/// 아래에 적는다. 그대로 두면 `fit_frame`이 창 위쪽을 잘라 내 읽을 방법이 없다.
+/// 줄였는지를 돌려준다.
+fn window_panel_text(
+    lines: &mut Vec<PaintLine>,
+    text: Range<usize>,
+    source: &str,
+    panel_top: usize,
+    panel_width: usize,
+) -> bool {
+    let scroll = PANEL_SCROLL.get();
+    let total = text.len();
+    let others = lines.len() - panel_top - total + PANEL_FOOTER_ROWS;
+    let page = scroll.room.saturating_sub(others + 1).clamp(1, PANEL_TEXT_ROWS);
+    // 범위를 적는 줄도 한 줄이라, 한 줄만 넘칠 때는 다 보여 주는 것과 높이가 같다.
+    if total <= page + 1 {
+        return false;
+    }
+    let mut hasher = DefaultHasher::new();
+    source.hash(&mut hasher);
+    let key = hasher.finish();
+    let max = total - page;
+    let offset = if scroll.key == key { scroll.offset.min(max) } else { 0 };
+    PANEL_SCROLL.set(PanelScroll { key, offset, max, page, dock_rows: others + page + 1, ..scroll });
+
+    let (first, last) = (offset + 1, offset + page);
+    let mut range = plain_line(
+        &crate::language::tr(
+            format!("{first}-{last} / {total}줄"),
+            format!("{first}-{last} / {total} lines"),
+        ),
+        Tone::Plain,
+        false,
+    );
+    range.prefix = "│    ".to_owned();
+    range.prefix_tone = Tone::Border;
+    let start = text.start;
+    let mut visible = lines.drain(text).skip(offset).take(page).collect::<Vec<_>>();
+    visible.push(close_panel_row(range, panel_width));
+    lines.splice(start..start, visible);
+    true
 }
 
 /// 단계 줄은 지금 있는 단계만 굵은 강조색으로 세우고, 남은 단계와 구분점은
@@ -10371,7 +10517,9 @@ fn overlay_frame_with_expansion(
                 overlay.closable,
             ));
             lines.push(panel_padding_row(panel_width));
+            let mut longest: Option<(&str, Range<usize>)> = None;
             for (row_index, row) in overlay.lines.iter().enumerate() {
+                let first_line = lines.len();
                 // An empty row is padding of the caller's own. It still needs
                 // both borders, so it cannot go through the wrapping path,
                 // which yields no rows at all for empty text.
@@ -10425,9 +10573,23 @@ fn overlay_frame_with_expansion(
                         }
                     }));
                 }
+                let painted = first_line..lines.len();
+                if row.muted && longest.as_ref().is_none_or(|(_, rows)| rows.len() < painted.len()) {
+                    longest = Some((&row.text, painted));
+                }
             }
+            let scrolls = longest.is_some_and(|(source, rows)| {
+                window_panel_text(&mut lines, rows, source, dock_index, panel_width)
+            });
             lines.push(panel_padding_row(panel_width));
-            lines.push(panel_rule_row("╰─ ", &overlay.hint, '╯', panel_width));
+            let hint = if scrolls {
+                // 좁은 화면에서도 확정과 거절 키가 남도록, 번호로 알 수 있는 이동 안내를 대신한다.
+                let keys = overlay.hint.trim_start_matches("↑↓ move   1-9 pick   ");
+                format!("PageUp/PageDown scroll{HINT_GAP}{keys}")
+            } else {
+                overlay.hint.clone()
+            };
+            lines.push(panel_rule_row("╰─ ", &hint, '╯', panel_width));
         }
         OverlayStyle::Question | OverlayStyle::AnsweredQuestion => {
             let panel_width = panel_span(width);
@@ -13017,12 +13179,12 @@ fn progress_group_lines(
     expanded_tools: &HashSet<u64>,
 ) -> Vec<PaintLine> {
     let rows = visible_transcript_blocks(block.children(), shell_display_mode, diff_display_mode);
-    let marker = if expanded { "▾ " } else { "▸ " };
+    let (marker, tone) = if expanded { ("▾ ", CONCLUSION_TONE) } else { ("▸ ", Tone::Muted) };
     let mut heading = PaintLine {
         prefix: marker.to_owned(),
-        prefix_tone: Tone::Muted,
+        prefix_tone: tone,
         text: String::new(),
-        tone: Tone::Muted,
+        tone,
         bold: false,
         tool_heading: None,
         pick: None,
@@ -13063,11 +13225,18 @@ fn fold_line_row(lines: &[PaintLine], id: u64) -> Option<usize> {
     })
 }
 
-/// 접힌 줄 가운데 실패한 명령과 파일 변경의 수. 펼쳐도 볼 수 없는 실패는 세지 않도록
-/// 지금 모드에서 보이는 줄만 받는다.
+/// 접힌 줄 가운데 실패한 명령과 파일 변경, 거부된 도구의 수. 펼쳐도 볼 수 없는 실패는
+/// 세지 않도록 지금 모드에서 보이는 줄만 받는다.
 fn failed_work_count(rows: &[&Block], diff_display_mode: DiffDisplayMode) -> usize {
+    // 거부된 명령과 파일 변경은 실패한 줄도 따로 남기므로, 그 줄이 보이면 거부는 세지 않는다.
+    let has_own_failure = |row: &Block| match row.title.strip_prefix(DENIED_TOOL_PREFIX) {
+        Some("Bash") => rows.iter().any(|other| matches!(other.kind, BlockKind::Warning) && is_bash_block(other)),
+        Some("Edit" | "Write" | "NotebookEdit") => rows.iter().any(|other| other.title.starts_with(FAILED_CHANGE_PREFIX)),
+        _ => false,
+    };
     rows.iter()
         .filter(|row| matches!(row.kind, BlockKind::Warning) && !is_turn_notice(row, diff_display_mode))
+        .filter(|row| !has_own_failure(row) && !is_recovery_notice(row))
         .map(|row| row.children().iter().filter(|child| matches!(child.kind, BlockKind::Warning)).count().max(1))
         .sum()
 }
@@ -29686,6 +29855,186 @@ mod tests {
         );
     }
 
+    fn approval_view<'a>(editor: &'a Editor, command: &str) -> View<'a> {
+        let row = |text: &str, selected, muted| OverlayLine { text: text.to_owned(), selected, muted };
+        let mut view = split_test_view(editor);
+        view.footer = "status".to_owned();
+        view.overlay = Some(OverlayView {
+            closable: false,
+            title: "Allow this command?".to_owned(),
+            lines: vec![
+                row(command, false, true),
+                row("위치: D:\\repo", false, true),
+                row("1. Allow once", true, false),
+                row("2. Cancel", false, false),
+            ],
+            slider: None,
+            hint: "↑↓ move   1-9 pick   Enter confirm   Esc decline".to_owned(),
+            style: OverlayStyle::Panel,
+            input: None,
+            input_label: "",
+            input_placeholder: "",
+        });
+        view
+    }
+
+    fn numbered_command(rows: usize) -> String {
+        (1..=rows).map(|row| format!("step-{row:02}")).collect::<Vec<_>>().join("\n")
+    }
+
+    fn approval_renderer(height: u16) -> Renderer {
+        let mut renderer = Renderer::new(ThemeKind::Dark, RenderMode::Fullscreen);
+        renderer.wheel_glide = false;
+        renderer.set_terminal_size((100, height));
+        renderer
+    }
+
+    fn screen_text(renderer: &Renderer) -> String {
+        renderer.previous_lines.iter().map(painted).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn a_long_command_scrolls_inside_the_approval_panel() {
+        let editor = Editor::default();
+        let command = numbered_command(40);
+        let mut renderer = approval_renderer(40);
+        renderer.render(&[], approval_view(&editor, &command)).unwrap();
+
+        let screen = screen_text(&renderer);
+        for shown in [
+            "Allow this command?",
+            "step-01",
+            "step-12",
+            "1-12 / 40줄",
+            "위치: D:\\repo",
+            "1. Allow once",
+            "2. Cancel",
+            "PageUp/PageDown scroll   Enter confirm   Esc decline",
+        ] {
+            assert!(screen.contains(shown), "{shown} is missing:\n{screen}");
+        }
+        assert!(!screen.contains("step-13"));
+        let width = panel_span(100);
+        let range = renderer.previous_lines.iter().find(|line| painted(line).contains("1-12 / 40줄")).unwrap();
+        assert_eq!(painted_width(range), width);
+
+        assert!(!renderer.scroll(1), "already on the first row");
+        assert!(renderer.scroll(-renderer.page_rows()));
+        renderer.render(&[], approval_view(&editor, &command)).unwrap();
+        assert!(screen_text(&renderer).contains("13-24 / 40줄"));
+        assert!(renderer.scroll(isize::MIN));
+        renderer.render(&[], approval_view(&editor, &command)).unwrap();
+        let screen = screen_text(&renderer);
+        assert!(screen.contains("29-40 / 40줄") && screen.contains("step-40"));
+        assert!(!renderer.scroll(-1), "already on the last row");
+        assert!(renderer.scroll(1));
+
+        // 다음 승인은 앞 승인에서 내려 둔 위치를 물려받지 않는다.
+        let next = format!("{command}\nstep-41");
+        renderer.render(&[], approval_view(&editor, &next)).unwrap();
+        assert!(screen_text(&renderer).contains("1-12 / 41줄"));
+        assert!(renderer.scroll(-3));
+        renderer.render(&[], split_test_view(&editor)).unwrap();
+        assert!(!renderer.panel_scrolls());
+        renderer.render(&[], approval_view(&editor, &next)).unwrap();
+        assert!(screen_text(&renderer).contains("1-12 / 41줄"));
+    }
+
+    #[test]
+    fn a_short_command_is_shown_whole() {
+        let editor = Editor::default();
+        let mut renderer = approval_renderer(40);
+        // 한 줄만 넘치면 범위 줄과 높이가 같으므로 자르지 않는다.
+        for rows in [1, PANEL_TEXT_ROWS, PANEL_TEXT_ROWS + 1] {
+            renderer.render(&[], approval_view(&editor, &numbered_command(rows))).unwrap();
+            let screen = screen_text(&renderer);
+            assert!(screen.contains(&format!("step-{rows:02}")));
+            assert!(screen.contains("↑↓ move   1-9 pick   Enter confirm"));
+            assert!(!renderer.panel_scrolls());
+        }
+    }
+
+    #[test]
+    fn every_row_of_a_command_can_be_read_on_a_low_screen() {
+        let editor = Editor::default();
+        let command = numbered_command(40);
+        let plan = PlanSummary {
+            explanation: None,
+            steps: (1..=6)
+                .map(|step| PlanStep {
+                    id: None,
+                    text: format!("{step}. 화면 정리"),
+                    status: PlanStepStatus::Pending,
+                    started_at: None,
+                    elapsed: None,
+                })
+                .collect(),
+            expanded: true,
+            started_at: Instant::now(),
+            elapsed: None,
+        };
+        for (height, plan) in [(14, None), (24, Some(&plan))] {
+            let mut renderer = approval_renderer(height);
+            let mut read = String::new();
+            loop {
+                let mut view = approval_view(&editor, &command);
+                view.plan_summary = plan;
+                renderer.render(&[], view).unwrap();
+                let screen = screen_text(&renderer);
+                for shown in ["Allow this command?", "위치: D:\\repo", "1. Allow once", "2. Cancel", "Esc decline"] {
+                    assert!(screen.contains(shown), "{shown} is missing at {height}:\n{screen}");
+                }
+                read.push_str(&screen);
+                if !renderer.scroll(-renderer.page_rows()) {
+                    break;
+                }
+            }
+            for row in 1..=40 {
+                assert!(read.contains(&format!("step-{row:02}")), "step {row} cannot be read at {height}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_wheel_scrolls_whichever_of_the_panel_and_the_transcript_it_is_over() {
+        let editor = Editor::default();
+        let command = numbered_command(40);
+        let history = (0..40)
+            .map(|index| Block::new(BlockKind::Assistant, "", format!("answer-{index}")))
+            .collect::<Vec<_>>();
+        let mut renderer = approval_renderer(50);
+        renderer.render(&history, approval_view(&editor, &command)).unwrap();
+        let top = renderer.previous_lines.iter().position(|line| painted(line).contains("Allow this command?")).unwrap();
+
+        assert!(renderer.wheel_at(5, top as u16 - 1, 3));
+        assert_eq!((renderer.scroll_back, renderer.panel_scroll.offset), (3, 0));
+        assert!(renderer.wheel_at(5, top as u16, -3));
+        assert!(renderer.wheel_at(5, 49, -3));
+        assert_eq!((renderer.scroll_back, renderer.panel_scroll.offset), (3, 6));
+        assert!(renderer.wheel_at(5, top as u16 + 4, 3));
+        assert_eq!((renderer.scroll_back, renderer.panel_scroll.offset), (3, 3));
+
+        for focus in [SplitFocus::Main, SplitFocus::Btw] {
+            let mut renderer = approval_renderer(50);
+            let render = |renderer: &mut Renderer| {
+                let (main, btw) = match focus {
+                    SplitFocus::Main => (approval_view(&editor, &command), split_test_view(&editor)),
+                    SplitFocus::Btw => (split_test_view(&editor), approval_view(&editor, &command)),
+                };
+                renderer.render_split(&[], main, &[], btw, focus).unwrap();
+            };
+            render(&mut renderer);
+            let row = renderer.previous_lines.iter().position(|line| painted(line).contains("step-02")).unwrap() as u16;
+            let other = if focus == SplitFocus::Main { 45 } else { 5 };
+            assert!(!renderer.wheel_at(5, other, -3));
+            assert!(renderer.wheel_at(5, row, -3));
+            render(&mut renderer);
+            let screen = screen_text(&renderer);
+            assert!(screen.contains("step-04") && !screen.contains("step-03"));
+            assert!(screen.contains("Allow this command?") && screen.contains("2. Cancel"));
+        }
+    }
+
     #[test]
     fn panel_option_detail_sits_two_columns_under_its_label() {
         // A question row, a selected option, and an option whose detail folds.
@@ -33787,18 +34136,25 @@ mod tests {
     }
 
     #[test]
-    fn hovering_a_fold_line_paints_its_text_in_the_point_color_and_leaves_the_background() {
+    fn a_fold_line_rests_and_hovers_in_different_colors_and_leaves_the_background() {
         theme::set_current(ThemeKind::Dark);
         let group = Block::progress_group(vec![Block::new(BlockKind::Assistant, "Codex", "진행")]);
-        let line = &block_group_lines(&group, 80, ShellDisplayMode::Hide, DiffDisplayMode::Hide, false)[0];
-        assert_eq!(painted(line), "▸ 1 earlier update");
-        let hovered = Renderer::hover_columns(line, None, Some(&Pick::History(group.id())));
-        assert_eq!(hovered, Some(0..18));
-        for (hover, tone, bold) in [(None, Tone::Muted, false), (hovered, CONCLUSION_TONE, true)] {
-            let mut frame = CellFrame::new(80, 1);
-            paint_line_into_frame(&mut frame, 0, line, None, hover, None);
-            let style = frame.cell(2, 0).style;
-            assert_eq!((style.foreground, style.bold, style.background), (tone_rgb(tone), bold, None));
+        for (expanded, text, resting, pointed) in [
+            (false, "▸ 1 earlier update", Tone::Muted, CONCLUSION_TONE),
+            (true, "▾ 1 earlier update", CONCLUSION_TONE, Tone::Plain),
+        ] {
+            let line = &block_group_lines(&group, 80, ShellDisplayMode::Hide, DiffDisplayMode::Hide, expanded)[0];
+            assert_eq!(painted(line), text);
+            let hovered = Renderer::hover_columns(line, None, Some(&Pick::History(group.id())));
+            assert_eq!(hovered, Some(0..18));
+            for (hover, tone, bold) in [(None, resting, false), (hovered, pointed, true)] {
+                let mut frame = CellFrame::new(80, 1);
+                paint_line_into_frame(&mut frame, 0, line, None, hover, None);
+                for column in [0, 2] {
+                    let style = frame.cell(column, 0).style;
+                    assert_eq!((style.foreground, style.bold, style.background), (tone_rgb(tone), bold, None));
+                }
+            }
         }
     }
 
@@ -33868,6 +34224,47 @@ mod tests {
         paint_line_into_frame(&mut frame, 0, &line, None, hovered, None);
         assert_eq!(frame.cell(2, 0).style.foreground, tone_rgb(CONCLUSION_TONE));
         assert_eq!(frame.cell(painted_width(&line) - 1, 0).style.foreground, tone_rgb(Tone::Warning));
+    }
+
+    /// 재시도와 한도 대기는 접힌 턴에서 이미 풀린 일이라 접고 실패로 세지 않는다.
+    #[test]
+    fn recovered_trouble_folds_without_counting_as_a_failure() {
+        let notice = |title: &str| Block::new(BlockKind::Warning, title, "안내");
+        let rows = vec![notice(RETRYING_TITLE), notice(USAGE_LIMIT_TITLE), notice("Warning")];
+        let lines = block_group_lines(&Block::progress_group(rows), 80, ShellDisplayMode::Hide, DiffDisplayMode::Hide, false)
+            .iter().map(painted).collect::<Vec<_>>();
+        assert!(lines[0].ends_with("2 earlier updates"), "{lines:?}");
+        assert!(!lines.iter().any(|line| line.contains(RETRYING_TITLE) || line.contains(USAGE_LIMIT_TITLE)), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("Warning")), "{lines:?}");
+    }
+
+    /// 거부된 도구는 접히고 한 번만 센다. 명령을 숨기는 모드에서는 거부 줄이, 보이는
+    /// 모드에서는 실패한 명령 줄이 그 한 번이다.
+    #[test]
+    fn a_denied_tool_folds_and_counts_once() {
+        let denied = |tool: &str| Block::new(BlockKind::Warning, format!("{DENIED_TOOL_PREFIX}{tool}"), "was denied");
+        let shell = Block::shell_group(BlockKind::Warning, "Shell · 1 command · 1 failed",
+            vec![Block::new(BlockKind::Warning, "Shell · rm -rf", "")]);
+        let change = Block::new(BlockKind::Warning, format!("{FAILED_CHANGE_PREFIX}Update(a.rs)"), "");
+        let folded = |rows: Vec<Block>, shell, diff| {
+            block_group_lines(&Block::progress_group(rows), 80, shell, diff, false)
+                .iter().map(painted).collect::<Vec<_>>().join("\n")
+        };
+        for (rows, shell, diff, failed) in [
+            (vec![shell.clone(), denied("Bash")], ShellDisplayMode::Hide, DiffDisplayMode::Hide, Some(1)),
+            (vec![shell, denied("Bash")], ShellDisplayMode::Collapse, DiffDisplayMode::Collapse, Some(1)),
+            (vec![change.clone(), denied("Edit")], ShellDisplayMode::Collapse, DiffDisplayMode::Collapse, Some(1)),
+            // 실패한 변경이 접기 줄 아래에 그대로 보이므로 세지 않는다.
+            (vec![change, denied("Edit")], ShellDisplayMode::Hide, DiffDisplayMode::Hide, None),
+            (vec![denied("Read"), denied("mcp__db__query")], ShellDisplayMode::Hide, DiffDisplayMode::Hide, Some(2)),
+        ] {
+            let text = folded(rows, shell, diff);
+            assert!(!text.contains("Denied"), "{text}");
+            match failed {
+                Some(count) => assert!(text.lines().next().unwrap().ends_with(&format!("  {count} failed")), "{text}"),
+                None => assert!(!text.contains(" failed"), "{text}"),
+            }
+        }
     }
 
     #[test]
