@@ -5769,7 +5769,7 @@ fn paint_text_into_frame(
     background: Option<Rgb>,
     selected_columns: Option<&Range<usize>>,
     hovered_columns: Option<&Range<usize>>,
-    bold_hover: bool,
+    bold_hover: Option<Tone>,
 ) {
     for (unit, width) in display_units(text) {
         let end = column.saturating_add(width);
@@ -5778,17 +5778,17 @@ fn paint_text_into_frame(
         let mut style = cell_style(
             tone,
             bold,
-            if hovered && !bold_hover {
+            if hovered && bold_hover.is_none() {
                 Some(theme::palette().hover_bg)
             } else {
                 background
             },
             selected,
         );
-        if hovered && bold_hover {
+        if hovered && let Some(hover_tone) = bold_hover {
             style.bold = true;
             if tone == Tone::Muted {
-                style.foreground = tone_rgb(Tone::Plain);
+                style.foreground = tone_rgb(hover_tone);
             }
         }
         frame.write(*column, row, unit, style);
@@ -5905,12 +5905,13 @@ fn paint_line_into_frame(
     } else {
         (line, hovered_columns)
     };
-    // 단계 선택 줄과 접기 줄은 배경 대신 밝고 굵은 글자로 마우스가 올라간 곳을 가리킨다.
-    let bold_hover = line.pick.as_ref().is_some_and(|regions| {
-        regions
-            .0
-            .iter()
-            .any(|(_, _, pick)| matches!(pick, Pick::Effort(_) | Pick::Ultracode | Pick::History(_)))
+    // 단계 선택 줄은 밝은 글자, 접기 줄은 `Point` 색 글자로 배경 없이 굵게 마우스가 올라간 곳을 가리킨다.
+    let bold_hover = line.pick.as_ref().and_then(|regions| {
+        regions.0.iter().find_map(|(_, _, pick)| match pick {
+            Pick::Effort(_) | Pick::Ultracode => Some(Tone::Plain),
+            Pick::History(_) => Some(CONCLUSION_TONE),
+            _ => None,
+        })
     });
     let question_card = is_question_card_line(line);
     let background = if question_card { Some(theme::palette().user_prompt_bg) } else { row_background(line.tone) };
@@ -33642,14 +33643,14 @@ mod tests {
     }
 
     #[test]
-    fn hovering_a_fold_line_brightens_its_text_and_leaves_the_background() {
+    fn hovering_a_fold_line_paints_its_text_in_the_point_color_and_leaves_the_background() {
         theme::set_current(ThemeKind::Dark);
         let group = Block::progress_group(vec![Block::new(BlockKind::Assistant, "Codex", "진행")]);
         let line = &block_group_lines(&group, 80, ShellDisplayMode::Hide, DiffDisplayMode::Hide, false)[0];
         assert_eq!(painted(line), "▸ 1 earlier update");
         let hovered = Renderer::hover_columns(line, None, Some(&Pick::History(group.id())));
         assert_eq!(hovered, Some(0..18));
-        for (hover, tone, bold) in [(None, Tone::Muted, false), (hovered, Tone::Plain, true)] {
+        for (hover, tone, bold) in [(None, Tone::Muted, false), (hovered, CONCLUSION_TONE, true)] {
             let mut frame = CellFrame::new(80, 1);
             paint_line_into_frame(&mut frame, 0, line, None, hover, None);
             let style = frame.cell(2, 0).style;
