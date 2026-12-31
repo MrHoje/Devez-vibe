@@ -9372,6 +9372,9 @@ impl AppState {
             return;
         }
         self.disarm_quit();
+        // The answer row draws the preedit too, so a committed syllable has to
+        // take it down here as it does in the composer, or it shows twice.
+        self.settle_preedit_for_text(text);
         if let Some(PendingInteraction::UserInput { editor, .. }) = &mut self.pending {
             editor.insert_str(text);
         }
@@ -12891,8 +12894,8 @@ impl AppState {
                     BlockKind::System,
                     "Commands",
                     tr(
-                        format!("/provider [claude|codex|opencode|antigravity]  provider 선택\n/provider [claude|codex|opencode|antigravity] MODEL  provider와 모델 선택\n/model [MODEL] [EFFORT]  현재 provider의 모델과 effort 선택\n{provider_help}{fast_help}/auto-knowledge [on|off]  지식 자동 기록 켜기·끄기\n{effort_help}/Response [Expand|Collapse]  끝난 턴 접기\n/shell [hide|collapse|expand]  Shell 표시 방식\n/diff [hide|collapse|expand]  Diff 표시 방식\n/vibemode [off|on|super]  응답·Shell·Diff 표시 한 번에 설정\n/theme [minimal|soft|dark|gray|softpink|midnight]  화면 테마\n/language [korean|english]  화면 언어\n/skin  모델 색 스킨\n/agent [builder|planner|goal-runner|reviewer|researcher]  에이전트 역할 선택\n/statusline  하단 상태줄 항목 표시\n/side-panel  우측 사이드패널 열기·닫기\n{integration_help}/btw [MESSAGE]  임시 사이드 대화\n/compact  컨텍스트 압축\n/copy  마지막 답변 복사\n/worktree [NAME]  git 작업 트리에서 대화 이어 가기\n/resume [SESSION]  이전 세션 선택\n/continue  /resume 별칭\n{rename_help}/new  새 대화\n/clear  /new 별칭\n{login_help}/status  현재 설정\n/usage  사용 한도\n/quit  종료\n/exit  /quit 별칭\n\n$  Plugin·Skill·App 검색\n@  Plugin·Skill·파일·폴더 검색\nEsc 또는 Ctrl+C  실행 중단\nCtrl+Enter / Shift+Enter  줄바꿈\nTab  에이전트 역할 전환\nAlt+Enter  응답 중 프롬프트 대기열에 추가\nCtrl+Z / Ctrl+Y  입력 실행 취소·다시 실행\nCtrl+S  입력 초안 보관·되돌리기\nCtrl+R  프롬프트 이력 검색\nShift+Space 또는 Alt+W  작업 단계 접기/펴기\nAlt+P  우측 사이드패널 열기·닫기(폭은 패널 머리글의 [◀][▶])\nShift+Tab  Claude 권한 모드 전환"),
-                        format!("/provider [claude|codex|opencode|antigravity]  Select a provider\n/provider [claude|codex|opencode|antigravity] MODEL  Select a provider and model\n/model [MODEL] [EFFORT]  Select the current provider's model and effort\n{provider_help}{fast_help}/auto-knowledge [on|off]  Turn automatic knowledge recording on or off\n{effort_help}/Response [Expand|Collapse]  Collapse finished turns\n/shell [hide|collapse|expand]  Shell display\n/diff [hide|collapse|expand]  Diff display\n/vibemode [off|on|super]  Set response, shell, and diff display at once\n/theme [minimal|soft|dark|gray|softpink|midnight]  Screen theme\n/language [korean|english]  Screen language\n/skin  Model color skin\n/agent [builder|planner|goal-runner|reviewer|researcher]  Choose the agent role\n/statusline  Status line items\n/side-panel  Open or close the right side panel\n{integration_help}/btw [MESSAGE]  Ephemeral side conversation\n/compact  Compact the context\n/copy  Copy the last response\n/worktree [NAME]  Continue the conversation in a git worktree\n/resume [SESSION]  Pick an earlier session\n/continue  Alias for /resume\n{rename_help}/new  New conversation\n/clear  Alias for /new\n{login_help}/status  Current settings\n/usage  Usage limits\n/quit  Quit\n/exit  Alias for /quit\n\n$  Search plugins, skills, and apps\n@  Search plugins, skills, files, and folders\nEsc or Ctrl+C  Stop the run\nCtrl+Enter / Shift+Enter  New line\nTab  Switch the agent role\nAlt+Enter  Queue a prompt while a response runs\nCtrl+Z / Ctrl+Y  Undo or redo input\nCtrl+S  Stash or restore the input draft\nCtrl+R  Search prompt history\nShift+Space or Alt+W  Collapse or expand task steps\nAlt+P  Open or close the right side panel (resize with [◀][▶] in the panel header)\nShift+Tab  Switch the Claude permission mode"),
+                        format!("/provider [claude|codex|opencode|antigravity]  provider 선택\n/provider [claude|codex|opencode|antigravity] MODEL  provider와 모델 선택\n/model [MODEL] [EFFORT]  현재 provider의 모델과 effort 선택\n{provider_help}{fast_help}/auto-knowledge [on|off]  지식 자동 기록 켜기·끄기\n{effort_help}/Response [Expand|Collapse]  끝난 턴 접기\n/shell [hide|collapse|expand]  Shell 표시 방식\n/diff [hide|collapse|expand]  Diff 표시 방식\n/vibemode [off|on|super]  응답·Shell·Diff 표시 한 번에 설정\n/theme [minimal|soft|dark|gray|softpink|midnight]  화면 테마\n/language [korean|english]  화면 언어\n/skin  모델 색 스킨\n/agent [builder|planner|goal-runner|reviewer]  에이전트 역할 선택\n/statusline  하단 상태줄 항목 표시\n/side-panel  우측 사이드패널 열기·닫기\n{integration_help}/btw [MESSAGE]  임시 사이드 대화\n/compact  컨텍스트 압축\n/copy  마지막 답변 복사\n/worktree [NAME]  git 작업 트리에서 대화 이어 가기\n/resume [SESSION]  이전 세션 선택\n/continue  /resume 별칭\n{rename_help}/new  새 대화\n/clear  /new 별칭\n{login_help}/status  현재 설정\n/usage  사용 한도\n/quit  종료\n/exit  /quit 별칭\n\n$  Plugin·Skill·App 검색\n@  Plugin·Skill·파일·폴더 검색\nEsc 또는 Ctrl+C  실행 중단\nCtrl+Enter / Shift+Enter  줄바꿈\nTab  에이전트 역할 전환\nAlt+Enter  응답 중 프롬프트 대기열에 추가\nCtrl+Z / Ctrl+Y  입력 실행 취소·다시 실행\nCtrl+S  입력 초안 보관·되돌리기\nCtrl+R  프롬프트 이력 검색\nShift+Space 또는 Alt+W  작업 단계 접기/펴기\nAlt+P  우측 사이드패널 열기·닫기(폭은 패널 머리글의 [◀][▶])\nShift+Tab  Claude 권한 모드 전환"),
+                        format!("/provider [claude|codex|opencode|antigravity]  Select a provider\n/provider [claude|codex|opencode|antigravity] MODEL  Select a provider and model\n/model [MODEL] [EFFORT]  Select the current provider's model and effort\n{provider_help}{fast_help}/auto-knowledge [on|off]  Turn automatic knowledge recording on or off\n{effort_help}/Response [Expand|Collapse]  Collapse finished turns\n/shell [hide|collapse|expand]  Shell display\n/diff [hide|collapse|expand]  Diff display\n/vibemode [off|on|super]  Set response, shell, and diff display at once\n/theme [minimal|soft|dark|gray|softpink|midnight]  Screen theme\n/language [korean|english]  Screen language\n/skin  Model color skin\n/agent [builder|planner|goal-runner|reviewer]  Choose the agent role\n/statusline  Status line items\n/side-panel  Open or close the right side panel\n{integration_help}/btw [MESSAGE]  Ephemeral side conversation\n/compact  Compact the context\n/copy  Copy the last response\n/worktree [NAME]  Continue the conversation in a git worktree\n/resume [SESSION]  Pick an earlier session\n/continue  Alias for /resume\n{rename_help}/new  New conversation\n/clear  Alias for /new\n{login_help}/status  Current settings\n/usage  Usage limits\n/quit  Quit\n/exit  Alias for /quit\n\n$  Search plugins, skills, and apps\n@  Search plugins, skills, files, and folders\nEsc or Ctrl+C  Stop the run\nCtrl+Enter / Shift+Enter  New line\nTab  Switch the agent role\nAlt+Enter  Queue a prompt while a response runs\nCtrl+Z / Ctrl+Y  Undo or redo input\nCtrl+S  Stash or restore the input draft\nCtrl+R  Search prompt history\nShift+Space or Alt+W  Collapse or expand task steps\nAlt+P  Open or close the right side panel (resize with [◀][▶] in the panel header)\nShift+Tab  Switch the Claude permission mode"),
                     ),
                 ));
                 Action::None
@@ -36689,7 +36692,7 @@ mod tests {
         state.handle_key(KeyEvent::from(KeyCode::Tab));
         assert_eq!(state.agent_mode, AgentMode::Planner);
 
-        for expected in [AgentMode::Researcher, AgentMode::Reviewer, AgentMode::GoalRunner] {
+        for expected in [AgentMode::Reviewer, AgentMode::GoalRunner] {
             state.handle_key(KeyEvent::from(KeyCode::Tab));
             assert_eq!(state.agent_mode, expected);
         }
@@ -36727,10 +36730,10 @@ mod tests {
         assert!(matches!(state.submit_editor(), Action::Submit(_)));
         state.handle_key(KeyEvent::from(KeyCode::Tab));
 
-        assert_eq!(state.agent_mode, AgentMode::Researcher);
+        assert_eq!(state.agent_mode, AgentMode::Reviewer);
         assert_eq!(state.view().plan_agent, AgentMode::Planner);
         assert_eq!(state.turn_prompts.last().unwrap().response_agent, Some(AgentMode::Planner));
-        state.editor.set_text("steer while next role is researcher");
+        state.editor.set_text("steer while next role is reviewer");
         assert!(matches!(state.submit_editor(), Action::Steer(_)));
         assert_eq!(state.turn_prompts.last().unwrap().response_agent, Some(AgentMode::Planner));
         state.finish_active_turn_prompt(Instant::now());
@@ -37275,7 +37278,7 @@ mod tests {
         assert_eq!(overlay.title, "Agent");
         assert_eq!(overlay.lines.len(), agent::choices().len());
         assert!(overlay.lines[0].text.contains("Builder"));
-        assert!(overlay.lines[2].text.contains("Researcher"));
+        assert!(overlay.lines[2].text.contains("Reviewer"));
 
         state.handle_key(KeyEvent::from(KeyCode::Down));
         assert_eq!(state.agent_mode, AgentMode::Standard);
@@ -37311,14 +37314,6 @@ mod tests {
         assert!(state.editor.is_empty());
 
         state.editor.set_text("/agent r");
-        let suggestions = state.view().suggestions;
-        assert_eq!(suggestions.len(), 2);
-        assert_eq!(suggestions[0].command, "/agent researcher");
-        assert_eq!(suggestions[1].command, "/agent reviewer");
-        state.handle_key(KeyEvent::from(KeyCode::Enter));
-        assert_eq!(state.agent_mode, AgentMode::Researcher);
-
-        state.editor.set_text("/agent rev");
         let suggestions = state.view().suggestions;
         assert_eq!(suggestions.len(), 1);
         assert_eq!(suggestions[0].command, "/agent reviewer");

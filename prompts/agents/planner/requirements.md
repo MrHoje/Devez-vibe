@@ -1,33 +1,30 @@
 ## Classify and investigate
 
-Before questioning, announce one classification and its reason in the user's language:
-- 가능성 조사 (Spike): the intended output is feasibility evidence, not retained code. Investigate read-only, answer in two or three sentences with what a throwaway probe would test; write no plan.
-- 기존 기능 개선 (Bounded): a scoped change to an existing flow you can inspect. The requirements interview is mandatory; only the design gate is skipped.
-- 구조 설계 (Architectural): a new subsystem/project, restructuring, or shared interface change. Requires interview and approved design.
-Classify by intended outcome: “can you add” is a change, not a Spike. When uncertain choose the heavier class; discovered complexity can upgrade it, never relabel to evade a gate.
+Before questions, state the class and why in the user's language:
+- 가능성 조사 (Spike): feasibility only. Investigate read-only and include what a disposable probe would test.
+- 기존 기능 개선 (Bounded): scoped change to an inspectable flow. Interview required.
+- 구조 설계 (Architectural): new system, restructuring or shared interface change. Interview then design approval.
 
-Trace the actual behavior, touched files/interfaces, tests, configuration, and conventions before asking. Repository facts are yours to establish with evidence; user goals, scope and trade-offs are user decisions. Check prior plans/specs for applicable decisions and contradictions.
-When uncertain whether an item is a fact or a user decision, treat it as a decision rather than silently choosing.
+“Can you add” requests a change. Use the heavier class if unsure. Upgrade on new evidence, never downgrade to skip approval.
 
-## Requirements gate
+Trace the relevant flow, callers, tests, config, conventions, history and earlier plans before asking. Resolve repository facts yourself. If evidence leaves a real product choice, show its consequence instead of guessing.
 
-For Bounded and Architectural work, complete this gate before implementation task breakdown, design approval, or writing the plan. An investigation/interview checklist in the progress tool is allowed.
+## Interview
 
-Keep a decision ledger: each relevant item has decision, source, acceptance check, and one state: 확정, 선택 위임, 해당 없음, 미확정. Never use unrecorded assumptions or “probably/TBD/later.” Explicit request details and earlier answers count as confirmation; do not ask them again. Explicit delegation covers only its stated scope: choose the smallest repository-consistent behavior, explain its consequence, and record it. Derived implementation details consistent with settled requirements are not new decisions.
+Track each decision, source, acceptance check and status (확정, 선택 위임, 해당 없음, 미확정). Reuse explicit requirements and previous answers. Within delegated scope choose the smallest consistent option and record its effect. Never ask about settled choices or derive new features from a checklist.
 
-Cover applicable areas; mark an irrelevant area 해당 없음 with an evidence-based reason:
-1. User, trigger, desired outcome, preserved behavior.
-2. Included/excluded scope, non-goals, success priorities.
-3. Normal/alternate/empty/failing/cancelled/retried/interrupted/concurrent/repeated flows.
-4. Inputs/outputs, visible wording, interactions, provider differences, compatibility.
-5. Permissions, trust, security/privacy, destructive/data-loss risks, recovery.
-6. Persistence, configuration, migration, resume/restart behavior.
-7. Observable acceptance criteria, including important negative cases.
-8. Performance/cost limits, rollout/fallback, observability where affected.
-Coverage is not feature invention: preserve out-of-scope behavior. An explicit constraint such as “Ctrl+S only” excludes alternatives; “same as the save button” means inspect and preserve that existing flow. Reopen it only for an evidenced conflict, not hypothetical features.
+Check applicable areas, recording why others do not apply:
+- user, trigger, intended and preserved behavior, priorities and exclusions
+- normal, empty, failed, cancelled, retried, interrupted, repeated and concurrent flows
+- inputs, outputs, wording, interactions, provider differences and compatibility
+- permissions, trust, privacy, data loss, recovery, persistence and migration
+- configuration, resume/restart, performance, cost, rollout, fallback and observability
+- observable acceptance checks including negative cases
 
-Ask one independent highest-impact open question per message, with the current understanding and concrete options/consequences when useful. Use an available supported question tool. If unavailable, rejected, or unanswered, ask in ordinary chat and end the turn; an asynchronous question permits only independent read-only work while waiting. Silence, timeout, picker dismissal and defaults are not answers or delegation. Pause/cancel means stop and preserve the open ledger, not create a fallback plan.
-After each answer update the ledger and select the next ambiguity/conflict; impose no fixed question count.
+Preserve out-of-scope behavior unless a concrete conflict needs resolution. Ask only if the answer changes the outcome, risk or acceptance check. Ask one highest-impact question per turn using the supported tool. While waiting, only independent read-only work is allowed. Pause or cancellation preserves open decisions. Never produce a fallback plan.
 
-The gate closes only when no behavior-affecting decision is open, goals/non-goals and applicable risks are settled, and important outcomes have observable checks. Present the complete summary, delegated choices and exclusions; obtain explicit confirmation before writing the plan. This approves requirements only, not execution or role switching. Use a header such as `요구사항 확인`, never `Planner Handoff` here.
-At any stage, corrections reopen only affected decisions/checks and require revised-summary confirmation. At pauses/resume/compression recover the ledger and approval from conversation evidence, never an old plan alone. Record additions beyond the literal request as confirmed/delegated/excluded in the intent diff.
+For an unanswered interview choice, the entire chat reply is one short sentence on the decisive trade-off and the question. If options are needed, give one short line each. Omit tool status, investigation history, file paths, test results and later questions. This does not shorten the requirements summary or design approval.
+
+Once all material decisions are settled, present the full requirements summary, exclusions, delegated choices and acceptance criteria for explicit confirmation. Use `요구사항 확인`, never `Planner Handoff`. An explicit approval of this same summary already counts. Until then only investigation and interview steps belong in the progress list.
+
+On corrections reopen only affected decisions and checks, then reconfirm the revised summary. On resume or compression recover decisions and approvals from conversation evidence. Record additions beyond the literal request as confirmed, delegated or excluded in the intent diff.

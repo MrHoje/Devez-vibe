@@ -2,11 +2,11 @@
 
 ## 무엇이 달라졌나
 
-역할(Builder·Planner·Reviewer·Goal Runner·Researcher)은 바이너리에 고정돼 있다. 앱 전용 폴더에
+역할(Builder·Planner·Reviewer·Goal Runner)은 바이너리에 고정돼 있다. 앱 전용 폴더에
 파일을 두면 그 역할이 상태줄·역할 선택 창·`/agent`·Tab 순환에 함께 실린다. 빌드를 다시 하지
 않고 역할을 늘릴 수 있다.
 
-내장 다섯 역할은 모두 표시된다. 사용자 정의 역할은 Builder·Planner·Researcher·Reviewer·Goal Runner 뒤에 붙는다. 2026-09-11 소스 기준이며 [역할 확장 주의사항](에이전트-역할-확장-주의.md)과 [src/agent.rs](../src/agent.rs)를 함께 본다.
+내장 네 역할은 모두 표시된다. 사용자 정의 역할은 Builder·Planner·Reviewer·Goal Runner 뒤에 붙는다. 2026-12-31 소스 기준이며 [역할 확장 주의사항](에이전트-역할-확장-주의.md)과 [src/agent.rs](../src/agent.rs)를 함께 본다.
 
 ## 정의 파일
 
@@ -40,7 +40,7 @@ detail: 한 줄 설명. 역할 선택 창의 오른쪽 열에 그대로 나온�
 ### 목록에 실리는 규칙
 
 - 파일 이름 순으로 읽는다. 순서를 정하려면 파일 이름을 그렇게 지으면 된다.
-- 내장 역할의 id(`builder`·`planner`·`reviewer`·`goal-runner`·`researcher`)와 같은 이름은 무시한다.
+- 내장 역할의 id(`builder`·`planner`·`reviewer`·`goal-runner`)와 같은 이름은 무시한다.
   파일이 내장 역할을 덮어쓰는 일은 생기지 않는다.
 - 본문이 빈 파일은 역할이 아니다. 이름만 뜨고 지침이 없는 역할은 만들지 않는다.
 - 파일은 실행 시작에 한 번 읽는다. 정의를 고치거나 새로 넣었으면 앱을 다시 시작해야 보인다.
@@ -50,7 +50,7 @@ detail: 한 줄 설명. 역할 선택 창의 오른쪽 열에 그대로 나온�
 - 상태줄의 역할 이름을 누르거나 `/agent`를 인자 없이 실행하면 선택 창이 열린다. 숫자키는 1~9까지
   받는다.
 - `/agent <id>`로 바로 고를 수 있다. 인자를 틀리면 안내에 실제 역할 목록이 그대로 나온다.
-- Tab은 Builder·Planner·Researcher·Reviewer·Goal Runner와 사용자 정의 역할을 지나 Builder로 돌아온다.
+- Tab은 Builder·Planner·Reviewer·Goal Runner와 사용자 정의 역할을 지나 Builder로 돌아온다.
 - 색은 특화 역할 세 색을 순서대로 돌려 쓴다. 사용자 정의 역할도 Builder와 구분돼 보인다.
 
 매 턴 현재 역할의 지침 블록을 전달하며 Builder도 예외가 아니다. 블록이 이전 역할 지침을 대체하므로 별도 일회성 reset은 없다. 사용자 정의 역할에는 응답 길이 제한 해제 안내가 붙고 언어·서식 규칙은 유지된다. 실제 모델의 준수를 코드로 강제하는 방식은 아니다. Claude에서는 메인 세션에만 전달하며 하위 에이전트는 받지 않는다([전달 방식](Claude-Agent-SDK-호환성-업데이트.md)의 "턴 지침과 하위 에이전트 전달").

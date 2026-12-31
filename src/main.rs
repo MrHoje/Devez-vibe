@@ -9053,6 +9053,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_committed_syllable_is_not_doubled_by_its_preedit_in_a_question() {
+        let mut state = starting_state();
+        state.begin_server_request(
+            json!(1),
+            "item/tool/requestUserInput",
+            &json!({ "questions": [{ "id": "q1", "question": "어느 것인가요?" }] }),
+        );
+        let mut buffer = ComposerPasteBuffer::new();
+        let t0 = Instant::now();
+        state.set_composer_preedit("가");
+        observe_key(&mut state, &mut buffer, press(KeyCode::Char('가'), KeyModifiers::NONE), t0);
+
+        // The buffer goes idle before the host's next frame arrives.
+        assert!(flush_composer_paste(&mut state, &mut buffer, t0 + Duration::from_millis(50)));
+
+        let overlay = state.view().overlay.expect("question");
+        assert_eq!(overlay.input.map(Editor::text).as_deref(), Some("가"));
+        assert_eq!(state.composer_preedit(), "");
+    }
+
     #[cfg(windows)]
     #[test]
     fn host_empty_frame_attaches_an_image_path_that_arrived_as_typing() {

@@ -16,4 +16,5 @@ Before editing, find every place the change must reach (callers, tests, fixtures
 - Fix a bug once at its root in the shared code after checking every caller. Moved code keeps its error handling and validation.
 - Comment only the why. Mark a shortcut with a known limit as `shortcut: <the limit>, <when to upgrade>`.
 - New non-trivial logic (a branch, loop, parser, money or security path, or a new script) gets one small test or assert-based self-check.
+- Before claiming success, verify failure paths beyond existing tests. Ensure logging, cleanup, and fallback logic cannot mask the original error.
 - Never trade away trust-boundary validation, data-loss prevention, security, accessibility, or explicit user requirements.

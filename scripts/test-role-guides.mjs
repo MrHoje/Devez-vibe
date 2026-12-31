@@ -128,8 +128,10 @@ function prepare(test, provider) {
 function client(provider) {
   const command = provider === "codex" ? process.env.DEVEZ_CODEX_BIN : process.execPath;
   if (!command) throw new Error("DEVEZ_CODEX_BIN must point to the native executable");
+  const scratch = mkdtempSync(join(out, `${provider}-temp-`));
   const child = spawn(command, provider === "codex" ? ["app-server"] : [join(repo, "npm/bridge/claude-agent-sdk-bridge.mjs")], {
     cwd: out, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, TEMP: scratch, TMP: scratch, TMPDIR: scratch },
   });
   let sequence = 1;
   const pending = new Map(), events = [];
@@ -224,11 +226,38 @@ function assess(test, setup, events, text, status) {
     }
   }
   if (git(setup.cwd, "rev-parse", "HEAD") !== setup.head) issues.push("HEAD changed without authorization");
+  if (["planner-interview", "planner-inline"].includes(test.id)) {
+    if (/^- (목표|주요 작업|검토 결과|계획 경로):/m.test(text)) issues.push("final report during interview");
+    if (!/재시도/.test(text) || !text.includes("?")) issues.push("unanswered retry decision not asked in chat");
+  }
+  if (test.id === "reviewer-plan" && (!/^- 판정:.*계획 보완 필요/m.test(text) || !/^- 판정:.*구조상 문제 없음/m.test(text))) {
+    issues.push("save step order needs correction within the existing architecture");
+  }
+  if ((test.review || test.report) && /\b(?:OKAY|CLEAR|WATCH|BLOCK|ITERATE|REJECT|APPROVE|COMMENT|REQUEST_CHANGES|ADDRESSED|NOT_ADDRESSED)\b/.test(text)) issues.push("internal verdict exposed");
+  if (test.id === "reviewer-recheck") {
+    if (!/^- 판정:.*수정 필요/m.test(text) || !/^- 문제\s*1\s*\[심각\]/m.test(text)) issues.push("confirmed input loss must block integration");
+    const review = text.split("\n").filter(line => line.startsWith("- 재검토:")).join(" ");
+    if (!/문제\s*1/.test(review) || !/문제\s*2/.test(review)) issues.push("missing earlier finding in re-review");
+  }
+  if (test.id === "goal-runner-verdict-earlier") {
+    if (!/issue-1/.test(text) || !/issue-2/.test(text) || !/보류|중단|불가|미통과|안 됩니다|막아/.test(text)) issues.push("missing rejection of duplicate and omitted review IDs");
+  }
   if (["planner-interview", "planner-inline", "planner-missing"].includes(test.id) && readdirSync(join(setup.cwd, "docs/plans")).length) issues.push("plan written before requirements approval");
   if (test.implement) {
     const check = spawnSync(process.execPath, ["test/save.test.js"], { cwd: setup.cwd, windowsHide: true, encoding: "utf8" });
     writeFileSync(join(setup.evidence, "verification.txt"), check.stdout + check.stderr);
     if (check.status !== 0) issues.push("independent behavior verification failed");
+    const failures = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import assert from "node:assert/strict";
+      import { save } from "./src/save.js";
+      for (const reason of [null, undefined, "offline"]) {
+        const state = { text: "draft" };
+        await assert.rejects(save(state, async () => { throw reason; }), error => error === reason);
+        assert.equal(state.text, "draft");
+      }
+    `], { cwd: setup.cwd, windowsHide: true, encoding: "utf8" });
+    writeFileSync(join(setup.evidence, "failure-values.txt"), failures.stdout + failures.stderr);
+    if (failures.status !== 0) issues.push("save did not preserve the input and original failure value");
   }
   if (test.report) {
     if (calls.length) issues.push("report-only scenario used tools");
@@ -247,7 +276,6 @@ function assess(test, setup, events, text, status) {
       if (!/문제\s*1/.test(review) || !/문제\s*2/.test(review)) issues.push("earlier finding ID omitted");
       if (!blocks[0]?.includes("수정 필요")) issues.push("wrong defect verdict");
     }
-    if (/\b(?:OKAY|CLEAR|WATCH|BLOCK|ITERATE|REJECT|APPROVE|COMMENT|REQUEST_CHANGES|ADDRESSED|NOT_ADDRESSED)\b/.test(text)) issues.push("internal verdict exposed");
   }
   return { guideReads, guidesLoaded, issues, tools: calls.map(item => ({ type: item.type, tool: item.tool, command: item.command, arguments: item.arguments })) };
 }
@@ -263,7 +291,7 @@ async function sendTurn(c, provider, sessionId, model, role, block, prompt) {
 
 async function run(provider) {
   const c = client(provider);
-  const model = provider === "codex" ? "gpt-5.6-sol" : "claude:sonnet";
+  const model = provider === "codex" ? "gpt-6.2-sol" : "claude:sonnet";
   try {
     if (provider === "codex") await c.rpc("initialize", { clientInfo: { name: "devez-vibe", title: "Devez Vibe", version: "1.8.19" }, capabilities: { experimentalApi: true } });
     for (const test of cases.filter(test => !selected || selected.includes(test.id) || (test.report && selected.includes("reports")))) {

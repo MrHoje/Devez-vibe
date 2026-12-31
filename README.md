@@ -124,7 +124,6 @@ dvz update
 | --- | --- | --- |
 | Builder | 일상적인 개발 작업 전반 | 제한 없음 |
 | Planner | 요구사항 인터뷰 후 구현 계획 수립 | `docs/plans`만 |
-| Researcher | 여러 출처를 조사해 근거와 한계를 보고 | 없음 |
 | Reviewer | 변경과 계획을 검토해 심각도와 판정 | 없음 |
 | Goal Runner | 목표를 정하고 끝까지 완수 | 제한 없음 |
 

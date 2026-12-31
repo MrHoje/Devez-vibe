@@ -7,7 +7,7 @@
 //!
 //! Every role, `Standard` included, carries its own block on every turn. Each
 //! block declares that it supersedes the earlier ones, so switching roles needs
-//! no separate reset. Roles beyond the built-in five come from the app's own
+//! no separate reset. Roles beyond the built-in four come from the app's own
 //! agents folder — see [`CustomRole`].
 
 use std::{
@@ -32,26 +32,23 @@ pub enum AgentMode {
     Planner,
     GoalRunner,
     Reviewer,
-    Researcher,
     /// A role defined by a file in the app's own agents folder. The payload is
     /// the role's index in [`custom_roles`].
     Custom(u8),
 }
 
 /// The roles compiled into the app, reserved against custom role names.
-pub const BUILTIN: [AgentMode; 5] = [
+pub const BUILTIN: [AgentMode; 4] = [
     AgentMode::Standard,
     AgentMode::Planner,
     AgentMode::Reviewer,
     AgentMode::GoalRunner,
-    AgentMode::Researcher,
 ];
 
 /// Built-in roles shown in the picker, slash completion, and Tab cycle.
-pub const VISIBLE: [AgentMode; 5] = [
+pub const VISIBLE: [AgentMode; 4] = [
     AgentMode::Standard,
     AgentMode::Planner,
-    AgentMode::Researcher,
     AgentMode::Reviewer,
     AgentMode::GoalRunner,
 ];
@@ -68,7 +65,6 @@ const BUILDER_PROMPT: &str = include_str!("../prompts/agents/builder.md");
 const PLANNER_PROMPT: &str = include_str!("../prompts/agents/planner.md");
 const GOAL_RUNNER_PROMPT: &str = include_str!("../prompts/agents/goal-runner.md");
 const REVIEWER_PROMPT: &str = include_str!("../prompts/agents/reviewer.md");
-const RESEARCHER_PROMPT: &str = include_str!("../prompts/agents/researcher.md");
 
 const PLANNER_GUIDES: &[Guide] = &[
     Guide { name: "requirements.md", body: include_str!("../prompts/agents/planner/requirements.md") },
@@ -84,7 +80,6 @@ impl AgentMode {
             Self::Planner => "planner",
             Self::GoalRunner => "goal-runner",
             Self::Reviewer => "reviewer",
-            Self::Researcher => "researcher",
             Self::Custom(index) => custom_role(index).map_or("custom", |role| role.id.as_str()),
         }
     }
@@ -96,7 +91,6 @@ impl AgentMode {
             Self::Planner => "Planner",
             Self::GoalRunner => "Goal Runner",
             Self::Reviewer => "Reviewer",
-            Self::Researcher => "Researcher",
             Self::Custom(index) => custom_role(index).map_or("Custom", |role| role.label.as_str()),
         }
     }
@@ -120,10 +114,6 @@ impl AgentMode {
                 "변경과 계획을 근거로 검토하고 심각도와 판정을 냅니다.",
                 "Reviews changes and plans with evidence, giving severity and a verdict.",
             ),
-            Self::Researcher => tr(
-                "여러 출처를 깊이 조사하고 근거와 한계를 보고합니다.",
-                "Researches multiple sources in depth and reports evidence and limits.",
-            ),
             Self::Custom(index) => match custom_role(index) {
                 Some(role) if !role.detail.is_empty() => role.detail.as_str(),
                 _ => tr("사용자가 정의한 역할입니다.", "A user-defined role."),
@@ -146,16 +136,14 @@ impl AgentMode {
 
     /// What a turn under this role may change on disk; `None` leaves the
     /// provider's own permissions alone. Planner writes only its plan document;
-    /// Reviewer and Researcher write nothing. The prompt states the same boundary; this makes
+    /// Reviewer writes nothing. The prompt states the same boundary; this makes
     /// it hold where the provider offers a hook — Claude refuses the tool call
     /// before it runs, Codex runs a fully read-only turn in its read-only
     /// sandbox — instead of resting on the model's word.
     pub fn tool_policy(self) -> Option<Value> {
         match self {
             Self::Planner => Some(json!({ "readOnly": true, "writableRoots": ["docs/plans"] })),
-            Self::Reviewer | Self::Researcher => {
-                Some(json!({ "readOnly": true, "writableRoots": [] }))
-            }
+            Self::Reviewer => Some(json!({ "readOnly": true, "writableRoots": [] })),
             Self::Standard | Self::GoalRunner | Self::Custom(_) => None,
         }
     }
@@ -167,7 +155,6 @@ impl AgentMode {
             Self::Planner => PLANNER_PROMPT,
             Self::GoalRunner => GOAL_RUNNER_PROMPT,
             Self::Reviewer => REVIEWER_PROMPT,
-            Self::Researcher => RESEARCHER_PROMPT,
             // A `Custom` index only ever comes from `choices()`, so the folder
             // role exists; the fallback keeps the type total without a panic.
             Self::Custom(index) => {
@@ -200,7 +187,6 @@ impl AgentMode {
             Self::Planner
             | Self::GoalRunner
             | Self::Reviewer
-            | Self::Researcher
             | Self::Custom(_) => {
                 "This block sets the current DevezVibe agent mode; it supersedes every earlier \
                  devez-vibe-agent block and lasts until the next one. Guides loaded for a different \
@@ -333,10 +319,9 @@ mod tests {
         // The visible built-ins keep their order and open the cycle, whatever the
         // agents folder adds after them.
         assert_eq!(
-            seen[..4],
+            seen[..3],
             [
                 AgentMode::Planner,
-                AgentMode::Researcher,
                 AgentMode::Reviewer,
                 AgentMode::GoalRunner,
             ]
@@ -384,7 +369,6 @@ mod tests {
         assert_eq!(AgentMode::parse("Planner"), Some(AgentMode::Planner));
         assert_eq!(AgentMode::parse(" GOAL-RUNNER "), Some(AgentMode::GoalRunner));
         assert_eq!(AgentMode::parse("Reviewer"), Some(AgentMode::Reviewer));
-        assert_eq!(AgentMode::parse("Researcher"), Some(AgentMode::Researcher));
         assert_eq!(AgentMode::parse("plan"), None);
         assert_eq!(AgentMode::parse(""), None);
     }
@@ -395,9 +379,6 @@ mod tests {
             assert!(!mode.instruction().trim().is_empty(), "{} prompt is empty", mode.id());
         }
         assert_eq!(AgentMode::Standard.instruction(), BUILDER_PROMPT);
-        assert!(AgentMode::Researcher
-            .instruction()
-            .contains("Researcher role"));
     }
 
     #[test]
@@ -433,7 +414,7 @@ mod tests {
     fn nonprocedural_roles_keep_the_same_body_without_provisioning() {
         let occupied = std::env::temp_dir().join(format!("devez-agent-guide-blocked-{}", std::process::id()));
         fs::write(&occupied, "occupied").unwrap();
-        for mode in [AgentMode::Standard, AgentMode::Researcher, AgentMode::Reviewer, AgentMode::GoalRunner] {
+        for mode in [AgentMode::Standard, AgentMode::Reviewer, AgentMode::GoalRunner] {
             let block = mode.render_turn_block_at(&occupied);
             assert!(block.contains(mode.instruction().trim()));
             assert!(!block.contains("devez-role-guides"));
@@ -500,6 +481,8 @@ mod tests {
             "that line is the question's own paragraph: put the question at its end",
             "with nothing in the text bold",
             "find every place the change must reach",
+            "verify failure paths beyond existing tests",
+            "logging, cleanup, and fallback logic cannot mask the original error",
         ] {
             assert!(builder.contains(requirement), "missing Builder rule: {requirement}");
         }
@@ -522,7 +505,7 @@ mod tests {
         }
     }
 
-    /// The three roles whose prompts forbid edits carry a policy the providers
+    /// The two roles whose prompts forbid edits carry a policy the providers
     /// can enforce; the roles that implement carry none.
     #[test]
     fn only_the_read_only_roles_carry_a_tool_policy() {
@@ -532,17 +515,9 @@ mod tests {
         let reviewer = AgentMode::Reviewer.tool_policy().unwrap();
         assert_eq!(reviewer["readOnly"], true);
         assert_eq!(reviewer["writableRoots"], json!([]));
-        let researcher = AgentMode::Researcher.tool_policy().unwrap();
-        assert_eq!(researcher["readOnly"], true);
-        assert_eq!(researcher["writableRoots"], json!([]));
         for mode in choices()
             .into_iter()
-            .filter(|mode| {
-                !matches!(
-                    mode,
-                    AgentMode::Planner | AgentMode::Reviewer | AgentMode::Researcher
-                )
-            })
+            .filter(|mode| !matches!(mode, AgentMode::Planner | AgentMode::Reviewer))
         {
             assert!(mode.tool_policy().is_none(), "{} must keep full tools", mode.id());
         }
@@ -556,7 +531,6 @@ mod tests {
             AgentMode::Planner,
             AgentMode::GoalRunner,
             AgentMode::Reviewer,
-            AgentMode::Researcher,
         ] {
             let prompt = mode.instruction().to_ascii_lowercase();
             for forbidden in ["hoje", "ultragoal", "ralplan", ".hoje", "superpowers", "gajae"] {

@@ -23,12 +23,18 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "사소한 오류를 수정했습니다.",
+    "이제 Builder는 완료를 알리기 전에 기존 테스트에서 다루지 않은 실패 상황과 원래 오류가 가려지는지 확인합니다.",
+    "이제 Planner는 요구사항을 확인할 때 최종 보고서 대신 결정에 필요한 질문과 선택지의 차이만 보여 줍니다.",
+    "이제 Reviewer는 실제 사용자 피해에 따라 심각도를 다시 판단하고, 계획에서 고칠 부분과 구조 변경이 필요한 부분을 구분합니다.",
+    "이제 Goal Runner는 검토 결과만 확인할 때는 후속 작업을 시작하지 않고, 간단한 수정에서도 예상 밖의 오류가 그대로 전달되는지 확인합니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Minor bug fixes.",
+    "Before reporting completion, Builder now checks failure cases the existing tests do not cover and whether the original error gets masked.",
+    "While confirming requirements, Planner now shows only the questions to decide and how the options differ, not a final report.",
+    "Reviewer now rejudges severity by the actual harm to users, and separates plan fixes from problems that need a structural change.",
+    "Goal Runner no longer starts follow-up work when only checking a review result, and confirms unexpected errors still surface even in simple fixes.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
