@@ -23,14 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "이제 OpenAI 안전 장치가 Codex 대화를 멈추면 확인 카드가 열립니다. 감지 내용이 오면 검토한 뒤 이어서 진행할 수 있고, 새 대화나 다른 대화로 넘어갈 수도 있습니다.",
-    "승인 창의 긴 명령이 `PageUp`/`PageDown`으로 스크롤되지 않던 문제를 수정했습니다.",
+    "에이전트가 작업을 마치면 직접 연 크롬과 탭, 로컬 서버를 정리하도록 개선했습니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "When OpenAI's safety system stops a Codex chat, a card now opens. If findings arrive, you can review them and continue, or move to a new or another chat.",
-    "Fixed long commands in the approval window not scrolling with `PageUp`/`PageDown`.",
+    "Agents now close the Chrome windows, tabs, and local servers they opened when they finish.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
