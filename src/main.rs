@@ -6186,6 +6186,7 @@ const DEVEZ_INSTRUCTIONS: &str = concat!(
     "- Use Google Chrome unless the user explicitly requests another browser. A Chrome connection failure does not authorize switching to DevezCode's embedded browser or bypassing browser access checks.\n",
     "- For Chrome tasks, use the devez-chrome or chrome-devtools MCP tools when available. They normally drive Devez Vibe's own Chrome window without connection approval; every session shares it and its sign-ins, which stay for later sessions, but the user's personal tabs and logins are not there, so ask the user to sign in on that window when a page needs it.\n",
     "- Check a document you are making (HTML, Markdown) by opening its file: URL with those tools, which load local files in a headless Chrome the user can't see. To show the user the finished file, open it again with background: false, once, after every check has passed.\n",
+    "- When done, close every tab, browser, and server you opened unless the user needs it; tell subagents too. In scripts, start Chrome with --do-not-de-elevate so killing it works.\n",
     "- Open your own tab with new_page and work only in tabs you opened. Pass the task URL directly on the first call, even when list_pages is empty. After reconnecting, call list_pages and verify your tab's URL before using its new pageId. Leave other sessions' tabs alone and avoid isolatedContext, which drops the shared sign-ins. Check other sizes with emulate, which changes only your tab, never resize_page.\n",
     "Progress:\n",
     "- Name the target and action in a short notice without labels or headers. After that, report only new facts or scope changes that matter to the user's decision; do not announce repeated plans, empty progress lines, or internal tool or Skill procedures.\n",
@@ -6223,6 +6224,7 @@ const CLAUDE_DEVEZ_INSTRUCTIONS: &str = concat!(
     "Browser use:\n",
     "- Show the user local files in their default browser unless they name another browser. Check a document you are making (HTML, Markdown) first, by opening its file: URL with the Chrome MCP tools below, which load local files in a headless Chrome the user can't see, and show it once, only after every check has passed.\n",
     "- The devez-chrome or chrome-devtools MCP tools normally drive Devez Vibe's own Chrome window, which every session shares and which keeps its sign-ins. Open your own tab with new_page and work only in tabs you opened. Pass the task URL directly on the first call, even when list_pages is empty. After reconnecting, call list_pages and verify your tab's URL before using its new pageId. Leave other sessions' tabs alone and avoid isolatedContext, which drops the shared sign-ins.\n",
+    "- When done, close every tab, browser, and server you opened unless the user needs it; tell subagents too. In scripts, start Chrome with --do-not-de-elevate so killing it works.\n",
     "- Check tall or device layouts with emulate, which changes only your tab, or a full-page screenshot, never resize_page.\n",
     "Progress:\n",
     "- Give short plain notices without labels or headers. During long work, post a one-line update when you learn something new or start a different phase; never repeat a waiting line or narrate internal tool or Skill procedures.\n",
@@ -10575,6 +10577,9 @@ b");
             assert!(rules.contains("Pass the task URL directly on the first call"));
             assert!(!rules.contains("start tab"));
             assert!(rules.contains("never resize_page"));
+            // Killing the Chrome a script started misses it when that script runs elevated.
+            assert!(rules.contains("close every tab, browser, and server you opened"));
+            assert!(rules.contains("start Chrome with --do-not-de-elevate"));
             assert!(!rules.contains("200자"));
         }
         // A separate browser opens on about:blank. The rule is one more browser bullet
