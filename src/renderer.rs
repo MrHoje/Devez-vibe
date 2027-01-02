@@ -12054,6 +12054,9 @@ fn plan_lines(block: &Block, width: u16) -> Vec<PaintLine> {
 /// System notes retain a `◆` heading and `↳` detail rows. Both use the plan
 /// panel's content-fit box instead of the full terminal width.
 fn notice_card_lines(block: &Block, width: u16) -> Vec<PaintLine> {
+    if matches!(block.kind, BlockKind::System) && block.title == "Signed in" {
+        return wrapped_line("✓ ", Tone::Success, &block.body, Tone::Success, false, width);
+    }
     let title = block.title.trim_start_matches("✓ ").trim_start();
     // An untitled note is a short outcome, printed as bare `◆` rows without the
     // card, in the accent that also marks `Context compacted`.
@@ -24836,6 +24839,19 @@ mod tests {
     }
 
     #[test]
+    fn login_result_is_one_unboxed_line() {
+        for (kind, title, body, expected) in [
+            (BlockKind::System, "Signed in", "Claude 로그인 완료", "✓ Claude 로그인 완료"),
+            (BlockKind::Warning, "Codex 로그인 취소", "", "▲ Codex 로그인 취소"),
+            (BlockKind::Error, "", "Codex 로그인 실패", "● Codex 로그인 실패"),
+        ] {
+            let lines = block_lines(&Block::new(kind, title, body), 60);
+            assert_eq!(lines.len(), 1);
+            assert_eq!(painted(&lines[0]), expected);
+        }
+    }
+
+    #[test]
     fn untitled_system_note_prints_bare_rows_without_the_card() {
         let block = Block::new(BlockKind::System, "", "Reloaded plugins.\nSign-in needed: github");
         let lines = block_lines(&block, 80);
@@ -29892,6 +29908,24 @@ mod tests {
 
     fn screen_text(renderer: &Renderer) -> String {
         renderer.previous_lines.iter().map(painted).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn a_deletion_summary_stays_above_a_long_command_on_a_phone() {
+        let editor = Editor::default();
+        let mut view = approval_view(&editor, &numbered_command(40));
+        let summary = ["삭제하는 명령이 들어 있습니다. 지운 항목은 휴지통에 남지 않습니다.", "삭제 대상: drafts/a", ""];
+        view.overlay.as_mut().unwrap().lines.splice(0..0, summary.map(|text| OverlayLine {
+            text: text.to_owned(), selected: false, muted: text.is_empty(),
+        }));
+        let mut renderer = approval_renderer(30);
+        renderer.set_terminal_size((50, 30));
+        renderer.render(&[], view).unwrap();
+
+        let screen = screen_text(&renderer);
+        for shown in ["삭제하는 명령이 들어 있습니다.", "삭제 대상: drafts/a", "step-01", "/ 40줄", "1. Allow once", "2. Cancel"] {
+            assert!(screen.contains(shown), "{shown} is missing:\n{screen}");
+        }
     }
 
     #[test]

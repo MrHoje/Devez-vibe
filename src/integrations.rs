@@ -327,9 +327,12 @@ fn failure_detail(name: &str, error: Option<&str>, reason: Option<&str>) -> Stri
         });
     if expired && name == "codex_apps" {
         // The built-in apps server rides on the ChatGPT account token.
-        "Codex login expired. Run /login to sign in again.".to_owned()
+        crate::language::login_expired("Codex")
     } else if expired {
-        format!("Authentication expired. Run /mcp login {name}")
+        tr(
+            format!("인증 만료 · /mcp login {name} 명령으로 다시 로그인하세요."),
+            format!("Authentication expired. Run /mcp login {name}"),
+        )
     } else {
         crate::app_server::condense_error_message(
             error.unwrap_or(tr("MCP 서버를 시작하지 못했습니다.", "MCP server failed to start.")),
@@ -2664,7 +2667,11 @@ mod tests {
             "error": "MCP startup failed: unexpected server response: HTTP 401: {\"code\": \"token_expired\"}"
         }))
         .expect("failure");
-        assert_eq!(detail, "Codex login expired. Run /login to sign in again.");
+        assert_eq!(detail, "Codex 로그인 만료 · /login으로 재로그인하세요.");
+        crate::language::set_english(true);
+        assert_eq!(failure_detail("codex_apps", Some("HTTP 401"), None), "Codex login expired. Run /login.");
+        assert_eq!(failure_detail("linear", Some("token_expired"), None), "Authentication expired. Run /mcp login linear");
+        crate::language::set_english(false);
 
         // Claude's `/mcp` list carries the raw error on the server itself.
         let servers = McpServerInfo::list_from_value(&json!({ "data": [{
@@ -2674,7 +2681,7 @@ mod tests {
         }]}));
         assert_eq!(
             servers[0].failure.as_deref(),
-            Some("Authentication expired. Run /mcp login linear")
+            Some("인증 만료 · /mcp login linear 명령으로 다시 로그인하세요.")
         );
 
         assert!(parse_startup_failure(&json!({ "name": "github", "status": "running" })).is_none());

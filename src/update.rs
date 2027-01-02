@@ -23,12 +23,16 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "이제 DevezCode가 업데이트나 비정상 종료 뒤 자동으로 보내는 안내를 질문 상자 대신 `▲ Session restarted` 한 줄로 표시합니다.",
+    "Claude와 Codex에서 로그인이 끝나면 긴 인증 주소를 치우고, 완료·취소·실패·만료 안내를 `/language`에서 선택한 한국어 또는 영어로 짧게 표시합니다.",
+    "Codex 명령 승인 창에서 복잡한 따옴표를 걷어내고, 삭제 명령이면 삭제 대상을 맨 위에 표시합니다.",
+    "승인 창의 제목과 선택지도 `/language` 설정에 따라 한국어 또는 영어로 표시합니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "The message DevezCode sends by itself after an update or a crash now shows as one line, `▲ Session restarted`, instead of a prompt box.",
+    "Claude and Codex now clear the long sign-in URL when sign-in ends. Brief success, cancellation, failure and expiration messages follow your Korean or English preference in `/language`.",
+    "Codex command approvals now simplify nested quotes and list deletion targets at the top.",
+    "Approval titles and choices now appear in Korean or English based on your `/language` setting.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");

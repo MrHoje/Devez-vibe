@@ -103,7 +103,7 @@
 - `--ask` 서버는 MCP 확인 요청(`elicitation/create`)으로 직접 묻고, 턴은 호출 `_meta`의 `x-codex-turn-metadata.turn_id`로 구분한다. 물을 수 없으면 실행하지 않는다.
 - **승인 정책을 `never`로 되돌리지 않는다.** `never`와 전체 접근이 함께면 Codex가 확인 요청을 화면에 띄우지 않고 스스로 수락한다. 자체 Computer Use의 앱별 승인(`Allow Codex to use …?`)이 뜨지 않던 이유도 이것이다. 이제 `granular`에서 `mcp_elicitations`만 켠다.
 - 그러면 다른 MCP 도구의 확인도 넘어오므로 `accepts_unasked`가 전처럼 대신 수락한다. `connector_id`가 `computer-use`인 것과 `node_repl`, `cua_repl`의 이름 없는 요청만 사용자에게 간다. 전체 접근이 적용된 때만 대신 수락하고, 읽기 전용 역할의 턴에는 `mcp_elicitations`를 꺼서 보낸다. 정책이 대화에 남아, 끄지 않으면 막혀 있던 MCP 도구가 열린다.
-- 달라지는 점: 위험 명령은 `never`에서 바로 거절됐지만 이제 승인 카드가 뜬다(0.180.0 소스 확인, 실행 시험은 하지 않음). `~/.codex/computer-use/config.toml`에 항상 허용으로 저장된 앱은 자체 Computer Use가 다시 묻지 않는다.
+- 달라지는 점: 위험 명령은 `never`에서 바로 거절됐지만 이제 승인 카드가 뜬다(0.177.3 실제 요청과 0.180.0 소스로 확인). 사용자는 자동 허용 대신 이 카드를 유지하기로 했다(2027-01-02). `~/.codex/computer-use/config.toml`에 항상 허용으로 저장된 앱은 자체 Computer Use가 다시 묻지 않는다.
 - 0.180.0 실측(화면 캡처와 입력을 막은 상태): 한 턴에 두 번 불러도 카드 한 번, 다음 턴에 다시 카드, 거부하면 실행 안 됨, 읽기 전용은 카드 없이 거부, 자체 Computer Use는 메모장 실행 전에 카드. 셸 명령과 파일 수정은 묻지 않았다.
 
 ### 앱 단위 조작과 누른 자리 이름(2026-12-30)

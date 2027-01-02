@@ -16,6 +16,7 @@ use crate::terminal_width::{UnicodeWidthStr, cell_units};
 
 use crate::{
     agent::{self, AgentMode},
+    approval_command::{Deletion, deletion, plain_script},
     completion::{
         CompletionCandidate, CompletionKind, CompletionMode, CompletionSource, CompletionTarget,
         completion_target, completion_text, filter_candidates, fuzzy_score,
@@ -1513,9 +1514,9 @@ impl LoginMethod {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Browser => "Sign in with ChatGPT",
-            Self::DeviceCode => "Sign in with a device code",
-            Self::Claude => "Sign in with Claude",
+            Self::Browser => tr("ChatGPT로 로그인", "Sign in with ChatGPT"),
+            Self::DeviceCode => tr("기기 코드로 로그인", "Sign in with a device code"),
+            Self::Claude => tr("Claude로 로그인", "Sign in with Claude"),
         }
     }
 
@@ -1976,6 +1977,7 @@ enum PendingInteraction {
     /// `account/login/completed` notification or by cancelling.
     Login {
         login_id: String,
+        url_block_id: u64,
         waiting_on: Vec<String>,
     },
 }
@@ -2291,7 +2293,7 @@ impl McpApproval {
             .and_then(Value::as_str)
             == Some("mcp_tool_call");
         let mut options = vec![McpApprovalOption {
-            label: "Allow".to_owned(),
+            label: tr("허용", "Allow").to_owned(),
             description: if is_tool_approval {
                 tr("도구를 실행하고 계속합니다.", "Run the tool and continue.").to_owned()
             } else {
@@ -2302,7 +2304,7 @@ impl McpApproval {
         }];
         if mcp_persist_supported(meta, "session") {
             options.push(McpApprovalOption {
-                label: "Allow for this session".to_owned(),
+                label: tr("이 세션 동안 허용", "Allow for this session").to_owned(),
                 description: if is_tool_approval {
                     tr(
                         "도구를 실행하고 이 세션 동안 이 선택을 기억합니다.",
@@ -2319,7 +2321,7 @@ impl McpApproval {
         }
         if mcp_persist_supported(meta, "always") {
             options.push(McpApprovalOption {
-                label: "Always allow".to_owned(),
+                label: tr("항상 허용", "Always allow").to_owned(),
                 description: if is_tool_approval {
                     tr(
                         "도구를 실행하고 이후 호출에도 이 선택을 기억합니다.",
@@ -2335,7 +2337,7 @@ impl McpApproval {
         }
         if is_tool_approval {
             options.push(McpApprovalOption {
-                label: "Cancel".to_owned(),
+                label: tr("취소", "Cancel").to_owned(),
                 description: tr("이 도구 호출을 취소합니다.", "Cancel this tool call.").to_owned(),
                 action: "cancel",
                 persist: None,
@@ -2343,14 +2345,14 @@ impl McpApproval {
         } else {
             options.extend([
                 McpApprovalOption {
-                    label: "Deny".to_owned(),
+                    label: tr("거부", "Deny").to_owned(),
                     description: tr("이 요청을 거절하고 계속합니다.", "Decline this request and continue.")
                         .to_owned(),
                     action: "decline",
                     persist: None,
                 },
                 McpApprovalOption {
-                    label: "Cancel".to_owned(),
+                    label: tr("취소", "Cancel").to_owned(),
                     description: tr("이 요청을 취소합니다.", "Cancel this request.").to_owned(),
                     action: "cancel",
                     persist: None,
@@ -6750,14 +6752,16 @@ impl AppState {
         self.commit_welcome_card();
         // OAuth URLs run past 400 characters. Folding one inside a bordered modal
         // swallows the screen, so the full URL lives in the scrollback instead.
-        self.committed
-            .push(Block::new(BlockKind::System, "Sign-in URL", auth_url));
+        let address = Block::new(BlockKind::System, tr("로그인 주소", "Sign-in URL"), auth_url);
+        let url_block_id = address.id();
+        self.committed.push(address);
         self.pending = Some(PendingInteraction::Login {
             login_id,
+            url_block_id,
             waiting_on: vec![
                 tr("브라우저에서 로그인을 완료하세요.", "Finish signing in through the browser.").to_owned(),
                 tr(
-                    "열리지 않으면 위 Sign-in URL을 사용하세요.",
+                    "열리지 않으면 위 로그인 주소를 사용하세요.",
                     "If it didn't open, use the Sign-in URL above.",
                 )
                 .to_owned(),
@@ -6768,13 +6772,16 @@ impl AppState {
     /// Device-code variant: the user types `user_code` on another device.
     pub fn begin_device_login(&mut self, login_id: String, url: String, user_code: String) {
         self.commit_welcome_card();
-        self.committed.push(Block::new(
+        let address = Block::new(
             BlockKind::System,
-            "Sign-in URL",
-            format!("{url}\ncode: {user_code}"),
-        ));
+            tr("로그인 주소", "Sign-in URL"),
+            format!("{url}\n{}: {user_code}", tr("코드", "code")),
+        );
+        let url_block_id = address.id();
+        self.committed.push(address);
         self.pending = Some(PendingInteraction::Login {
             login_id,
+            url_block_id,
             waiting_on: vec![
                 tr(format!("코드: {user_code}"), format!("Code: {user_code}")),
                 tr("위 URL을 열고 이 코드를 입력하세요.", "Open the URL above and enter this code.").to_owned(),
@@ -6789,12 +6796,14 @@ impl AppState {
 
     /// Launch found Codex signed out or its login expired: say so and offer the
     /// sign-in methods at once, unless another dialog (the provider picker) is up.
-    /// The notice stays English whatever `/language` says (see the knowledge base).
     pub fn prompt_codex_login(&mut self) {
         self.push_notice(
             BlockKind::Warning,
-            "Codex login required",
-            "Codex login expired or missing. Sign in below, or run /login later.",
+            tr("Codex 로그인 필요", "Codex login required"),
+            tr(
+                "아래에서 로그인하거나 나중에 /login을 실행하세요.",
+                "Sign in below, or run /login later.",
+            ),
         );
         if self.pending.is_none() {
             self.open_login_picker();
@@ -6809,35 +6818,52 @@ impl AppState {
         }
     }
 
-    pub fn finish_login(&mut self, success: bool, error: Option<&str>) {
-        if matches!(self.pending, Some(PendingInteraction::Login { .. })) {
-            self.pending = None;
+    fn discard_login_url(&mut self, id: u64) {
+        self.committed.retain(|block| block.id() != id);
+        self.turn_response_blocks.retain(|block| block.id() != id);
+        self.turn_rows.retain(|block| block.id() != id);
+        self.discarded_prompt_ids.push(id);
+    }
+
+    fn finish_login(&mut self, login_id: Option<&str>, success: bool) {
+        let Some(PendingInteraction::Login { login_id: active, url_block_id, .. }) = &self.pending else {
+            return;
+        };
+        // 취소한 로그인에서 뒤늦게 온 결과로 새 로그인 창을 닫지 않는다.
+        if login_id.is_some_and(|id| id != active) {
+            return;
         }
+        self.discard_login_url(*url_block_id);
+        self.pending = None;
         if success {
+            let provider = self.selected_provider().label();
             self.push_notice(
                 BlockKind::System,
                 "Signed in",
-                tr("계정 정보를 갱신했습니다.", "Updated the account details."),
+                tr(format!("{provider} 로그인 완료"), format!("Signed in to {provider}")),
             );
         } else {
-            self.push_notice(
-                BlockKind::Error,
-                "Login failed",
-                crate::app_server::condense_error_message(error.unwrap_or(tr(
-                    "알 수 없는 오류로 로그인을 마치지 못했습니다.",
-                    "Login did not complete due to an unknown error.",
-                ))),
-            );
+            self.login_failed();
         }
     }
 
-    pub fn cancel_login_notice(&mut self) {
-        self.pending = None;
-        self.push_notice(
-            BlockKind::Warning,
-            "Sign-in cancelled",
-            tr("로그인을 중단했습니다.", "Stopped signing in."),
-        );
+    pub fn login_failed(&mut self) {
+        let provider = self.selected_provider().label();
+        self.push_notice(BlockKind::Error, "", tr(
+            format!("{provider} 로그인 실패 · /login으로 다시 시도하세요."),
+            format!("{provider} sign-in failed. Retry with /login."),
+        ));
+    }
+
+    pub fn cancel_login_notice(&mut self, confirmed: bool) {
+        let provider = self.selected_provider().label();
+        let message = if confirmed {
+            tr(format!("{provider} 로그인 취소"), format!("{provider} sign-in cancelled"))
+        } else {
+            tr(format!("{provider} 로그인 취소 여부를 확인할 수 없습니다."),
+               format!("Could not confirm {provider} sign-in cancellation."))
+        };
+        self.push_notice(BlockKind::Warning, message, "");
     }
 
     pub fn confirm_logout(&mut self) {
@@ -10815,10 +10841,24 @@ impl AppState {
                         format!("Network target: {protocol}://{host}"),
                     ));
                 } else {
+                    let script = plain_script(params);
+                    if let Some(deletion) = script.and_then(deletion) {
+                        detail.push(tr(
+                            "삭제하는 명령이 들어 있습니다. 지운 항목은 휴지통에 남지 않습니다.",
+                            "This command includes a deletion. Deleted items don't go to the Recycle Bin.",
+                        ).to_owned());
+                        detail.push(match deletion {
+                            Deletion::Target(target) => tr(format!("삭제 대상: {target}"), format!("Deletes: {target}")),
+                            Deletion::Unclear => tr(
+                                "삭제 대상은 아래 명령에서 확인하세요.",
+                                "Check the command below for what it deletes.",
+                            ).to_owned(),
+                        });
+                        detail.push(String::new());
+                    }
                     detail.push(
-                        params
-                            .get("command")
-                            .and_then(Value::as_str)
+                        script
+                            .or_else(|| params.get("command").and_then(Value::as_str))
                             .unwrap_or(tr("명령 실행", "Run a command"))
                             .to_owned(),
                     );
@@ -10846,9 +10886,9 @@ impl AppState {
                         .and_then(Value::as_str)
                         .filter(|title| !title.is_empty())
                         .unwrap_or(if network_context.is_some() {
-                            "Allow network access?"
+                            tr("네트워크 접근을 허용할까요?", "Allow network access?")
                         } else {
-                            "Allow this command?"
+                            tr("이 명령을 허용할까요?", "Allow this command?")
                         })
                         .to_owned(),
                     detail,
@@ -10872,7 +10912,6 @@ impl AppState {
                 let choices = approval_choices(
                     json!({ "decision": "accept" }),
                     session.map(|result| (session_label, result)),
-                    "Deny",
                     json!({ "decision": "decline" }),
                 );
                 self.pending = Some(PendingInteraction::Approval {
@@ -10881,7 +10920,7 @@ impl AppState {
                         .get("title")
                         .and_then(Value::as_str)
                         .filter(|title| !title.is_empty())
-                        .unwrap_or("Allow file changes?")
+                        .unwrap_or(tr("파일 변경을 허용할까요?", "Allow file changes?"))
                         .to_owned(),
                     detail,
                     selected: 0,
@@ -10923,7 +10962,6 @@ impl AppState {
                 let choices = approval_choices(
                     json!({ "permissions": requested, "scope": "turn" }),
                     session.map(|result| (session_label, result)),
-                    "Deny",
                     json!({ "permissions": {}, "scope": "turn" }),
                 );
                 self.pending = Some(PendingInteraction::Approval {
@@ -10932,7 +10970,7 @@ impl AppState {
                         .get("title")
                         .and_then(Value::as_str)
                         .filter(|title| !title.is_empty())
-                        .unwrap_or("Allow additional permissions?")
+                        .unwrap_or(tr("추가 권한을 허용할까요?", "Allow additional permissions?"))
                         .to_owned(),
                     detail,
                     selected: 0,
@@ -11992,8 +12030,7 @@ impl AppState {
                     .get("success")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let error = params.get("error").and_then(Value::as_str);
-                self.finish_login(success, error);
+                self.finish_login(params.get("loginId").and_then(Value::as_str), success);
                 self.account_refresh_due |= success;
             }
             // This thread's conversation now lives in a session other than the one it
@@ -12232,10 +12269,12 @@ impl AppState {
                         .and_then(Value::as_str)
                         .unwrap_or("Unknown error");
                     let claude = self.selected_provider() == ModelProvider::Claude;
-                    self.committed.push(Block::new(
+                    self.committed.push(provider_error_block(
                         BlockKind::Error,
                         "Response generation failed",
-                        provider_error_text(error, claude, self.claude_api_serving),
+                        error,
+                        claude,
+                        self.claude_api_serving,
                     ));
                     if claude && is_safeguard_block(message) {
                         self.open_safeguard_block();
@@ -12673,7 +12712,7 @@ impl AppState {
                     .get("provider")
                     .and_then(Value::as_str)
                     .unwrap_or("Codex");
-                let block = Block::new(
+                let block = provider_error_block(
                     if retry {
                         BlockKind::Warning
                     } else {
@@ -12690,7 +12729,9 @@ impl AppState {
                             _ => "Provider error",
                         }
                     },
-                    provider_error_text(error, provider == "Claude", self.claude_api_serving),
+                    error,
+                    provider == "Claude",
+                    self.claude_api_serving,
                 );
                 if !retry
                     && provider == "Claude"
@@ -15625,13 +15666,18 @@ impl AppState {
             }
             PendingInteraction::Login {
                 login_id,
+                url_block_id,
                 waiting_on,
             } => match key.code {
-                KeyCode::Esc => Action::CancelLogin(login_id),
+                KeyCode::Esc => {
+                    self.discard_login_url(url_block_id);
+                    Action::CancelLogin(login_id)
+                }
                 // Everything else keeps waiting; only the server ends this state.
                 _ => {
                     self.pending = Some(PendingInteraction::Login {
                         login_id,
+                        url_block_id,
                         waiting_on,
                     });
                     Action::None
@@ -16375,12 +16421,15 @@ impl AppState {
                 confirming,
                 ..
             } => {
+                // A blank row sets a summary apart from the command below it.
+                let summary = detail.iter().position(String::is_empty).unwrap_or(0);
                 let mut lines = detail
                     .iter()
-                    .map(|text| OverlayLine {
+                    .enumerate()
+                    .map(|(index, text)| OverlayLine {
                         text: text.clone(),
                         selected: false,
-                        muted: true,
+                        muted: index >= summary,
                     })
                     .collect::<Vec<_>>();
                 lines.extend(choices.iter().enumerate().map(|(index, choice)| OverlayLine {
@@ -16431,7 +16480,7 @@ impl AppState {
                 }));
                 Some(OverlayView {
                     closable: false,
-                    title: "MCP approval".to_owned(),
+                    title: tr("MCP 승인", "MCP approval").to_owned(),
                     lines,
                     slider: None,
                     hint: "↑↓ move   1-9 pick   Enter confirm   Esc cancel".to_owned(),
@@ -16601,7 +16650,7 @@ impl AppState {
             }),
             PendingInteraction::LoginMethodPicker { selected } => Some(OverlayView {
                 closable: false,
-                title: "Select login method".to_owned(),
+                title: tr("로그인 방법 선택", "Select login method").to_owned(),
                 lines: LoginMethod::CHOICES
                     .iter()
                     .enumerate()
@@ -16612,7 +16661,7 @@ impl AppState {
                     })
                     .collect(),
                 slider: None,
-                hint: "↑↓ move   Enter confirm   Esc cancel".to_owned(),
+                hint: tr("↑↓ 이동   Enter 확인   Esc 취소", "↑↓ move   Enter confirm   Esc cancel").to_owned(),
                 style: OverlayStyle::Panel,
                 input: None,
                 input_label: "",
@@ -16620,7 +16669,7 @@ impl AppState {
             }),
             PendingInteraction::Login { waiting_on, .. } => Some(OverlayView {
                 closable: false,
-                title: "Signing in".to_owned(),
+                title: tr("로그인 중", "Signing in").to_owned(),
                 lines: waiting_on
                     .iter()
                     .enumerate()
@@ -16640,7 +16689,7 @@ impl AppState {
                     }))
                     .collect(),
                 slider: None,
-                hint: "Esc cancel".to_owned(),
+                hint: tr("Esc 취소", "Esc cancel").to_owned(),
                 style: OverlayStyle::KeyboardOnlyPanel,
                 input: None,
                 input_label: "",
@@ -20322,9 +20371,15 @@ fn codex_warning_block(method: &str, params: &Value) -> Block {
     Block::new(BlockKind::Warning, title, body)
 }
 
-/// What a failed turn says on screen. An expired login gets the fix; anything
-/// else is condensed, since a raw transport error can fill the screen. The
-/// Claude bridge reports an expired login with Codex's `unauthorized` too.
+fn provider_error_block(kind: BlockKind, title: &str, error: &Value, claude: bool, api_key: bool) -> Block {
+    let body = provider_error_text(error, claude, api_key);
+    // 만료 안내는 오류를 받은 경로와 관계없이 같은 한 줄로 표시한다.
+    let expired = matches!(kind, BlockKind::Error)
+        && error.get("codexErrorInfo").and_then(Value::as_str) == Some("unauthorized")
+        && body == language::login_expired(if claude { "Claude" } else { "Codex" });
+    Block::new(kind, if expired { "" } else { title }, body)
+}
+
 fn provider_error_text(error: &Value, claude: bool, api_key: bool) -> String {
     if claude {
         match error.get("claudeExit").and_then(Value::as_str) {
@@ -20345,14 +20400,13 @@ fn provider_error_text(error: &Value, claude: bool, api_key: bool) -> String {
     }
     if error.get("codexErrorInfo").and_then(Value::as_str) == Some("unauthorized") {
         // With `/api` on, the CLI's "Invalid API key" arrives as the same unauthorized.
-        return if claude && api_key {
-            "Claude API key was rejected. Check the key in /api."
-        } else if claude {
-            "Claude login expired. Run /login to sign in again."
-        } else {
-            "Codex login expired. Run /login to sign in again."
+        if claude && api_key {
+            return tr(
+                "Claude API 키가 거부되었습니다. /api에서 키를 확인하세요.",
+                "Claude API key was rejected. Check the key in /api.",
+            ).to_owned();
         }
-        .to_owned();
+        return language::login_expired(if claude { "Claude" } else { "Codex" });
     }
     let detail = crate::app_server::condense_error_message(
         error
@@ -21996,36 +22050,50 @@ fn approval_session_choice(params: &Value, response: Value) -> (Option<Value>, S
             .get("persistentApprovalLabel")
             .and_then(Value::as_str)
             .filter(|label| !label.is_empty())
-            .unwrap_or("")
-            .to_owned();
-        return ((!label.is_empty()).then_some(response), label);
+            .unwrap_or("");
+        return ((!label.is_empty()).then_some(response), persistent_approval_label(label));
     }
-    (Some(response), "Allow for session".to_owned())
+    (Some(response), tr("이 세션 동안 허용", "Allow for session").to_owned())
+}
+
+/// The bridge writes this label in English (`permissionSuggestionLabel`). One it words
+/// another way is shown as it came.
+fn persistent_approval_label(label: &str) -> String {
+    let (action, values) = label.split_once(": ").map_or((label, None), |(action, values)| (action, Some(values)));
+    let korean = match action {
+        "Always allow in all projects" => "모든 프로젝트에서 항상 허용",
+        "Always allow in this project" => "이 프로젝트에서 항상 허용",
+        "Always allow for this session" => "이 세션 동안 허용",
+        "Don't ask again in all projects" => "모든 프로젝트에서 다시 묻지 않기",
+        "Don't ask again in this project" => "이 프로젝트에서 다시 묻지 않기",
+        "Don't ask again for this session" => "이 세션 동안 다시 묻지 않기",
+        _ => return label.to_owned(),
+    };
+    let korean = values.map_or_else(|| korean.to_owned(), |values| format!("{korean}: {values}"));
+    tr(korean, label.to_owned())
 }
 
 fn approval_choices(
     once: Value,
     session: Option<(String, Value)>,
-    decline_label: &str,
     decline: Value,
 ) -> Vec<ApprovalChoice> {
     let mut choices = vec![ApprovalChoice {
-        label: "Allow once".to_owned(),
+        label: tr("이번만 허용", "Allow once").to_owned(),
         result: once,
     }];
     if let Some((label, result)) = session {
         choices.push(ApprovalChoice { label, result });
     }
     choices.push(ApprovalChoice {
-        label: decline_label.to_owned(),
+        label: tr("거부", "Deny").to_owned(),
         result: decline,
     });
     choices
 }
 
 /// The one card for computer use: Claude's bridge, the `devez-computer` server under Codex
-/// and Codex's own Computer Use differ only in the answers they take. Unlike other approval
-/// cards, its title and choices follow the screen language too.
+/// and Codex's own Computer Use differ only in the answers they take.
 fn computer_approval(id: Value, app: Option<&str>, [once, session, decline]: [Value; 3], always: Option<Value>) -> PendingInteraction {
     let mut detail = vec![tr(
         "에이전트가 화면을 보고 마우스와 키보드를 조작합니다.",
@@ -22094,7 +22162,6 @@ fn command_approval_choices(params: &Value) -> Vec<ApprovalChoice> {
         return approval_choices(
             json!({ "decision": "accept" }),
             session.map(|result| (session_label, result)),
-            "Deny",
             json!({ "decision": "decline" }),
         );
     }
@@ -22102,10 +22169,9 @@ fn command_approval_choices(params: &Value) -> Vec<ApprovalChoice> {
         return approval_choices(
             json!({ "decision": "accept" }),
             (!human_command).then(|| (
-                "Allow for session".to_owned(),
+                tr("이 세션 동안 허용", "Allow for session").to_owned(),
                 json!({ "decision": "acceptForSession" }),
             )),
-            "Deny",
             json!({ "decision": "decline" }),
         );
     };
@@ -22116,15 +22182,20 @@ fn command_approval_choices(params: &Value) -> Vec<ApprovalChoice> {
                 return None;
             }
             let label = match decision.as_str() {
-                Some("accept") => "Allow once".to_owned(),
-                Some("acceptForSession") => "Allow for session".to_owned(),
-                Some("decline") => "Deny".to_owned(),
-                Some("cancel") => "Cancel".to_owned(),
+                Some("accept") => tr("이번만 허용", "Allow once").to_owned(),
+                Some("acceptForSession") => tr("이 세션 동안 허용", "Allow for session").to_owned(),
+                Some("decline") => tr("거부", "Deny").to_owned(),
+                // Unlike a decline, this also interrupts the turn.
+                Some("cancel") => tr("거부하고 작업 중단", "Cancel").to_owned(),
                 Some(_) => return None,
                 None if decision.get("acceptWithExecpolicyAmendment").is_some() => {
                     let amendment =
                         decision.pointer("/acceptWithExecpolicyAmendment/execpolicy_amendment");
-                    format!("Also allow similar commands: {}", pretty_json(amendment))
+                    let commands = pretty_json(amendment);
+                    tr(
+                        format!("비슷한 명령도 허용: {commands}"),
+                        format!("Also allow similar commands: {commands}"),
+                    )
                 }
                 None if decision.get("applyNetworkPolicyAmendment").is_some() => {
                     let amendment =
@@ -22132,8 +22203,12 @@ fn command_approval_choices(params: &Value) -> Vec<ApprovalChoice> {
                     let host = amendment
                         .and_then(|value| value.get("host"))
                         .and_then(Value::as_str)
-                        .unwrap_or("this host");
-                    format!("Always allow network: {host}")
+                        .unwrap_or(tr("이 호스트", "this host"));
+                    if amendment.is_some_and(|value| value["action"] == "deny") {
+                        tr(format!("네트워크 항상 차단: {host}"), format!("Always block network: {host}"))
+                    } else {
+                        tr(format!("네트워크 항상 허용: {host}"), format!("Always allow network: {host}"))
+                    }
                 }
                 None => return None,
             };
@@ -31208,7 +31283,7 @@ mod tests {
         assert_eq!(state.active_login_id(), Some("login-1"));
         // The URL is scrollback, not modal content, so the panel cannot be flooded.
         let block = state.committed.last().expect("sign-in url block");
-        assert_eq!(block.title, "Sign-in URL");
+        assert_eq!(block.title, "로그인 주소");
         assert_eq!(block.body, url);
         let overlay = state.overlay_view().expect("login overlay");
         assert!(overlay.lines.iter().all(|line| !line.text.contains("http")));
@@ -31221,13 +31296,13 @@ mod tests {
 
         // Numbered rows open with the first choice highlighted.
         let overlay = state.overlay_view().expect("login method list");
-        assert_eq!(overlay.title, "Select login method");
+        assert_eq!(overlay.title, "로그인 방법 선택");
         assert_eq!(overlay.lines.len(), LoginMethod::CHOICES.len());
         assert!(overlay.lines[0].text.starts_with("1. "));
         assert!(overlay.lines[0].selected);
         assert!(matches!(overlay.style, OverlayStyle::Panel));
         assert!(overlay.lines.iter().all(|line| !line.muted));
-        assert_eq!(overlay.hint, "↑↓ move   Enter confirm   Esc cancel");
+        assert_eq!(overlay.hint, "↑↓ 이동   Enter 확인   Esc 취소");
 
         state.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         let confirmed = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -31253,10 +31328,10 @@ mod tests {
         state.prompt_codex_login();
 
         let block = state.committed.last().expect("login notice");
-        assert_eq!(block.title, "Codex login required");
+        assert_eq!(block.title, "Codex 로그인 필요");
         assert!(block.body.contains("/login"));
         let overlay = state.overlay_view().expect("login method list");
-        assert_eq!(overlay.title, "Select login method");
+        assert_eq!(overlay.title, "로그인 방법 선택");
         assert!(matches!(
             state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             Action::StartLogin(LoginMethod::Browser)
@@ -31271,7 +31346,7 @@ mod tests {
 
         state.prompt_codex_login();
 
-        assert_eq!(state.committed.last().expect("login notice").title, "Codex login required");
+        assert_eq!(state.committed.last().expect("login notice").title, "Codex 로그인 필요");
         assert_eq!(state.overlay_view().expect("provider picker").title, before);
     }
 
@@ -31292,7 +31367,7 @@ mod tests {
         state.begin_login("login-1".to_owned(), "https://example.test/auth".to_owned());
 
         let overlay = state.overlay_view().expect("login overlay");
-        assert_eq!(overlay.hint, "Esc cancel");
+        assert_eq!(overlay.hint, "Esc 취소");
 
         // The removed affordances no longer fire; the modal just keeps waiting.
         for key in ['o', 'c', 'y'] {
@@ -31490,7 +31565,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_login_reports_the_server_error_and_skips_the_refresh() {
+    fn failed_login_uses_fixed_text_and_skips_the_refresh() {
         let mut state = test_state();
         state.begin_login("login-1".to_owned(), "https://example.test".to_owned());
 
@@ -31503,12 +31578,32 @@ mod tests {
 
         assert_eq!(state.active_login_id(), None);
         assert!(!state.take_account_refresh());
-        assert!(
-            state
-                .committed
-                .iter()
-                .any(|block| block.body.contains("browser closed"))
-        );
+        let failure = state.committed.last().unwrap();
+        assert!(failure.body.contains("Codex") && failure.body.contains("/login"));
+        assert!(!state.committed.iter().any(|b| b.body.contains("browser closed") || b.body.contains("https://example.test")));
+    }
+
+    #[test]
+    fn login_result_replaces_only_its_own_address() {
+        for mut state in [test_state(), claude_test_state()] {
+            let provider = state.selected_provider().label();
+            state.begin_login("a".into(), "https://example.test/first".into());
+            let id = state.drain_committed().last().unwrap().id();
+            let _ = state.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert_eq!(state.take_discarded_prompt_ids(), [id]);
+            state.cancel_login_notice(false);
+            let uncertain = state.committed.last().unwrap().title.clone();
+            state.cancel_login_notice(true);
+            assert_ne!(uncertain, state.committed.last().unwrap().title);
+            state.begin_login("b".into(), "https://example.test/second".into());
+            state.finish_login(Some("a"), false);
+            assert_eq!(state.active_login_id(), Some("b"));
+            state.finish_login(Some("b"), true);
+            let notice = state.committed.last().unwrap();
+            assert_eq!(notice.title, "Signed in");
+            assert!(notice.body.contains(provider));
+            assert!(!state.committed.iter().any(|b| b.body.contains("https://example.test")));
+        }
     }
 
     #[test]
@@ -33137,16 +33232,47 @@ mod tests {
         assert_eq!(
             bodies,
             [
-                "Claude login expired. Run /login to sign in again.",
-                "Codex login expired. Run /login to sign in again.",
+                "Claude 로그인 만료 · /login으로 재로그인하세요.",
+                "Codex 로그인 만료 · /login으로 재로그인하세요.",
                 "stream error: Overloaded",
             ]
         );
         let unauthorized = json!({ "message": "Invalid API key", "codexErrorInfo": "unauthorized" });
+        for claude in [false, true] {
+            let block = provider_error_block(BlockKind::Error, "Provider error", &unauthorized, claude, false);
+            assert!(block.title.is_empty() && block.body.contains("/login"));
+        }
         assert_eq!(
             provider_error_text(&unauthorized, true, true),
-            "Claude API key was rejected. Check the key in /api."
+            "Claude API 키가 거부되었습니다. /api에서 키를 확인하세요."
         );
+    }
+
+    #[test]
+    fn login_notices_follow_language_for_both_providers() {
+        let error = json!({ "codexErrorInfo": "unauthorized", "message": "raw error" });
+        for mut state in [test_state(), claude_test_state()] {
+            let provider = state.selected_provider();
+            let name = provider.label();
+            for english in [true, false] {
+                state.run_slash_command(if english { "/language english" } else { "/language korean" });
+                let expired = provider_error_block(BlockKind::Error, "error", &error, provider == ModelProvider::Claude, false);
+                assert!(expired.title.is_empty());
+                let detail = if english { "login expired. Run /login." } else { "로그인 만료 · /login으로 재로그인하세요." };
+                assert_eq!(expired.body, format!("{name} {detail}"));
+                state.begin_login("id".into(), "https://example.test".into());
+                assert_eq!(state.overlay_view().unwrap().title, if english { "Signing in" } else { "로그인 중" });
+                state.finish_login(Some("id"), true);
+                state.login_failed();
+                state.cancel_login_notice(true);
+                state.cancel_login_notice(false);
+                for block in state.committed.iter().rev().take(4) {
+                    let message = format!("{} {}", block.title, block.body);
+                    assert!(message.contains(name));
+                    assert_eq!(message.contains("로그인"), !english);
+                }
+            }
+        }
     }
 
     #[test]
@@ -38841,6 +38967,67 @@ mod tests {
     }
 
     #[test]
+    fn a_deletion_approval_says_what_it_deletes_above_the_plain_script() {
+        let mut state = test_state();
+        let script = "$path=(Resolve-Path -LiteralPath 'drafts/a').Path\nRemove-Item -LiteralPath $path -Recurse -Force";
+        state.begin_server_request(json!(21), "item/commandExecution/requestApproval", &json!({
+            "command": "pwsh.exe -Command '…'", "cwd": "D:\\repo",
+            "commandActions": [{"type": "unknown", "command": script}]
+        }));
+
+        let lines = state.overlay_view().unwrap().lines;
+        let shown = lines.iter().map(|line| (line.text.as_str(), line.muted)).collect::<Vec<_>>();
+        assert_eq!(shown[..5], [
+            ("삭제하는 명령이 들어 있습니다. 지운 항목은 휴지통에 남지 않습니다.", false),
+            ("삭제 대상: drafts/a", false),
+            ("", true),
+            (script, true),
+            ("위치: D:\\repo", true),
+        ]);
+    }
+
+    #[test]
+    fn approval_titles_and_choices_follow_the_screen_language() {
+        let amendment = |action: &str| json!({"applyNetworkPolicyAmendment": {"network_policy_amendment": {"host": "a.com", "action": action}}});
+        let tool = json!({"serverName": "plain", "mode": "form", "message": "?", "requestedSchema": {"type": "object", "properties": {}},
+            "_meta": {"codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"]}});
+        let cards = [
+            ("item/commandExecution/requestApproval", json!({"command": "a", "availableDecisions": ["accept", "acceptForSession", "decline", "cancel"]}),
+                vec!["이 명령을 허용할까요?", "이번만 허용", "이 세션 동안 허용", "거부", "거부하고 작업 중단"],
+                vec!["Allow this command?", "Allow once", "Allow for session", "Deny", "Cancel"]),
+            ("item/commandExecution/requestApproval", json!({"networkApprovalContext": {"host": "a.com", "protocol": "https"},
+                "availableDecisions": [amendment("allow"), amendment("deny")]}),
+                vec!["네트워크 접근을 허용할까요?", "네트워크 항상 허용: a.com", "네트워크 항상 차단: a.com"],
+                vec!["Allow network access?", "Always allow network: a.com", "Always block network: a.com"]),
+            ("item/fileChange/requestApproval", json!({}),
+                vec!["파일 변경을 허용할까요?", "이번만 허용", "이 세션 동안 허용", "거부"],
+                vec!["Allow file changes?", "Allow once", "Allow for session", "Deny"]),
+            ("item/permissions/requestApproval", json!({"claudePermission": true, "persistentApprovalLabel": "Don't ask again for this session"}),
+                vec!["추가 권한을 허용할까요?", "이번만 허용", "이 세션 동안 다시 묻지 않기", "거부"],
+                vec!["Allow additional permissions?", "Allow once", "Don't ask again for this session", "Deny"]),
+            ("mcpServer/elicitation/request", tool,
+                vec!["MCP 승인", "허용", "이 세션 동안 허용", "항상 허용", "취소"],
+                vec!["MCP approval", "Allow", "Allow for this session", "Always allow", "Cancel"]),
+        ];
+        for (method, params, korean, english) in cards {
+            for (is_english, expected) in [(false, korean), (true, english)] {
+                crate::language::set_english(is_english);
+                let mut state = test_state();
+                state.begin_server_request(json!(1), method, &params);
+                let view = state.overlay_view().unwrap();
+                let numbered = view.lines.iter().filter_map(|line| {
+                    let (number, label) = line.text.split_once(". ")?;
+                    number.parse::<usize>().ok()?;
+                    Some(label.split(" — ").next().unwrap().to_owned())
+                });
+                assert_eq!(std::iter::once(view.title.clone()).chain(numbered).collect::<Vec<_>>(), expected);
+            }
+        }
+        crate::language::set_english(false);
+        assert_eq!(persistent_approval_label("Allow everything"), "Allow everything");
+    }
+
+    #[test]
     fn command_approval_ignores_unbound_shortcut_keys() {
         let mut state = command_approval_state();
         for code in [
@@ -38975,7 +39162,7 @@ mod tests {
         );
 
         let overlay = state.overlay_view().expect("network approval");
-        assert_eq!(overlay.title, "Allow network access?");
+        assert_eq!(overlay.title, "네트워크 접근을 허용할까요?");
         assert!(
             overlay
                 .lines
@@ -42287,7 +42474,7 @@ mod tests {
         ));
 
         let overlay = state.overlay_view().expect("permission approval");
-        assert_eq!(overlay.title, "Allow additional permissions?");
+        assert_eq!(overlay.title, "추가 권한을 허용할까요?");
         assert!(
             overlay
                 .lines
@@ -42314,7 +42501,7 @@ mod tests {
             !overlay
                 .lines
                 .iter()
-                .any(|line| line.text.contains("Always allow in this project"))
+                .any(|line| line.text.contains("항상 허용"))
         );
         assert_eq!(overlay.hint, "↑↓ move   1-9 pick   Enter confirm   Esc decline");
 
@@ -42331,7 +42518,7 @@ mod tests {
         let overlay = state.overlay_view().expect("Claude persistent approval");
         assert!(
             overlay.lines.iter().any(|line| {
-                line.text.ends_with(". Always allow in this project: Bash(npm test)")
+                line.text.ends_with(". 이 프로젝트에서 항상 허용: Bash(npm test)")
             })
         );
         assert_eq!(overlay.hint, "↑↓ move   1-9 pick   Enter confirm   Esc decline");
@@ -42361,7 +42548,7 @@ mod tests {
             assert!(matches!(
                 state.pending.as_ref(),
                 Some(PendingInteraction::Approval { selected: 0, choices, .. })
-                    if choices.len() == 2 && choices[0].label == "Allow once"
+                    if choices.len() == 2 && choices[0].label == "이번만 허용"
             ));
             assert!(matches!(
                 state.handle_key(KeyEvent::from(KeyCode::Char('y'))),

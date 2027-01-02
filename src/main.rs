@@ -1,6 +1,7 @@
 mod agent;
 mod alt_code;
 mod app_server;
+mod approval_command;
 mod backend;
 mod child_process;
 mod chrome;
@@ -4482,18 +4483,18 @@ async fn run_action(
                 .await
             {
                 Ok(response) => start_login_flow(state, method, &response),
-                Err(error) => state.push_notice(BlockKind::Error, "Login failed", error.to_string()),
+                Err(_) => state.login_failed(),
             }
         }
         Action::CancelLogin(login_id) => {
-            // Drop the modal first; the server call is best-effort cleanup.
-            state.cancel_login_notice();
-            if let Err(error) = server
+            let cancelled = server
                 .request("account/login/cancel", json!({ "loginId": login_id }))
                 .await
-            {
-                state.push_notice(BlockKind::Warning, "Sign-in cancel failed", error.to_string());
-            }
+                .is_ok_and(|reply| match reply.get("status") {
+                    Some(status) => status == "canceled",
+                    None => login_id.starts_with("claude:") && reply.is_object(),
+                });
+            state.cancel_login_notice(cancelled);
         }
         Action::Logout => match server.request("account/logout", json!({})).await {
             Ok(_) => state.apply_logout(),
@@ -8186,25 +8187,18 @@ fn start_login_flow(state: &mut AppState, method: LoginMethod, response: &Value)
             match (login_id, auth_url) {
                 (Some(login_id), Some(auth_url)) => {
                     state.begin_login(login_id.to_owned(), auth_url.to_owned());
-                    if let Err(error) = open_url(auth_url) {
+                    if open_url(auth_url).is_err() {
                         state.push_notice(
                             BlockKind::Warning,
-                            "Browser open failed",
                             tr(
-                                format!("{error}\n위 Sign-in URL을 직접 열어주세요."),
-                                format!("{error}\nOpen the Sign-in URL above yourself."),
+                                "브라우저를 열지 못했습니다. 위 로그인 주소를 직접 여세요.",
+                                "Browser unavailable. Open the sign-in URL above.",
                             ),
+                            "",
                         );
                     }
                 }
-                _ => state.push_notice(
-                    BlockKind::Error,
-                    "Login failed",
-                    tr(
-                        "서버가 로그인 ID(loginId)나 로그인 URL(authUrl)을 보내지 않았습니다.\n/login으로 다시 시도하세요.",
-                        "The server did not return a login ID (loginId) or login URL (authUrl).\nUse /login to try again.",
-                    ),
-                ),
+                _ => state.login_failed(),
             }
         }
         LoginMethod::DeviceCode => {
@@ -8216,14 +8210,7 @@ fn start_login_flow(state: &mut AppState, method: LoginMethod, response: &Value)
                     url.to_owned(),
                     user_code.to_owned(),
                 ),
-                _ => state.push_notice(
-                    BlockKind::Error,
-                    "Login failed",
-                    tr(
-                        "서버가 필요한 값(loginId, verificationUrl, userCode) 중 일부를 보내지 않았습니다.\n/login으로 다시 시도하세요.",
-                        "The server did not return one or more required fields: loginId, verificationUrl, userCode.\nUse /login to try again.",
-                    ),
-                ),
+                _ => state.login_failed(),
             }
         }
     }
