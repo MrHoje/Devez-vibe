@@ -12903,7 +12903,7 @@ fn side_panel_prompt_lines(
     let prompts = history
         .iter()
         .rev()
-        .filter(|block| matches!(block.kind, BlockKind::User))
+        .filter(|block| matches!(block.kind, BlockKind::User) && crate::devezcode::restart_notice(&block.body).is_none())
         .take(SIDE_PANEL_PROMPT_LIMIT)
         .collect::<Vec<_>>();
     if prompts.is_empty() {
@@ -14256,6 +14256,9 @@ fn block_lines_with_expansion(block: &Block, width: u16, expanded: bool) -> Vec<
 }
 
 fn user_prompt_lines(block: &Block, width: u16) -> Vec<PaintLine> {
+    if let Some(title) = crate::devezcode::restart_notice(&block.body) {
+        return wrapped_line("▲ ", Tone::Warning, title, Tone::Plain, true, width);
+    }
     user_prompt_lines_in_layout(block, width, chat_layout())
 }
 
@@ -34582,6 +34585,34 @@ mod tests {
                 assert_eq!(start(&mut renderer), before);
             }
             assert!(renderer.fold_anchor.is_none() && renderer.scroll_back == 0);
+        }
+        set_chat_layout(true);
+    }
+
+    #[test]
+    fn a_devezcode_restart_prompt_is_drawn_as_the_restart_notice() {
+        let update = "[DevezCode] 업데이트로 세션을 다시 시작하면서 진행 중이던 작업이 중단되었습니다. 어디까지 진행되었는지 먼저 확인해, 이미 끝난 일은 되풀이하지 말고 이어서 진행하세요. 이어서 할 작업이 없으면 간단히 응답하세요.";
+        let crash = "[DevezCode] 세션이 비정상 종료되어 다시 시작했습니다. 하던 작업이 있으면 이어서 계속하고, 없으면 간단히 응답하세요.";
+        let answer = |text: &str| Block::new(BlockKind::Assistant, "Claude", text);
+        let title = "Session restarted";
+        for text in [update, crash] {
+            let mut prompt = Block::new(BlockKind::User, "Claude", text);
+            for chat in [false, true] {
+                let notice = block_lines(&Block::new(BlockKind::Warning, title, ""), 80);
+                set_chat_layout(chat);
+                assert!(user_prompt_lines(&prompt, 80) == notice, "{title}");
+            }
+            set_chat_layout(false);
+            prompt.set_response_duration(Duration::from_secs(112));
+            let history = [answer("앞 답변"), prompt, Block::progress_group(vec![answer("진행")]), answer("최종 답변")];
+            let rows = split_history_lines(&history, 80, &HashSet::new(), ShellDisplayMode::Hide, DiffDisplayMode::Hide, true)
+                .iter().map(|line| painted(line).trim_end().to_owned()).collect::<Vec<_>>();
+            let at = rows.iter().position(|row| *row == format!("▲ {title}")).expect("안내 줄");
+            assert_eq!([&rows[at - 1], &rows[at + 1], &rows[at + 2]], ["", "", "▸ Worked for 1m 52s"], "{rows:?}");
+            assert!(side_panel_prompt_lines(&history, 40, true).is_empty());
+            // 사용자가 덧붙인 글은 가리지 않는다.
+            let edited = Block::new(BlockKind::User, "Claude", format!("{text}\n로그도 봐줘"));
+            assert!(user_prompt_lines(&edited, 80).iter().any(|line| painted(line).contains("로그도 봐줘")));
         }
         set_chat_layout(true);
     }

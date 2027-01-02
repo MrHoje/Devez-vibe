@@ -266,3 +266,9 @@ Sixel 모서리 관련 `#[ignore]` 시험(`live_native_terminal_metrics`, `live_
 - dvz는 세션마다 마지막 Claude 모델·추론 수준을 `session-routes.json`의 `claude_model`·`claude_effort`에 기억하고, 재개 때 `--model`·`--effort`가 없으면 그 값을 쓴다. 명시 인자는 기억값보다 우선한다.
 - DevezCode는 DevezVibe 방을 띄울 때마다 방 콤보 값(`AgentRoomModel`)을 인자로 붙였다. 이 값은 세션 안 `/model` 변경을 따라가지 않아, 재개할 때마다 방을 만들 때 고른 모델로 되돌아갔다.
 - DevezCode `db6d274`부터는 라우트 저장소에 있는 세션을 재개할 때 인자를 빼고, 새 세션과 dvz가 아직 모르는 포크 사본에만 콤보 값을 넘긴다. 방이 꺼진 동안 콤보만 바꾸면 다음 재개에 반영되지 않는다.
+
+## DevezCode 자동 안내의 한 줄 표시 — 2027-01-02
+
+- DevezCode는 업데이트 뒤(`MainWindow.WebAppUpdate.cs`의 `ResumePrompt`)와 비정상 종료 뒤(`TerminalSessionManager.cs`의 `ClaudeResumePrompt`) 안내문을 사용자 입력처럼 보낸다. dvz는 `src/devezcode.rs`의 `restart_notice`에서 전문이 같을 때만 둘 다 `▲ Session restarted`로 그린다. 모양은 `Claude Code restarted`와 같다.
+- 블록은 질문(`BlockKind::User`)으로 두고 그릴 때만 바꾼다. 안내 블록으로 바꾸면 기록을 불러오는 중에 도착했을 때의 순서, Esc로 되돌리기, `Worked for` 시간이 어긋난다.
+- DevezCode가 문구를 바꾸면 다시 질문 상자로 보인다. 두 저장소의 문구를 함께 고친다. 앞머리만 비교하지 않는 까닭은 사용자가 덧붙인 글을 숨기지 않기 위해서다.

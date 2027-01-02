@@ -273,9 +273,24 @@ pub fn has_queued_setting() -> bool {
         Some("/provider" | "/model" | "/effort" | "/ultracode" | "/agent"))
 }
 
+/// The notice that stands for a prompt DevezCode sends by itself after reopening a
+/// session, so it does not read as something the user typed. The texts are DevezCode's
+/// `ResumePrompt` and `ClaudeResumePrompt`; any other wording stays an ordinary prompt.
+pub(crate) fn restart_notice(text: &str) -> Option<&'static str> {
+    match text.trim() {
+        "[DevezCode] 업데이트로 세션을 다시 시작하면서 진행 중이던 작업이 중단되었습니다. 어디까지 진행되었는지 먼저 확인해, 이미 끝난 일은 되풀이하지 말고 이어서 진행하세요. 이어서 할 작업이 없으면 간단히 응답하세요."
+        | "[DevezCode] 세션이 비정상 종료되어 다시 시작했습니다. 하던 작업이 있으면 이어서 계속하고, 없으면 간단히 응답하세요." => Some("Session restarted"),
+        _ => None,
+    }
+}
+
 /// Records the prompt that was just sent, which DevezCode shows in the session
-/// header. Blank prompts are ignored so the header keeps the last real one.
+/// header. Blank prompts and DevezCode's own are ignored so the header keeps the
+/// last one the user wrote.
 pub fn note_prompt(text: &str) {
+    if restart_notice(text).is_some() {
+        return;
+    }
     let summary = summarize(text);
     if summary.is_empty() {
         return;
@@ -662,6 +677,11 @@ fn trim_progress_steps(items: &mut [(u64, Value)]) {
 
 /// 휴대폰 대화 보기가 그릴 블록 하나. 생각, 환영, 모델 바뀜 같은 화면 장식은 뺀다.
 fn chat_item(block: &Block) -> Option<Value> {
+    if matches!(block.kind, BlockKind::User)
+        && let Some(title) = restart_notice(&block.body)
+    {
+        return Some(json!({ "id": block.id(), "kind": "error", "title": title, "body": "" }));
+    }
     let kind = match block.kind {
         BlockKind::User => "user",
         BlockKind::Assistant => "assistant",
@@ -845,6 +865,14 @@ mod tests {
         assert_eq!(kinds, ["progress", "assistant"]);
         let rows = items[0].1["children"].as_array().unwrap();
         assert_eq!((rows.len(), &rows[0]["body"], &rows[1]["title"]), (CHAT_ITEMS + 1, &json!("첫 글"), &json!("도구 5")));
+    }
+
+    #[test]
+    fn a_host_restart_prompt_reaches_the_phone_as_a_notice() {
+        let text = "[DevezCode] 세션이 비정상 종료되어 다시 시작했습니다. 하던 작업이 있으면 이어서 계속하고, 없으면 간단히 응답하세요.";
+        let item = chat_item(&Block::new(BlockKind::User, "Claude", text)).unwrap();
+        assert_eq!((&item["kind"], &item["title"], &item["body"]), (&json!("error"), &json!("Session restarted"), &json!("")));
+        assert_eq!(chat_item(&Block::new(BlockKind::User, "Claude", "[DevezCode] 확인해줘")).unwrap()["kind"], "user");
     }
 
     #[test]
