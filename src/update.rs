@@ -23,12 +23,12 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Korean release notes shown on the welcome screen.
 pub const RELEASE_NOTES: &[&str] = &[
-    "에이전트가 작업을 마치면 직접 연 크롬과 탭, 로컬 서버를 정리하도록 개선했습니다.",
+    "이제 DevezCode가 업데이트나 비정상 종료 뒤 자동으로 보내는 안내를 질문 상자 대신 `▲ Session restarted` 한 줄로 표시합니다.",
 ];
 
 /// The same notes, line for line, for `/language english`.
 pub const RELEASE_NOTES_EN: &[&str] = &[
-    "Agents now close the Chrome windows, tabs, and local servers they opened when they finish.",
+    "The message DevezCode sends by itself after an update or a crash now shows as one line, `▲ Session restarted`, instead of a prompt box.",
 ];
 
 const _: () = assert!(RELEASE_NOTES.len() == RELEASE_NOTES_EN.len(), "every release note needs an English line");
